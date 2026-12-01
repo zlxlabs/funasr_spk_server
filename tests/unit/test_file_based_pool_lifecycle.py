@@ -8,7 +8,7 @@ import pickle
 import subprocess
 import time
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
@@ -278,35 +278,59 @@ async def test_timeout_reaps_process_before_cleaning_owned_files(tmp_path, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("can_kill", [True, False], ids=["exits", "quarantined"])
-async def test_live_worker_reap_failure_releases_slot(tmp_path, monkeypatch, can_kill):
-    """旧 worker 必须退出；无法终止时隔离旧任务目录，再启动替代 worker。"""
-    pool = _pool(tmp_path, monkeypatch, mode="hang")
+@pytest.mark.parametrize("failure", ["timeout", "cancel"])
+async def test_live_worker_reap_failure_releases_slot(tmp_path, monkeypatch, failure):
+    """首次回收失败原样传播；旧 worker 保持隔离，替代 worker 接手同一槽位。"""
+    capture = tmp_path / "capture.json"
+    pool = _pool(tmp_path, monkeypatch, mode="hang", FAKE_POOL_CAPTURE=str(capture))
     pool._calculate_timeout = MagicMock(return_value=0.15)
     audio = tmp_path / "stuck.wav"
     audio.write_bytes(b"stuck")
     await pool.initialize()
     process = pool.worker_processes[0]
-
-    async def fail_reap(owned_process, force=False):
-        assert owned_process is process and process.poll() is None
-        raise OSError("injected live-worker reap failure")
+    old_task_dir = pool.task_dir
+    first_error = (
+        subprocess.TimeoutExpired("first-reap-01", 5)
+        if failure == "timeout"
+        else asyncio.CancelledError("first-reap-01")
+    )
+    signals = MagicMock()
+    signals.wait.side_effect = [
+        subprocess.TimeoutExpired("terminate-00", 1),
+        first_error,
+        PermissionError("second-reap-02"),
+    ]
 
     try:
         with monkeypatch.context() as inject:
-            inject.setattr(pool, "_reap_worker_process", fail_reap)
-            if not can_kill:
-                inject.setattr(process, "kill", MagicMock(side_effect=PermissionError("injected kill failure")))
-            with pytest.raises(OSError, match="injected .* failure"):
+            inject.setattr(process, "terminate", signals.terminate)
+            inject.setattr(process, "kill", signals.kill)
+            inject.setattr(process, "wait", signals.wait)
+            with pytest.raises(type(first_error)) as caught:
                 await pool.generate_with_pool(str(audio))
-        assert (process.poll() is not None) == can_kill
+        assert type(caught.value) is type(first_error)
+        if failure == "timeout":
+            assert caught.value is first_error
+            assert (caught.value.cmd, caught.value.timeout) == ("first-reap-01", 5)
+        assert signals.mock_calls == [call.terminate(), call.wait(1), call.kill(), call.wait(5)]
+        assert process.poll() is None
         assert pool.worker_processes[0] is None
 
         monkeypatch.setenv("FAKE_POOL_MODE", "success")
         pool._calculate_timeout = MagicMock(return_value=3)
-        result = await asyncio.wait_for(pool.generate_with_pool(str(audio)), timeout=5)
+        next_audio = tmp_path / "next.wav"
+        next_audio.write_bytes(b"next")
+        result = await asyncio.wait_for(pool.generate_with_pool(str(next_audio)), timeout=5)
+        assert result["source_basename"] == next_audio.name
         assert result["worker_id"] == 0
         assert result["worker_pid"] != process.pid
+        next_capture = json.loads(capture.read_text(encoding="utf-8"))
+        assert next_capture["pid"] == result["worker_pid"]
+        worker_argv = next_capture["argv"]
+        assert Path(worker_argv[worker_argv.index("--task-dir") + 1]) != old_task_dir
+        next_payload = json.loads(bytes.fromhex(next_capture["task_bytes"]))
+        assert next_payload["task_id"] == result["task_id"]
+        assert next_payload["source_audio_path"] == str(next_audio)
     finally:
         await pool.cleanup()
     assert process.poll() is not None

@@ -571,9 +571,6 @@ class FileBasedProcessPool:
                 f"task_id={lease.task_id} worker_id={worker_id} "
                 f"worker_pid={lease.process.pid} error={release_error!r}"
             )
-            if lease.process.poll() is None:
-                lease.process.kill()
-                await asyncio.get_running_loop().run_in_executor(None, lease.process.wait, 5)
             raise
         finally:
             async with self._management_lock:
