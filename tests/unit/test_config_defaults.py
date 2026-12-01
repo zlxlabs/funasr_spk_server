@@ -48,12 +48,15 @@ def test_default_assembly_import_and_doctor(repo_and_cwd, with_template):
         shutil.copyfile(ROOT / ".env.example", repo / ".env")
         expected_env_port = dotenv_values(ROOT / ".env.example")["FUNASR_SERVER_PORT"]
 
-    result = _run(repo, cwd, "-c", """
+    # python -c 会让 python-dotenv 按交互模式从 cwd 搜索，实际服务使用脚本入口。
+    entry = cwd / "import_config.py"
+    entry.write_text("""
 import json
 import os
 from src.core.config import config
 print(json.dumps([config.notification.enabled, config.server.port, os.getenv('FUNASR_SERVER_PORT')]))
-""")
+""", encoding="utf-8")
+    result = _run(repo, cwd, str(entry))
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == [False, int(expected_env_port or "8767"), expected_env_port]
 
