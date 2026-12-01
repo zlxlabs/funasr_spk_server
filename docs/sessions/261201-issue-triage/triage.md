@@ -27,7 +27,7 @@
 
 | 卡 | 覆盖 | 文件 | 依赖 | 验收判据 |
 |---|---|---|---|---|
-| FSP-1 回收失败释放槽位 | #54 | `src/core/file_based_process_pool.py`、`tests/unit/test_pool_release_failure_keeps_result.py` | 无 | 注入 reap 失败：结果返回、下一任务在超时内拿到槽位 |
+| FSP-1 回收失败释放槽位（**主脑验收通过，PR #57 待原生 codex 终审**：tests/unit 1250 passed；基线验红 4F 红在槽位等待超时 / 回收失败后进程存活断言） | #54 | `src/core/file_based_process_pool.py`、`tests/unit/test_pool_release_failure_keeps_result.py` | 无 | 注入 reap 失败：结果返回、下一任务在超时内拿到槽位 |
 | FSP-2 默认装配合法 + 配置路径绑定仓根 | #55 4-7 | `src/core/config.py`、`.env.example`、`setup_mac.sh`、测试 | 无 | 无 `.env` 与模板 `.env` 都能启动；doctor 不再报 configuration_invalid；任意 cwd 读到仓内 config.json |
 | FSP-3 认证帧单一位置 + 握手测试 + 协议文档 | #55 1-3、8、9 | `src/api/websocket_handler.py`、`docs/开发/*`、`tests/unit/test_i1_websocket_protocol_live.py`、新握手测试 | 无 | 真实 WebSocket 握手：选定位置通过、缺帧拒绝；协议测试断言服务端计算值 |
 
