@@ -102,7 +102,7 @@
 }
 ```
 
-#### 2.3.2 认证阶段 (可选)
+#### 2.3.2 认证阶段（服务端启用时必需）
 
 **认证要求通知**:
 ```json
@@ -114,7 +114,7 @@
 }
 ```
 
-**客户端认证**:
+**客户端认证**（收到 `auth_required` 后发送的首帧，令牌只读取 `data.token`，不读取顶层 `token`）:
 ```json
 {
   "type": "auth",
@@ -136,6 +136,8 @@
   }
 }
 ```
+
+认证成功后服务端发送 `connected`，客户端此时才能发送业务消息。首帧不是 `auth`、令牌缺失或无效、或 30 秒内未收到认证帧时，服务端发送 `type: "error"`、`data.error: "auth_failed"`，随后关闭连接。未启用认证时，服务端直接发送 `connected`。
 
 #### 2.3.3 文件上传阶段
 
@@ -332,7 +334,8 @@
 - `hash_mismatch`: 文件哈希不匹配
 - `upload_error`: 上传错误
 - `task_not_found`: 任务不存在
-- `queue_full`: 任务队列已满
+
+**队列已满**：服务端返回独立消息 `type: "queue_full"`，不是 `type: "error"`。`data.error` 为 `"queue_full"`，并带 `retry_after`（秒）、`queue_size` 和 `max_queue_size`。客户端按 `retry_after` 退避；分片上传仅重发 `finalize_upload`，无需重传分片。
 
 #### 2.3.8 任务控制
 

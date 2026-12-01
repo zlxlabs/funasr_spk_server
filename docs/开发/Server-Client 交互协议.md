@@ -37,9 +37,22 @@
 sequenceDiagram
     Client->>Server: WebSocket 连接请求
     Server->>Server: 创建 connection_id
-    Server->>Client: connected 消息（包含 connection_id + capabilities）
-    Note over Client,Server: 连接建立成功
+    alt 启用认证
+        Server->>Client: auth_required
+        Client->>Server: auth（令牌仅放在 data.token）
+        alt 认证通过
+            Server->>Client: auth_success
+            Server->>Client: connected（包含 connection_id + capabilities）
+        else 缺少认证帧或令牌无效
+            Server->>Client: error（data.error 为 auth_failed）
+            Server->>Client: 关闭 WebSocket
+        end
+    else 未启用认证
+        Server->>Client: connected（包含 connection_id + capabilities）
+    end
 ```
+
+开启认证时客户端必须用 `{"type":"auth","data":{"token":"<JWT>"}}` 作为首帧；顶层 `token` 不读取。客户端应等到 `connected` 再发送业务消息。
 
 `connected.data` 至少包含 `connection_id`、`message`、`server_time`、`capabilities`；其中 `capabilities` 与 HTTP `/capabilities` 完全相同。
 
@@ -107,7 +120,7 @@ sequenceDiagram
     Server->>Server: 保存文件到临时目录
     Server->>Server: 检查队列容量
     alt 队列已满
-        Server->>Client: error（队列已满）
+        Server->>Client: queue_full（队列已满）
     else 队列未满
         Server->>Server: 任务加入队列
         alt 需要排队
@@ -117,6 +130,8 @@ sequenceDiagram
         end
     end
 ```
+
+`queue_full` 是独立消息类型（`type: "queue_full"`），不是 `type: "error"`。`data.error` 仍为 `"queue_full"`，客户端按 `data.retry_after` 退避后重试；分片上传只重发 `finalize_upload`。
 
 **关键代码位置**：
 - Client 上传数据: `test_server_transcription.py:189-198`

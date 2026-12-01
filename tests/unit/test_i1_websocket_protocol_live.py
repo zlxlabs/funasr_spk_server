@@ -14,7 +14,8 @@ import websockets
 from src.api import http_endpoints, websocket_handler
 from src.api.http_endpoints import HttpEndpoints
 from src.api.websocket_handler import WebSocketHandler
-from src.models.schemas import TranscribeOptions, TranscriptionTask
+from src.core.task_manager import TaskManager
+from src.models.schemas import TranscribeOptions, TranscriptionResult, TranscriptionTask
 
 
 @asynccontextmanager
@@ -22,11 +23,13 @@ async def _running_server(monkeypatch):
     from src.core.config import config
 
     monkeypatch.setattr(config.auth, "enabled", False)
+    monkeypatch.setattr(config.notification, "enabled", False)
     monkeypatch.setattr(config.observability, "metrics_enabled", True)
     monkeypatch.setattr(config.transcription, "default_engine", "funasr")
     monkeypatch.setattr(http_endpoints, "detect_runtime", lambda: SimpleNamespace(name="cpu"))
     monkeypatch.setattr(websocket_handler, "detect_runtime", lambda: SimpleNamespace(name="cpu"))
     handler = WebSocketHandler()
+    monkeypatch.setattr(websocket_handler, "ws_handler", handler)
     tm = MagicMock(is_running=True)
     tm._maintenance_task = MagicMock()
     tm._maintenance_task.done.return_value = False
@@ -73,7 +76,7 @@ def _fake_task_manager():
     return tm, tasks, requests
 
 
-async def _single_upload(ws, handler, terms):
+async def _single_upload(ws, terms):
     audio = b"fake-audio"
     request = {
         "file_name": "single.wav", "file_size": len(audio),
@@ -89,17 +92,35 @@ async def _single_upload(ws, handler, terms):
         "data": {"task_id": task_id, "file_data": base64.b64encode(audio).decode()},
     }))
     await _receive_type(ws, "upload_complete")
-    await handler.notify_task_complete(task_id, {
-        "metadata": {"engine": "funasr", "terms_count": len(terms or [])},
-    })
-    return await _receive_type(ws, "task_complete")
+    return task_id
+
+
+async def _complete_uploaded_task(ws, tm, task_id):
+    """只替换模型和缓存写入，实际任务管理器计算并发布结果 metadata。"""
+    assert tm.task_queue.qsize() == 1
+    assert tm.task_queue.get_nowait() == task_id
+    task = tm.get_task(task_id)
+    result = TranscriptionResult(
+        task_id=task_id, file_name=task.file_name, file_hash=task.file_hash,
+        duration=1.0, segments=[], speakers=[], processing_time=0.1,
+    )
+    transcriber = SimpleNamespace(transcribe=AsyncMock(return_value=(result, [])))
+    with patch("src.core.transcriber_dispatch.resolve_transcriber", return_value=transcriber), \
+         patch("src.core.task_manager.db_manager.save_result", new_callable=AsyncMock):
+        await tm._process_task(task_id)
+    completed = await _receive_type(ws, "task_complete")
+    assert completed["data"]["task_id"] == task_id
+    return completed["data"]["result"]["metadata"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("terms", [None, [], ["Alpha"]])
-async def test_live_single_upload_terms_and_http_ws_capabilities(monkeypatch, tmp_path, terms):
-    async with _running_server(monkeypatch) as (handler, port, _config):
-        tm, _tasks, requests = _fake_task_manager()
+@pytest.mark.parametrize(("terms", "expected"), [
+    (None, []), ([], []), (["Alpha"], ["Alpha"]),
+    (["  Ａlpha  ", "Alpha", "Beta"], ["Alpha", "Beta"]),
+])
+async def test_live_single_upload_terms_and_http_ws_capabilities(monkeypatch, tmp_path, terms, expected):
+    async with _running_server(monkeypatch) as (_handler, port, _config):
+        tm = TaskManager()
 
         async def save_file(data, file_name):
             path = tmp_path / file_name
@@ -107,6 +128,7 @@ async def test_live_single_upload_terms_and_http_ws_capabilities(monkeypatch, tm
             return str(path), None
 
         with patch("src.core.task_manager.task_manager", tm), \
+             patch.object(tm, "create_task", wraps=tm.create_task) as create_task, \
              patch("src.utils.file_utils.save_uploaded_file", new=AsyncMock(side_effect=save_file)):
             async with httpx.AsyncClient() as client:
                 response = await client.get(f"http://127.0.0.1:{port}/capabilities?probe=ws")
@@ -115,10 +137,17 @@ async def test_live_single_upload_terms_and_http_ws_capabilities(monkeypatch, tm
             async with websockets.connect(f"ws://127.0.0.1:{port}/") as ws:
                 connected = await _receive_type(ws, "connected")
                 assert connected["data"]["capabilities"] == http_capabilities
-                completed = await _single_upload(ws, handler, terms)
-                assert completed["data"]["result"]["metadata"]["terms_count"] == len(terms or [])
+                task_id = await _single_upload(ws, terms)
+                metadata = await _complete_uploaded_task(ws, tm, task_id)
+                if expected:
+                    assert metadata["terms_count"] == len(expected)
+                    assert metadata["context_applied"] is True
+                else:
+                    assert "terms_count" not in metadata
+                    assert "context_applied" not in metadata
 
-        assert requests[0].terms == (terms or [])
+        assert create_task.await_args.args[0].terms == expected
+        assert tm.get_task(task_id).options.terms == expected
 
 
 @pytest.mark.asyncio
@@ -142,7 +171,7 @@ async def test_live_invalid_terms_returns_protocol_error(monkeypatch):
 @pytest.mark.asyncio
 async def test_live_chunked_upload_terms_reach_finalize(monkeypatch, tmp_path):
     async with _running_server(monkeypatch) as (handler, port, _config):
-        tm, _tasks, requests = _fake_task_manager()
+        tm = TaskManager()
         audio = b"chunk-audio"
 
         async def save_file(data, file_name):
@@ -151,6 +180,8 @@ async def test_live_chunked_upload_terms_reach_finalize(monkeypatch, tmp_path):
             return str(path), None
 
         with patch("src.core.task_manager.task_manager", tm), \
+             patch.object(tm, "create_task", wraps=tm.create_task) as create_task, \
+             patch.object(tm, "submit_task", wraps=tm.submit_task) as submit_task, \
              patch("src.utils.file_utils.save_uploaded_file", new=AsyncMock(side_effect=save_file)):
             async with websockets.connect(f"ws://127.0.0.1:{port}/") as ws:
                 await _receive_type(ws, "connected")
@@ -169,10 +200,12 @@ async def test_live_chunked_upload_terms_reach_finalize(monkeypatch, tmp_path):
                 }}))
                 await _receive_type(ws, "chunk_received")
                 await _receive_type(ws, "upload_complete")
-                await handler.notify_task_complete(task_id, {"metadata": {"terms_count": 1}})
-                await _receive_type(ws, "task_complete")
-        assert requests[0].terms == ["Alpha"]
-        assert tm.submit_task.await_count == 1
+                metadata = await _complete_uploaded_task(ws, tm, task_id)
+                assert metadata["terms_count"] == 1
+                assert metadata["context_applied"] is True
+        assert create_task.await_args.args[0].terms == ["Alpha"]
+        assert tm.get_task(task_id).options.terms == ["Alpha"]
+        assert submit_task.await_count == 1
         assert handler.upload_sessions == {}
 
 
@@ -182,7 +215,7 @@ async def test_live_reconnect_reads_original_task_result_after_disconnect(
     monkeypatch, tmp_path, output_format,
 ):
     """真实 socket 断开不取消任务，重连后 batch 查询取回对应格式的终态。"""
-    from src.models.schemas import TaskStatus, TranscriptionResult, TranscriptionSegment
+    from src.models.schemas import TaskStatus, TranscriptionSegment
 
     async with _running_server(monkeypatch) as (handler, port, _config):
         tm, tasks, _requests = _fake_task_manager()
