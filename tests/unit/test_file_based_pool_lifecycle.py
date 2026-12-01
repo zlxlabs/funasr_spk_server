@@ -58,10 +58,11 @@ async def test_real_subprocess_receives_argv_and_complete_task_bytes(tmp_path, m
 @pytest.mark.asyncio
 async def test_out_of_order_completion_assigns_new_task_to_free_slot(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("FAKE_POOL_DELAYS", json.dumps({"a.wav": 0.35, "b.wav": 0.05, "c.wav": 0.35, "d.wav": 0.01}))
+    monkeypatch.setenv("FAKE_POOL_DELAYS", json.dumps({"a.wav": 1.0, "b.wav": 0.05, "c.wav": 1.0, "d.wav": 0.01}))
     pool = FileBasedProcessPool(
         pool_size=3, worker_entry_script=str(FAKE_WORKER), task_dir=str(tmp_path / "tasks")
     )
+    pool._calculate_timeout = MagicMock(return_value=5)  # 假音频不触发同步解码，避免扰动调度顺序。
     await pool.initialize()
     audio_files = []
     try:
@@ -244,6 +245,7 @@ async def test_failed_task_slot_recovers_for_next_request(tmp_path, monkeypatch,
                 await pool.generate_with_pool(str(first_audio))
 
         monkeypatch.setenv("FAKE_POOL_MODE", "success")
+        pool._calculate_timeout = MagicMock(return_value=5)
         next_audio = tmp_path / f"{failure}-next.wav"
         next_audio.write_bytes(b"next")
         result = await pool.generate_with_pool(str(next_audio))
@@ -273,6 +275,41 @@ async def test_timeout_reaps_process_before_cleaning_owned_files(tmp_path, monke
     assert list(run_task_dir.glob("*.task")) == []
     assert list(run_task_dir.glob("*.pkl")) == []
     await pool.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("can_kill", [True, False], ids=["exits", "quarantined"])
+async def test_live_worker_reap_failure_releases_slot(tmp_path, monkeypatch, can_kill):
+    """旧 worker 必须退出；无法终止时隔离旧任务目录，再启动替代 worker。"""
+    pool = _pool(tmp_path, monkeypatch, mode="hang")
+    pool._calculate_timeout = MagicMock(return_value=0.15)
+    audio = tmp_path / "stuck.wav"
+    audio.write_bytes(b"stuck")
+    await pool.initialize()
+    process = pool.worker_processes[0]
+
+    async def fail_reap(owned_process, force=False):
+        assert owned_process is process and process.poll() is None
+        raise OSError("injected live-worker reap failure")
+
+    try:
+        with monkeypatch.context() as inject:
+            inject.setattr(pool, "_reap_worker_process", fail_reap)
+            if not can_kill:
+                inject.setattr(process, "kill", MagicMock(side_effect=PermissionError("injected kill failure")))
+            with pytest.raises(OSError, match="injected .* failure"):
+                await pool.generate_with_pool(str(audio))
+        assert (process.poll() is not None) == can_kill
+        assert pool.worker_processes[0] is None
+
+        monkeypatch.setenv("FAKE_POOL_MODE", "success")
+        pool._calculate_timeout = MagicMock(return_value=3)
+        result = await asyncio.wait_for(pool.generate_with_pool(str(audio)), timeout=5)
+        assert result["worker_id"] == 0
+        assert result["worker_pid"] != process.pid
+    finally:
+        await pool.cleanup()
+    assert process.poll() is not None
 
 
 @pytest.mark.asyncio

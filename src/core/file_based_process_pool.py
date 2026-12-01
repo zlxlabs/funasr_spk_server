@@ -67,14 +67,14 @@ class FileBasedProcessPool:
         self.worker_entry_script = worker_entry_script
 
         # 任务目录
-        self._task_root_dir = Path(task_dir)
+        self._task_root_dir = self.task_dir = Path(task_dir)
         self._task_root_dir.mkdir(parents=True, exist_ok=True)
-        self.task_dir = self._task_root_dir
         self._run_task_dir: Optional[Path] = None
 
         # 进程管理
         self.worker_processes: List[Optional[subprocess.Popen]] = []
         self._worker_tasks: Dict[int, _TaskLease] = {}
+        self._quarantined_leases: Dict[int, List[_TaskLease]] = {}
         # generate_with_pool 与 cleanup 共同等待同一个退休 Task，异常原样传递。
         self._worker_releasing: Dict[int, asyncio.Task] = {}
         self._worker_replenish_tasks: Dict[int, asyncio.Task] = {}
@@ -150,23 +150,18 @@ class FileBasedProcessPool:
         if process.poll() is not None:
             await loop.run_in_executor(None, process.wait)
             return
-        if force:
-            process.terminate()
+        if not force:
             try:
                 await loop.run_in_executor(None, process.wait, 1)
+                return
             except subprocess.TimeoutExpired:
-                process.kill()
-                await loop.run_in_executor(None, process.wait, 5)
-            return
+                pass
+        process.terminate()
         try:
             await loop.run_in_executor(None, process.wait, 1)
         except subprocess.TimeoutExpired:
-            process.terminate()
-            try:
-                await loop.run_in_executor(None, process.wait, 1)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                await loop.run_in_executor(None, process.wait, 5)
+            process.kill()
+            await loop.run_in_executor(None, process.wait, 5)
 
     def _remove_owned_paths(self, paths: Tuple[Path, ...]) -> None:
         """只删除当前 lease 明确创建的文件和 Darwin 私有目录。"""
@@ -188,6 +183,11 @@ class FileBasedProcessPool:
         """读取 Popen 保存的 Darwin 私有目录归属，避免 pool 状态重复同步。"""
         return getattr(process, "_worker_private_dirs", ())
 
+    def _worker_task_dir(self, worker_id: int) -> Path:
+        """失败后使用新目录，隔离旧进程及其残留的待消费任务。"""
+        failed = self._quarantined_leases.get(worker_id)
+        return self.task_dir / f"after-{failed[-1].task_id}" if failed else self.task_dir
+
     def _launch_worker_process(self, worker_id: int) -> subprocess.Popen:
         """在当前事件循环内同步启动进程"""
         cmd = [
@@ -196,7 +196,7 @@ class FileBasedProcessPool:
             "--worker-id",
             str(worker_id),
             "--task-dir",
-            str(self.task_dir),
+            str(self._worker_task_dir(worker_id)),
         ]
 
         # 创建日志目录
@@ -259,7 +259,7 @@ class FileBasedProcessPool:
         timeout: int = 300,
     ) -> None:
         """等待 worker 写入 ready 文件"""
-        ready_file = self.task_dir / f"worker_{worker_id}.ready"
+        ready_file = self._worker_task_dir(worker_id) / f"worker_{worker_id}.ready"
         start = time.time()
         loop = asyncio.get_event_loop()
 
@@ -294,8 +294,10 @@ class FileBasedProcessPool:
                     await self._reap_worker_process(process)
                     self._close_worker_log(process)
                     self._remove_owned_paths(self._worker_private_dirs_for_process(process))
-                self.task_dir.joinpath(f"worker_{worker_id}.ready").unlink(missing_ok=True)
-                self.task_dir.joinpath(f"worker_{worker_id}.stop").unlink(missing_ok=True)
+                worker_dir = self._worker_task_dir(worker_id)
+                worker_dir.mkdir(mode=0o700, exist_ok=True)
+                worker_dir.joinpath(f"worker_{worker_id}.ready").unlink(missing_ok=True)
+                worker_dir.joinpath(f"worker_{worker_id}.stop").unlink(missing_ok=True)
                 process = self._launch_worker_process(worker_id)
                 self.worker_processes[worker_id] = process
                 self._worker_starting.add(worker_id)
@@ -547,10 +549,10 @@ class FileBasedProcessPool:
     async def _finish_worker_lease_release(
         self, lease: _TaskLease, force: bool, replenish: bool
     ) -> None:
-        """回收 lease 拥有的 process 与文件，失败时保留归属供 cleanup 重试。"""
-        current_task = asyncio.current_task()
+        """锁外回收进程；失败则把余留资源移交 cleanup，不再占用 slot。"""
+        worker_id = lease.worker_id
+        failed = False
         try:
-            # reap 可能等待 terminate/kill，不能占住全池管理锁阻塞其他 slot。
             await self._reap_worker_process(lease.process, force=force)
             self._remove_owned_paths(
                 (
@@ -561,21 +563,27 @@ class FileBasedProcessPool:
                 )
             )
             self._remove_owned_paths(self._worker_private_dirs_for_process(lease.process))
+            self._close_worker_log(lease.process)
         except BaseException as release_error:
-            logger.error(f"工作进程 {lease.worker_id} 资源回收失败: {release_error}")
+            failed = True
+            logger.error(
+                "POOL-LEASE-RELEASE-FAILED: "
+                f"task_id={lease.task_id} worker_id={worker_id} "
+                f"worker_pid={lease.process.pid} error={release_error!r}"
+            )
+            if lease.process.poll() is None:
+                lease.process.kill()
+                await asyncio.get_running_loop().run_in_executor(None, lease.process.wait, 5)
             raise
-
-        async with self._management_lock:
-            if self._worker_tasks.get(lease.worker_id) is lease:
-                self._worker_tasks.pop(lease.worker_id, None)
-            if self._worker_releasing.get(lease.worker_id) is current_task:
-                self._worker_releasing.pop(lease.worker_id, None)
-            if lease.worker_id < len(self.worker_processes):
-                if self.worker_processes[lease.worker_id] is lease.process:
-                    self.worker_processes[lease.worker_id] = None
-        self._close_worker_log(lease.process)
+        finally:
+            async with self._management_lock:
+                if failed:
+                    self._quarantined_leases.setdefault(worker_id, []).append(lease)
+                self._worker_tasks.pop(worker_id)
+                self._worker_releasing.pop(worker_id)
+                self.worker_processes[worker_id] = None
         if replenish:
-            self._schedule_worker_replenish(lease.worker_id)
+            self._schedule_worker_replenish(worker_id)
 
     def _write_task_json(self, task_file: Path, task_data: Dict[str, Any]) -> None:
         """完整写入任务 JSON 后原子发布 `.task`，避免 worker 读取半文件。"""
@@ -633,21 +641,14 @@ class FileBasedProcessPool:
         local_audio_ext = source_audio_path.suffix or ".wav"
         local_audio_path = self.task_dir / f"{task_id}{local_audio_ext}"
         task_file = self.task_dir / f"worker_pending_{task_id}.task"
-        result_file = (
-            self.task_dir / f"worker_pending_{task_id}.pkl"
-            if use_pickle
-            else self.task_dir / f"worker_pending_{task_id}.result"
+        result_suffix = ".pkl" if use_pickle else ".result"
+        lease = await self._acquire_worker_lease(
+            task_id, task_file, task_file.with_suffix(result_suffix), local_audio_path
         )
-        lease = await self._acquire_worker_lease(task_id, task_file, result_file, local_audio_path)
         worker_id = lease.worker_id
-        task_file = self.task_dir / f"worker_{worker_id}_{task_id}.task"
-        result_file = (
-            self.task_dir / f"worker_{worker_id}_{task_id}.pkl"
-            if use_pickle
-            else self.task_dir / f"worker_{worker_id}_{task_id}.result"
-        )
-        lease.task_file = task_file
-        lease.result_file = result_file
+        task_file = self._worker_task_dir(worker_id) / f"worker_{worker_id}_{task_id}.task"
+        result_file = task_file.with_suffix(result_suffix)
+        lease.task_file, lease.result_file = task_file, result_file
 
         try:
             shutil.copy2(source_audio_path, local_audio_path)
@@ -693,14 +694,9 @@ class FileBasedProcessPool:
                             await self._release_worker_lease(
                                 lease, force=False, replenish=True
                             )
-                        except Exception as release_error:
-                            logger.error(
-                                "POOL-LEASE-RELEASE-FAILED: "
-                                f"task_id={lease.task_id} worker_id={worker_id} "
-                                f"worker_pid={lease.process.pid} error={release_error!r}"
-                            )
-                        else:
-                            lease = None
+                        except Exception:
+                            # 回收异常已记录，不覆盖已成功的推理结果。
+                            pass
                         logger.debug(f"任务 {task_id} 处理成功 (工作进程 {worker_id})")
                         return result_data["result"]
 
@@ -836,6 +832,9 @@ class FileBasedProcessPool:
                 logger.error(f"进程池 cleanup 未完成: {cleanup_error}")
             raise errors[0]
 
+        for quarantined in self._quarantined_leases.values():
+            for lease in quarantined:
+                await self._cleanup_idle_worker(lease.worker_id, lease.process)
         async with self._management_lock:
             if self._worker_tasks or self._worker_releasing:
                 raise RuntimeError("进程池仍有未完成的 worker lease 回收")
@@ -851,6 +850,7 @@ class FileBasedProcessPool:
         async with self._management_lock:
             self.worker_processes.clear()
             self._worker_replenish_tasks.clear()
+            self._quarantined_leases.clear()
             self._run_task_dir = None
             self.task_dir = self._task_root_dir
         self._log_worker_states("清理完成")
