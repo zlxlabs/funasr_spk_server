@@ -74,7 +74,9 @@ class TestBuildEngineConfigReadsConfigField:
         monkeypatch.setattr(sys, "platform", "darwin")
         monkeypatch.setenv("FUNASR_QWEN3_ASR_ENCODER_PROVIDER", "cpu")
         # 重新加载 config 让 env 生效
-        new_config = _config_module.Config.load_from_file(str(tmp_path / "nonexistent.json"))
+        config_file = tmp_path / "config.json"
+        config_file.write_text("{}")
+        new_config = _config_module.Config.load_from_file(config_file)
         monkeypatch.setattr(_config_module, "config", new_config)
 
         cfg = build_engine_config(model_dir="/tmp/fake")
@@ -88,7 +90,9 @@ class TestBuildEngineConfigReadsConfigField:
 
         monkeypatch.setattr(sys, "platform", "linux")
         monkeypatch.setenv("FUNASR_QWEN3_ASR_ENCODER_PROVIDER", "coreml_ane_fe")
-        new_config = _config_module.Config.load_from_file(str(tmp_path / "nonexistent.json"))
+        config_file = tmp_path / "config.json"
+        config_file.write_text("{}")
+        new_config = _config_module.Config.load_from_file(config_file)
         monkeypatch.setattr(_config_module, "config", new_config)
 
         cfg = build_engine_config(model_dir="/tmp/fake")
@@ -102,7 +106,9 @@ class TestBuildEngineConfigReadsConfigField:
 
         monkeypatch.setattr(sys, "platform", "darwin")
         monkeypatch.setenv("FUNASR_QWEN3_ASR_ENCODER_PROVIDER", "cpu")
-        new_config = _config_module.Config.load_from_file(str(tmp_path / "nonexistent.json"))
+        config_file = tmp_path / "config.json"
+        config_file.write_text("{}")
+        new_config = _config_module.Config.load_from_file(config_file)
         monkeypatch.setattr(_config_module, "config", new_config)
 
         cfg = build_engine_config(model_dir="/tmp/fake", onnx_provider="COREML_ANE_FE")

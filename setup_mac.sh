@@ -39,9 +39,9 @@ mkdir -p models uploads temp logs data
 
 # 7. .env 提示
 if [ ! -f ".env" ]; then
-    echo "→ 复制 .env.example 为 .env（需手动编辑配置）"
+    echo "→ 复制 .env.example 为 .env（默认关闭通知与认证）"
     cp .env.example .env
-    echo "  ⚠ 请编辑 .env 中的 FUNASR_WEBHOOK_URL / FUNASR_AUTH_SECRET_KEY"
+    echo "  如需开启通知或认证，请先在 .env 中配置对应的 FUNASR_WEBHOOK_URL 或 FUNASR_AUTH_SECRET_KEY"
 fi
 
 echo ""

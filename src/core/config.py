@@ -303,7 +303,7 @@ class DatabaseConfig(BaseModel):
 
 class NotificationConfig(BaseModel):
     """通知配置"""
-    enabled: bool = True
+    enabled: bool = False
     webhook_url: str = ""
     retry_times: int = 3
     timeout_seconds: int = 10
@@ -376,17 +376,16 @@ class Config(BaseModel):
     observability: ObservabilityConfig = ObservabilityConfig()
 
     @classmethod
-    def load_from_file(cls, config_path: str = "config.json", *, strict: bool = False) -> "Config":
+    def load_from_file(cls, config_path: str | Path | None = None, *, strict: bool = False) -> "Config":
         """
-        从文件加载配置，并支持环境变量覆盖
-        优先级: 环境变量 > config.json > 默认值
+        从文件加载配置；默认使用仓根 config.json，显式路径必须存在。
+        优先级: 环境变量 > profile > config.json > 默认值
 
         strict=True 供只读配置探针使用：文件缺失、不可读或非法 JSON 直接失败，
         不打印包含路径或原始输入的异常；正常服务路径保持历史兼容。
         """
         # 加载 .env 文件
         load_dotenv()
-
         # 从 config.json 加载基础配置
         config_data = cls._load_json_config(config_path, strict=strict)
 
@@ -408,18 +407,19 @@ class Config(BaseModel):
         return config
 
     @classmethod
-    def _load_json_config(cls, config_path: str, *, strict: bool = False) -> Dict[str, Any]:
+    def _load_json_config(cls, config_path: str | Path | None, *, strict: bool = False) -> Dict[str, Any]:
         """从 JSON 文件加载配置"""
-        if not os.path.exists(config_path):
+        path = Path(__file__).resolve().parents[2] / "config.json" if config_path is None else config_path
+        if not os.path.exists(path):
             if strict:
                 raise ConfigFileUnavailableError(ConfigFileUnavailableError.code)
-            logger.warning(f"配置文件 {config_path} 不存在，使用默认配置")
+            if config_path is not None:
+                raise FileNotFoundError(f"配置文件 {path} 不存在")
+            logger.warning(f"配置文件 {path} 不存在，使用默认配置")
             return {}
-
         try:
-            with open(config_path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-
             if not isinstance(data, dict):
                 raise ValueError("configuration root must be an object")
 
