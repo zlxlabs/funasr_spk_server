@@ -1,0 +1,55 @@
+"""真实 WebSocket 帧认证：认证通过前不得进入应用消息阶段。"""
+import asyncio
+import json
+import secrets
+
+import pytest
+import websockets
+from websockets.exceptions import ConnectionClosed
+
+from src.api.websocket_handler import WebSocketHandler
+from src.core.config import config
+from src.utils.auth import create_access_token
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_frame", ["nested-token", "top-level-token", "no-auth", "bad-token"])
+async def test_live_auth_requires_token_in_data(monkeypatch, first_frame):
+    """使用真实签名、首帧 JSON 和服务端关闭帧验证准入，不替换认证逻辑。"""
+    monkeypatch.setattr(config.auth, "enabled", True)
+    monkeypatch.setattr(config.auth, "secret_key", secrets.token_hex(32))
+    token = create_access_token({"sub": "ws-test-user"})
+    if first_frame == "bad-token":
+        # 轮换签名密钥，原 JWT 结构、用户名和有效期均正常，但验签必须失败。
+        monkeypatch.setattr(config.auth, "secret_key", secrets.token_hex(32))
+    frames = {
+        "nested-token": {"type": "auth", "data": {"token": token}},
+        "top-level-token": {"type": "auth", "token": token},
+        "no-auth": {"type": "upload_request", "data": {
+            "file_name": "sample.wav", "file_size": 1, "file_hash": "unused", "token": token,
+        }},
+        "bad-token": {"type": "auth", "data": {"token": token}},
+    }
+
+    handler = WebSocketHandler()
+    async with websockets.serve(handler.handle_connection, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with websockets.connect(f"ws://127.0.0.1:{port}/") as ws:
+            required = json.loads(await asyncio.wait_for(ws.recv(), timeout=2))
+            assert required["type"] == "auth_required"
+            assert handler.connections == {}
+            await ws.send(json.dumps(frames[first_frame]))
+            response = json.loads(await asyncio.wait_for(ws.recv(), timeout=2))
+
+            if first_frame == "nested-token":
+                assert response["type"] == "auth_success"
+                assert response["data"]["user"] == {"username": "ws-test-user"}
+                connected = json.loads(await asyncio.wait_for(ws.recv(), timeout=2))
+                assert connected["type"] == "connected"
+                assert connected["data"]["connection_id"] in handler.connections
+            else:
+                assert response["type"] == "error"
+                assert response["data"]["error"] == "auth_failed"
+                with pytest.raises(ConnectionClosed):
+                    await asyncio.wait_for(ws.recv(), timeout=2)
+                assert handler.connections == {}

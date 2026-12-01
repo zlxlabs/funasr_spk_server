@@ -193,12 +193,11 @@ class WebSocketHandler:
             # 设置超时
             auth_message = await asyncio.wait_for(websocket.recv(), timeout=30.0)
             data = json.loads(auth_message)
-            
-            if data.get("type") != "auth":
+            if not isinstance(data, dict) or data.get("type") != "auth" or not isinstance(data.get("data"), dict):
                 return False
-            
-            token = data.get("token")
-            if not token:
+
+            token = data["data"].get("token")
+            if not isinstance(token, str) or not token:
                 return False
             
             # 验证令牌
