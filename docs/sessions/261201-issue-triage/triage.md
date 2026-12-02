@@ -27,11 +27,11 @@
 
 | 卡 | 覆盖 | 文件 | 依赖 | 验收判据 |
 |---|---|---|---|---|
-| FSP-1 回收失败释放槽位（**主脑验收通过，PR #57 待原生 codex 终审**：tests/unit 1250 passed；基线验红 4F 红在槽位等待超时 / 回收失败后进程存活断言） | #54 | `src/core/file_based_process_pool.py`、`tests/unit/test_pool_release_failure_keeps_result.py` | 无 | 注入 reap 失败：结果返回、下一任务在超时内拿到槽位 |
-| FSP-2 默认装配合法 + 配置路径绑定仓根 | #55 4-7 | `src/core/config.py`、`.env.example`、`setup_mac.sh`、测试 | 无 | 无 `.env` 与模板 `.env` 都能启动；doctor 不再报 configuration_invalid；任意 cwd 读到仓内 config.json |
-| FSP-3 认证帧单一位置 + 握手测试 + 协议文档 | #55 1-3、8、9 | `src/api/websocket_handler.py`、`docs/开发/*`、`tests/unit/test_i1_websocket_protocol_live.py`、新握手测试 | 无 | 真实 WebSocket 握手：选定位置通过、缺帧拒绝；协议测试断言服务端计算值 |
+| FSP-1 回收失败释放槽位（**已合并 PR #58 → `89c2a6d683d0`，取代 #57；原生 Codex r2 PASS + gate 全绿；issue #54 已关闭**） | #54 | `src/core/file_based_process_pool.py`、`tests/unit/test_pool_release_failure_keeps_result.py` | 无 | 注入 reap 失败：结果返回、下一任务在超时内拿到槽位 |
+| FSP-2 默认装配合法 + 配置路径绑定仓根（**已合并 PR #59 → `1a66768fbd5d`；原生 Codex PASS + gate 全绿**；非阻断文档 P2：`docs/部署.md:55` 首次部署示例需补 `FUNASR_NOTIFICATION_ENABLED=true`） | #55 4-7 | `src/core/config.py`、`.env.example`、`setup_mac.sh`、测试 | 无 | 无 `.env` 与模板 `.env` 都能启动；doctor 不再报 configuration_invalid；任意 cwd 读到仓内 config.json |
+| FSP-3 认证帧单一位置 + 握手测试 + 协议文档（**已合并 PR #60 → `c0998b76e759`；原生 Codex PASS + gate 全绿；issue #55 已关闭**；已开跨仓追踪单 `zlxlabs/VideoTranscriptAPI#388`；非阻断 P3：协议测试 `create_task.await_args` 取最后一次 + 读帧 helper 跳过首帧） | #55 1-3、8、9 | `src/api/websocket_handler.py`、`docs/开发/*`、`tests/unit/test_i1_websocket_protocol_live.py`、新握手测试 | 无 | 真实 WebSocket 握手：选定位置通过、缺帧拒绝；协议测试断言服务端计算值 |
 
-#55 由 FSP-2、FSP-3 分修，派卡时按卡建子 issue；#54 由 FSP-1 一卡修。
+**全仓结案**：open 缺陷单 #54、#55 已 100% 落地并带证据关闭；#9 非本仓已关闭。
 
 ## 四、双顾问要点（全文见合集主文件第五节）
 
@@ -43,12 +43,13 @@
 
 | 卡号 | PR | 第几轮 | 打回来源 | 问题类型 | 一句话原因 | 返修方式 |
 |---|---|---|---|---|---|---|
+| FSP-1 | #57 | 1 | 原生 Codex 终审 P1 | 槽位释放前提不足 | 回收失败时未确保旧 worker 进程已不可占用资源即释放槽位；另记 P2-2 待办 | 新卡 `impl-fsp-slot-release-r2`（codex-pi-sol），PR #58 取代 #57 |
 
 ## 六、待用户批准
 
-| 事项 | 说明 |
-|---|---|
-| 生产部署 | 合并后不自动部署；是否部署由用户决定 |
+| 事项 | 说明 | 推荐选项 |
+|---|---|---|
+| 生产部署 | 合并后不自动部署（含 #54 PR #58、#55 PR #59/#60）；生产开启 WebSocket 认证前需先完成 `zlxlabs/VideoTranscriptAPI#388` | 确认部署窗口后手工部署（开启认证前先合 VideoTranscriptAPI#388） |
 
 ## 七、流程摩擦记录
 
