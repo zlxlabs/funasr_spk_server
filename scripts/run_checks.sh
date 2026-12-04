@@ -27,12 +27,10 @@ case "$MODE" in
     echo "==> 完成 (仅 unit)。改了 FunASR 路径? 跑: bash scripts/run_checks.sh --parity"
     ;;
   --parity)
-    echo "==> FunASR parity + ws e2e (真模型, ~2-3min)"
-    # 显式钉 funasr 引擎 + 关 .env 引擎覆盖污染 (见 docs project_test_env_pitfalls)
+    echo "==> FunASR parity + integration suite (真实模型, 视环境耗时)"
+    # 覆盖原约定的 tests/integration/ 全套，避免 parity 指针缩窄测试范围。
     FUNASR_RUN_INTEGRATION=1 FUNASR_DEFAULT_ENGINE=funasr \
-      "$PY" -m pytest \
-      tests/integration/test_parity_funasr_semantic.py \
-      tests/integration/test_funasr_server_websocket_e2e.py -q
+      "$PY" -m pytest tests/integration/ -q
     echo "==> parity 通过 = FunASR 路径改动安全"
     ;;
   --all)

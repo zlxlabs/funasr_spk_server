@@ -13,25 +13,14 @@ risk-tier: personal
 # 测试约定（PR1 之后启用）
 
 ## pytest 套件
-- 测试目录三层：
-  - `tests/unit/` — 单元测试（mock 外部依赖，毫秒级）
-  - `tests/integration/` — 端到端集成（含真实 FunASR 模型）
-  - `tests/manual/` — 历史手工脚本（**不在 pytest 收集范围**），仅作复现参考
-- 推荐命令：`venv/bin/python -m pytest`（venv 的 pytest binary shebang 漂移，用 `-m pytest` 走 venv python）
-- integration 默认 skip，需 `FUNASR_RUN_INTEGRATION=1` 才跑
+- `tests/unit/` 是单元测试，`tests/integration/` 是端到端集成测试；`tests/manual/` 为历史脚本，不默认收集。
 
 ## TDD 流程
 - 新功能 / 改 bug 都先写测试再改代码
 - 红 → 绿 → commit 是最小单位，**不要积累多个改动一次性提交**
 - 每个 commit message 写清楚改了什么 + 解决什么问题
 
-## Parity 测试
-- 改动 FunASR 路径（schemas / database / task_manager / websocket_handler / funasr_transcriber）后必跑：
-  ```
-  FUNASR_RUN_INTEGRATION=1 venv/bin/python -m pytest tests/integration/
-  ```
-- 通过 = 改动安全；失败 = 你改坏了 FunASR 路径，回去查
-- golden baseline 在 `tests/fixtures/golden/`，由首次运行自动生成
+改动 FunASR 路径后必跑 parity：`bash scripts/run_checks.sh --parity`。
 
 # ASR 引擎架构
 
@@ -44,7 +33,7 @@ risk-tier: personal
 
 ### ⚠️ Qwen3 worker audio 转换的边界
 
-`src/core/qwen3_worker_process.py` 对 sherpa-supported 格式（`{.wav, .flac, .ogg, .mp3, .opus}`）**跳过** ffmpeg `convert_to_wav`，仅 m4a/aac/mp4/mov/webm 走转码（sherpa libsndfile/librosa fallback 读不了）。**不要为了"统一"把所有格式都 ffmpeg 转 wav** — 调研（`docs/开发/archive/spk-over-detect-归因调研结果.md`）证明 ffmpeg→wav 即使保持 16kHz mono 也会改变 audio 字节，通过 pyannote+TitaNet embedding 放大，触发 sherpa diarize FastClustering over-detect（60min-2spk 真实场景 → 4 spk）。
+`src/core/qwen3_worker_process.py` 对 sherpa-supported 格式跳过 ffmpeg 转 wav；勿为统一而全量转码，原因见 `tests/unit/test_qwen3_worker_skip_ffmpeg_for_sherpa.py` docstring 与 `docs/开发/archive/spk-over-detect-归因调研结果.md`。
 
 ## 关键架构决策
 
@@ -88,20 +77,20 @@ PROFILE / auto sentinel / vendor / fail-fast / 切引擎手册：`docs/开发/Co
 
 # 任务队列与高负载
 
-- **⚠️ codex 窟窿**: `create_task` 先写 `self.tasks`,`submit_task` 才查容量;队列满**必须 `self.tasks.pop(task_id)` 回滚**,否则被拒 PENDING 永不终态 → 永久泄漏。学习: [[见 task_create_before_queue_check_leak]]。
+- 队列满时回滚 `self.tasks`，避免遗留 PENDING 任务；锁定测试：`tests/unit/test_ws_upload_lifecycle.py::TestQueueFullRollback.test_queue_full_rolls_back_self_tasks`。
 详见 `docs/开发/任务队列与可观测性.md`、`docs/开发/2026-06-16-高负载队列机制-止血修复计划.md`、`docs/开发/2026-06-16-异步轮询契约-设计定案与落地计划.md`、`docs/开发/2026-06-17-P4小硬化-A1缓存sizecap-A2孤儿文件-落地计划.md`。
 
 # 可观测性
 
-⚠️ **铁律：见 `Upgrade: websocket` 头一律 `return None` 放行**（不管路径）——否则客户端连 `ws://host:port/`（根路径）会被 `/` 的 HTML 状态页拦成 HTTP 200，握手失败"无法连接到服务器"（生产事故 2026-06-17）。HTTP 端点只服务**非升级**请求；ws 握手永远穿透。`test_http_endpoints_live.py` 连根路径 `/` 钉死。
+ws 握手必须穿透 HTTP 端点处理；根路径升级由 `tests/unit/test_http_endpoints_live.py` 锁定（事故背景：`docs/开发/2026-06-17-根路径ws握手被HTML状态页劫持-事故retro.md`）。
 详见 `docs/开发/任务队列与可观测性.md`、`docs/开发/2026-06-16-可观测性仪表盘与测试加固-设计定案与落地计划.md`、`docs/开发/2026-06-17-根路径ws握手被HTML状态页劫持-事故retro.md`。
 
 # DB 缓存
 
-**⚠️ 时间戳比较铁律**:DB 用 SQLite `CURRENT_TIMESTAMP`(空格分隔),cutoff 必须 `strftime("%Y-%m-%d %H:%M:%S")` 对齐,**禁用 `isoformat()`**(`T` 分隔字符串比较 `'T'>' '` 误删 cutoff 同日晚于 cutoff 时刻的行,旧 regression 已修)。
+**⚠️ SQLite cutoff 字符串比较**：cutoff 用 `strftime("%Y-%m-%d %H:%M:%S")` 与 `CURRENT_TIMESTAMP` 对齐；该场景勿用 `isoformat()`（`T` 与空格的字典序会误判）。锁定测试：`tests/unit/test_database_cache_sizecap.py`。
 详见 `docs/开发/任务队列与可观测性.md`、`docs/开发/2026-06-17-P4小硬化-A1缓存sizecap-A2孤儿文件-落地计划.md`。
 
 # 部署约定
 
-本项目仅在 macOS Apple Silicon 上运行（依赖 MPS GPU 加速）。**不要调用全局 `docker-deploy` skill**。
+生产目标是 Mac Studio（FunASR）；Linux + NVIDIA CUDA 是受支持路径（Qwen3，`cuda_prod`/`cuda_dev`），见 `docs/部署.md`。**不要调用全局 `docker-deploy` skill**。
 prod/dev 隔离与启停见 `docs/部署.md`。
