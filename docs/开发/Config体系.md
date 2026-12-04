@@ -31,7 +31,7 @@ defaults < config.json < FUNASR_PROFILE < FUNASR_* env
 
 pool 全 profile 默认 1（2026-06-10 拍板）：3060 12GB 实测 pool=2 + word_align 双 MMS CUDA session 撞显存 OOM（fallback 不挂但词级时间戳静默丢失）。并发需求用 `FUNASR_QWEN3_POOL_SIZE` env 按机器显存/内存显式开。
 
-用法: `FUNASR_PROFILE=cuda_dev venv/bin/python run_server.py`. 未知 profile name → warn + ignore, 不挂. 加新 profile 改 `src/core/config.py` 的 `PROFILES` dict.
+用法: `FUNASR_PROFILE=cuda_dev venv/bin/python run_server.py`. 未知 profile name → warn + ignore, 不挂. 加新 profile 改 `src/core/config_profiles.py` 的 `PROFILES` dict.
 
 ## "auto" sentinel 字段 (Pydantic model_validator 解析)
 
@@ -113,7 +113,7 @@ FUNASR_PROFILE=mac_dev FUNASR_DEFAULT_ENGINE=qwen3 venv/bin/python run_server.py
 ├── 是 → 改文件
 │       ├── 单机日常用法         → 本机 .env 写 FUNASR_PROFILE=xxx
 │       ├── 多机同环境共用       → config.json (但 profile 通常已够用)
-│       └── 加一个新部署目标     → src/core/config.py 的 PROFILES dict
+│       └── 加一个新部署目标     → src/core/config_profiles.py 的 PROFILES dict
 └── 否 (一次性 / 调试) → 命令行 export FUNASR_xxx=yyy
 ```
 
@@ -127,7 +127,7 @@ FUNASR_PROFILE=mac_dev FUNASR_DEFAULT_ENGINE=qwen3 venv/bin/python run_server.py
    ```bash
    FUNASR_PROFILE=mac_dev FUNASR_DEFAULT_ENGINE=qwen3 venv/bin/python run_server.py
    ```
-3. **加新部署目标** (新机器 / 新硬件配置) — 改 `src/core/config.py:PROFILES`:
+3. **加新部署目标** (新机器 / 新硬件配置) — 改 `src/core/config_profiles.py:PROFILES`:
    ```python
    PROFILES = {
        ...
