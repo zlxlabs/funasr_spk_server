@@ -33,7 +33,7 @@ risk-tier: personal
 
 ### ⚠️ Qwen3 worker audio 转换的边界
 
-`src/core/qwen3_worker_process.py` 对 sherpa-supported 格式跳过 ffmpeg 转 wav；勿为统一而全量转码，原因见 `tests/unit/test_qwen3_worker_skip_ffmpeg_for_sherpa.py` docstring 与 `docs/开发/archive/spk-over-detect-归因调研结果.md`。
+`tests/unit/test_qwen3_worker_skip_ffmpeg_for_sherpa.py::TestSherpaSupportedFormatsSkipFfmpeg.test_sherpa_supported_extension_skips_convert_to_wav` 锁定 sherpa-supported 格式跳过 ffmpeg；勿为统一而全量转码，原因见该测试 docstring 与 `docs/开发/archive/spk-over-detect-归因调研结果.md`。
 
 ## 关键架构决策
 
@@ -77,17 +77,17 @@ PROFILE / auto sentinel / vendor / fail-fast / 切引擎手册：`docs/开发/Co
 
 # 任务队列与高负载
 
-- 队列满时回滚 `self.tasks`，避免遗留 PENDING 任务；锁定测试：`tests/unit/test_ws_upload_lifecycle.py::TestQueueFullRollback.test_queue_full_rolls_back_self_tasks`。
+- 队列满时回滚 `self.tasks`，避免遗留 PENDING 任务；锁定测试：`tests/unit/test_task_manager_queue_resilience.py::TestQueueFullRollback.test_queue_full_rolls_back_self_tasks`。
 详见 `docs/开发/任务队列与可观测性.md`、`docs/开发/2026-06-16-高负载队列机制-止血修复计划.md`、`docs/开发/2026-06-16-异步轮询契约-设计定案与落地计划.md`、`docs/开发/2026-06-17-P4小硬化-A1缓存sizecap-A2孤儿文件-落地计划.md`。
 
 # 可观测性
 
-ws 握手必须穿透 HTTP 端点处理；根路径升级由 `tests/unit/test_http_endpoints_live.py` 锁定（事故背景：`docs/开发/2026-06-17-根路径ws握手被HTML状态页劫持-事故retro.md`）。
+ws 握手必须穿透 HTTP 端点处理；根路径升级由 `tests/unit/test_http_endpoints_live.py::test_live_health_metrics_and_ws_upgrade` 锁定（事故背景：`docs/开发/2026-06-17-根路径ws握手被HTML状态页劫持-事故retro.md`）。
 详见 `docs/开发/任务队列与可观测性.md`、`docs/开发/2026-06-16-可观测性仪表盘与测试加固-设计定案与落地计划.md`、`docs/开发/2026-06-17-根路径ws握手被HTML状态页劫持-事故retro.md`。
 
 # DB 缓存
 
-**⚠️ SQLite cutoff 字符串比较**：cutoff 用 `strftime("%Y-%m-%d %H:%M:%S")` 与 `CURRENT_TIMESTAMP` 对齐；该场景勿用 `isoformat()`（`T` 与空格的字典序会误判）。锁定测试：`tests/unit/test_database_cache_sizecap.py`。
+**⚠️ SQLite cutoff 字符串比较**：cutoff 用 `strftime("%Y-%m-%d %H:%M:%S")` 与 `CURRENT_TIMESTAMP` 对齐；该场景勿用 `isoformat()`（`T` 与空格的字典序会误判）。锁定测试：`tests/unit/test_database_cache_sizecap.py::TestTimestampRegression.test_boundary_row_newer_than_cutoff_is_kept`。
 详见 `docs/开发/任务队列与可观测性.md`、`docs/开发/2026-06-17-P4小硬化-A1缓存sizecap-A2孤儿文件-落地计划.md`。
 
 # 部署约定
