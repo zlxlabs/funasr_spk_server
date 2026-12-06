@@ -327,6 +327,8 @@ class MlxASREngine:
         self.model = None
         self.tokenizer = None
         self.session = None
+        # 防重新加载新版本后残留旧 revision (已加载映射只对活引擎有意义)
+        _LOADED_MLX_REVISIONS.pop(self.model_id, None)
         if mx is not None:
             _clear_mlx_cache(mx)
         logger.info("MLX ASR 引擎已释放 (引用置空)")
@@ -344,14 +346,43 @@ def resolve_hf_snapshot_revision(model_path: Optional[str]) -> Optional[str]:
     return None
 
 
+# 进程级「已实际加载」revision 映射: model_id → 本次 build_mlx_engine 解析出的 revision
+_LOADED_MLX_REVISIONS: dict = {}
+
+
+def reset_loaded_mlx_revisions() -> None:
+    """清空已加载 revision 映射 (测试隔离用; 生产进程内单例池无需调用)."""
+    _LOADED_MLX_REVISIONS.clear()
+
+
 def resolve_cached_mlx_revision(model_id: str) -> Optional[str]:
-    """探测 HF hub 缓存已下载 revision (无缓存 → None, 配方摘要写 None)."""
+    """解析 MLX 模型的权威 revision (缓存配方摘要用); 无权威真源 → None.
+
+    四层权威真源 (严禁按 snapshots/ 目录名字典序猜选 —— 会静默缓存错配):
+    1. 进程内已加载模型的实际 revision (_LOADED_MLX_REVISIONS);
+    2. model_id 本身是 snapshots/<rev> 本地路径;
+    3. HF 缓存 refs/main 指针 (指向的 snapshot 目录须存在, 否则 None);
+    4. 无 refs/main 且仅 1 个 snapshot → 取该唯一目录; >=2 个 → None + 告警.
+    """
+    if model_id in _LOADED_MLX_REVISIONS:
+        return _LOADED_MLX_REVISIONS[model_id]
+    if "snapshots" in Path(model_id).parts:
+        return resolve_hf_snapshot_revision(model_id)
     base = os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface")
-    snapshots = Path(base) / "hub" / ("models--" + model_id.replace("/", "--")) / "snapshots"
-    if not snapshots.is_dir():
-        return None
-    revs = sorted(p.name for p in snapshots.iterdir() if p.is_dir())
-    return revs[-1] if revs else None
+    repo = Path(base) / "hub" / ("models--" + model_id.replace("/", "--"))
+    ref_main = repo / "refs" / "main"
+    if ref_main.is_file():
+        ref_rev = ref_main.read_text(encoding="utf-8").strip()
+        return ref_rev if ref_rev and (repo / "snapshots" / ref_rev).is_dir() else None
+    snapshots = repo / "snapshots"
+    revs = sorted(p.name for p in snapshots.iterdir() if p.is_dir()) if snapshots.is_dir() else []
+    if len(revs) == 1:
+        return revs[0]
+    if len(revs) >= 2:
+        logger.warning(
+            f"QWEN3-MLX-REVISION-AMBIGUOUS: {model_id} 有 {len(revs)} 个 snapshot 且无 refs/main, 拒绝猜选"
+        )
+    return None
 
 
 def _resolve_session_model_path(session: Any, model: Any, model_id: str) -> str:
@@ -409,6 +440,7 @@ def build_mlx_engine(
     tokenizer = session.tokenizer
     resolved = _resolve_session_model_path(session, model, model_id)
     revision = resolve_hf_snapshot_revision(resolved)
+    _LOADED_MLX_REVISIONS[model_id] = revision  # 记录实际加载的 revision (配方真源)
     if quant_bits in (4, 8) and not getattr(model, "quantized", False):
         mlx_nn.quantize(model, bits=quant_bits, group_size=64)
         logger.info(f"MLX 模型已量化: bits={quant_bits} group_size=64")

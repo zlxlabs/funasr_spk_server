@@ -35,6 +35,7 @@ from src.core.qwen3.asr_mlx import (
     decode_batched_prompts,
     detect_token_repetition,
     get_mlx_memory_stats,
+    reset_loaded_mlx_revisions,
     resolve_cached_mlx_revision,
     resolve_hf_snapshot_revision,
     run_asr_mlx,
@@ -43,6 +44,26 @@ from src.core.qwen3.asr_mlx import (
 
 
 # ==================== 1. 音频低能量切分 ====================
+
+
+@pytest.fixture(autouse=True)
+def _isolate_loaded_revisions():
+    """进程级 _LOADED_MLX_REVISIONS 跨用例隔离 (build_mlx_engine 会写入该映射)."""
+    reset_loaded_mlx_revisions()
+    yield
+    reset_loaded_mlx_revisions()
+
+
+def _make_hf_hub(tmp_path, monkeypatch, revs, ref_main=None, model_id="Qwen/Qwen3-ASR-1.7B"):
+    """构造 HF hub 缓存布局 snapshots/<rev> (+ 可选 refs/main), 并把 HF_HOME 指过去."""
+    repo = tmp_path / "hub" / ("models--" + model_id.replace("/", "--"))
+    for rev in revs:
+        (repo / "snapshots" / rev).mkdir(parents=True)
+    if ref_main is not None:
+        (repo / "refs").mkdir(parents=True)
+        (repo / "refs" / "main").write_text(ref_main + "\n", encoding="utf-8")
+    monkeypatch.setenv("HF_HOME", str(tmp_path))
+    return repo
 
 
 class TestSplitAudioLowEnergyChunks:
@@ -858,14 +879,60 @@ class TestBuildMlxEngine:
         assert resolve_hf_snapshot_revision("/plain/path/model") is None
         assert resolve_hf_snapshot_revision(None) is None
 
-    def test_resolve_cached_mlx_revision(self, monkeypatch, tmp_path):
-        hub = tmp_path / "hub" / "models--Qwen--Qwen3-ASR-1.7B" / "snapshots"
-        (hub / "aaa").mkdir(parents=True)
-        (hub / "bbb").mkdir(parents=True)
-        monkeypatch.setenv("HF_HOME", str(tmp_path))
-        assert resolve_cached_mlx_revision("Qwen/Qwen3-ASR-1.7B") == "bbb"
+    def test_resolve_cached_revision_prefers_actually_loaded(self, fake_mlx, tmp_path, monkeypatch):
+        """优先级 1: 已加载模型的实际 revision 胜过 refs/main 与字典序更大的 snapshot."""
+        _make_hf_hub(tmp_path, monkeypatch, ["aaa111", "zzz999"], ref_main="zzz999")
+        engine = build_mlx_engine("Qwen/Qwen3-ASR-1.7B", quant_bits=4)
+        assert engine.model_revision == "abc123def456", "fake 模型解析到 snapshots/abc123def456"
+        assert resolve_cached_mlx_revision("Qwen/Qwen3-ASR-1.7B") == "abc123def456"
+
+    def test_resolve_cached_revision_uses_refs_main_not_lexicographic(
+        self, fake_mlx, tmp_path, monkeypatch
+    ):
+        """优先级 3: refs/main 指向 aaa111 时必须返回 aaa111 (zzz999 字典序更大也不选)."""
+        _make_hf_hub(tmp_path, monkeypatch, ["aaa111", "zzz999"], ref_main="aaa111")
+        assert resolve_cached_mlx_revision("Qwen/Qwen3-ASR-1.7B") == "aaa111"
+
+    def test_resolve_cached_revision_refs_main_target_missing(self, fake_mlx, tmp_path, monkeypatch):
+        """refs/main 指向不存在的 snapshot → 缓存不完整, 返回 None 绝不猜选."""
+        _make_hf_hub(tmp_path, monkeypatch, ["aaa111", "zzz999"], ref_main="ghost000")
+        assert resolve_cached_mlx_revision("Qwen/Qwen3-ASR-1.7B") is None
+
+    def test_resolve_cached_revision_single_snapshot_without_refs(
+        self, fake_mlx, tmp_path, monkeypatch
+    ):
+        """优先级 4a: 无 refs/main 且仅 1 个 snapshot → 返回该唯一目录名."""
+        _make_hf_hub(tmp_path, monkeypatch, ["only111"])
+        assert resolve_cached_mlx_revision("Qwen/Qwen3-ASR-1.7B") == "only111"
+
+    def test_resolve_cached_revision_ambiguous_multi_snapshot(
+        self, fake_mlx, tmp_path, monkeypatch, spy_logger
+    ):
+        """优先级 4b: 无 refs/main 且 >=2 个 snapshot → None + QWEN3-MLX-REVISION-AMBIGUOUS."""
+        _make_hf_hub(tmp_path, monkeypatch, ["aaa111", "zzz999"])
+        assert resolve_cached_mlx_revision("Qwen/Qwen3-ASR-1.7B") is None
+        assert any("QWEN3-MLX-REVISION-AMBIGUOUS" in m for m in spy_logger.messages), (
+            f"多 snapshot 必须告警, got {spy_logger.messages}"
+        )
+
+    def test_resolve_cached_revision_from_model_id_snapshot_layout(self, fake_mlx, tmp_path, monkeypatch):
+        """优先级 2: model_id 本身是 snapshots/<rev> 本地路径 → 直接取该 rev."""
+        _make_hf_hub(tmp_path, monkeypatch, ["aaa111", "zzz999"])
+        local = "/models/Qwen3-ASR-1.7B/snapshots/aaa111"
+        assert resolve_cached_mlx_revision(local) == "aaa111"
+
+    def test_resolve_cached_revision_no_cache_returns_none(self, fake_mlx, tmp_path, monkeypatch):
+        _make_hf_hub(tmp_path, monkeypatch, [])
         monkeypatch.setenv("HF_HOME", str(tmp_path / "empty"))
         assert resolve_cached_mlx_revision("Qwen/Qwen3-ASR-1.7B") is None
+
+    def test_cleanup_drops_loaded_revision(self, fake_mlx, tmp_path, monkeypatch):
+        """cleanup() 后不再返回陈旧的已加载 revision (防重新加载新版本后残留旧值)."""
+        _make_hf_hub(tmp_path, monkeypatch, ["aaa111"])
+        engine = build_mlx_engine("Qwen/Qwen3-ASR-1.7B", quant_bits=4)
+        assert resolve_cached_mlx_revision("Qwen/Qwen3-ASR-1.7B") == "abc123def456"
+        engine.cleanup()
+        assert resolve_cached_mlx_revision("Qwen/Qwen3-ASR-1.7B") == "aaa111"
 
     def test_get_mlx_memory_stats(self, fake_mlx):
         stats = get_mlx_memory_stats()
