@@ -334,3 +334,101 @@ class TestEngineSingletonReuse:
             await transcriber.transcribe(audio_path=str(audio), task_id="t1", output_format="json")
             await transcriber.transcribe(audio_path=str(audio), task_id="t2", output_format="json")
         assert mock_build.call_count == 1, f"engine 应该只构造 1 次, 实际 {mock_build.call_count}"
+
+
+# ==================== Card A2: MLX 后端路由 / raw_result 元数据 / cleanup ====================
+
+
+class TestMlxBackendRouting:
+    """asr_backend="mlx" 走 run_asr_mlx; gguf 默认路径模块级 patch 兼容由既有用例锁定."""
+
+    @pytest.fixture
+    def mlx_transcriber(self):
+        from src.core.qwen3_transcriber import Qwen3DiarizeTranscriber
+
+        return Qwen3DiarizeTranscriber(
+            asr_model_dir="/fake/qwen3-asr",
+            segmentation_model="/fake/seg.onnx",
+            embedding_model="/fake/emb.onnx",
+            asr_backend="mlx",
+            mlx_model_id="Qwen/Qwen3-ASR-1.7B",
+            mlx_quant_bits=4,
+            mlx_batch_size=16,
+            mlx_chunk_sec=30.0,
+        )
+
+    def _fake_mlx_asr_result(self):
+        from src.core.qwen3.asr import ASRResult
+
+        return ASRResult(
+            text="你好", items=[], chunks=[], duration=10.0, elapsed=1.0, rtf=0.1,
+            peak_rss_mb=100.0, rss_delta_mb=10.0,
+            backend="mlx", model_id="Qwen/Qwen3-ASR-1.7B",
+            model_revision="abc123def456", metadata={"decode_mode": "greedy"},
+        )
+
+    async def test_mlx_routes_to_run_asr_mlx(self, mlx_transcriber, tmp_path):
+        audio = tmp_path / "x.wav"
+        audio.write_bytes(b"\x00")
+        fake_engine = object()
+        with patch("src.core.qwen3_transcriber.build_mlx_engine", return_value=fake_engine) as mock_build, \
+             patch("src.core.qwen3_transcriber.run_asr_mlx", return_value=self._fake_mlx_asr_result()) as mock_run, \
+             patch("src.core.qwen3_transcriber.run_diarization_dispatched", return_value=_fake_turns()), \
+             patch("src.core.qwen3_transcriber.calculate_file_hash", new=AsyncMock(return_value="h")):
+            result, raw = await mlx_transcriber.transcribe(
+                audio_path=str(audio), task_id="t-mlx", output_format="json",
+            )
+        mock_build.assert_called_once_with(
+            model_id="Qwen/Qwen3-ASR-1.7B", quant_bits=4,
+            batch_size=16, chunk_sec=30.0,
+        )
+        assert mock_run.call_count >= 1
+        assert raw["asr_backend"] == "mlx"
+        assert raw["asr_model_id"] == "Qwen/Qwen3-ASR-1.7B"
+        assert raw["asr_model_revision"] == "abc123def456"
+        assert raw["asr_metadata"] == {"decode_mode": "greedy"}
+        assert result.segments, "标准 TranscriptionResult 正常产出"
+
+    async def test_default_gguf_ignores_mlx_fields(self, tmp_path):
+        """gguf 默认: 不 import/不调 MLX 路径, build_engine/run_asr 模块级 patch 照常生效."""
+        from src.core.qwen3_transcriber import Qwen3DiarizeTranscriber
+
+        tx = Qwen3DiarizeTranscriber(
+            asr_model_dir="/fake/qwen3-asr",
+            segmentation_model="/fake/seg.onnx",
+            embedding_model="/fake/emb.onnx",
+        )
+        audio = tmp_path / "x.wav"
+        audio.write_bytes(b"\x00")
+        with patch("src.core.qwen3_transcriber.run_asr", return_value=_fake_asr_result()) as mock_run, \
+             patch("src.core.qwen3_transcriber.run_asr_mlx") as mock_mlx_run, \
+             patch("src.core.qwen3_transcriber.build_engine", return_value=object()), \
+             patch("src.core.qwen3_transcriber.run_diarization_dispatched", return_value=_fake_turns()), \
+             patch("src.core.qwen3_transcriber.calculate_file_hash", new=AsyncMock(return_value="h")):
+            _, raw = await tx.transcribe(audio_path=str(audio), task_id="t", output_format="json")
+        mock_run.assert_called()
+        mock_mlx_run.assert_not_called()
+        assert raw["asr_backend"] == "gguf"
+        assert "asr_model_id" not in raw, "gguf 不得写 MLX 元数据键"
+
+    def test_cleanup_releases_engine(self, mlx_transcriber):
+        calls = []
+
+        class _Engine:
+            def cleanup(self):
+                calls.append(1)
+
+        mlx_transcriber._asr_engine = _Engine()
+        mlx_transcriber.cleanup()
+        assert calls == [1]
+        assert mlx_transcriber._asr_engine is None, "cleanup 后引擎引用必须置空"
+
+    def test_cleanup_without_engine_is_noop(self, mlx_transcriber):
+        mlx_transcriber._asr_engine = None
+        mlx_transcriber.cleanup()  # 不抛即通过
+
+    def test_cleanup_gguf_engine_without_cleanup_attr(self, transcriber):
+        """gguf vendor 引擎无 cleanup 属性 → 幂等跳过不抛."""
+        transcriber._asr_engine = object()
+        transcriber.cleanup()
+        assert transcriber._asr_engine is None
