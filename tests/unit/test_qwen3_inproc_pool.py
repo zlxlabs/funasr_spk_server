@@ -262,7 +262,7 @@ def _md5_of(path) -> str:
 
 
 class TestAudioPrepIntegration:
-    """Qwen3InProcPool.transcribe 必须走共享 prepare_qwen3_audio_input 入口:
+    """Qwen3InProcPool.transcribe 必须走 async_prepare_qwen3_audio_input:
     非支持格式转码喂模型, 结果 file_name/file_hash 回填原始上传文件, 临时 wav 即时清理."""
 
     async def test_m4a_converted_and_identity_restored(self, tmp_path):
@@ -349,6 +349,20 @@ class _TxNoCleanup:
         return None
 
 
+class _TxCleanupBoom:
+    """cleanup 抛 RuntimeError 的 fake tx。"""
+
+    def __init__(self):
+        self.cleaned = 0
+
+    async def initialize(self):
+        return None
+
+    async def cleanup(self):
+        self.cleaned += 1
+        raise RuntimeError("tx cleanup boom")
+
+
 class TestPoolCleanup:
     async def test_cleanup_awaits_tx_cleanup_and_clears_pool(self):
         from src.core.qwen3_inproc_pool import Qwen3InProcPool
@@ -389,3 +403,47 @@ class TestPoolCleanup:
 
         pool = Qwen3InProcPool(pool_size=1, transcriber_factory=lambda: MagicMock())
         await pool.cleanup()  # 未 init 也不得抛错
+
+    async def test_cleanup_continues_when_one_tx_raises_and_resets(self):
+        """单个 tx.cleanup 抛错不得跳过其余 tx，且池状态仍要重置并可再次 initialize。"""
+        from io import StringIO
+
+        from loguru import logger
+
+        from src.core.qwen3_inproc_pool import Qwen3InProcPool
+
+        boom = _TxCleanupBoom()
+        second = _TxCleanup()
+        produced = []
+
+        def factory():
+            if not produced:
+                produced.append(boom)
+                return boom
+            if len(produced) == 1:
+                produced.append(second)
+                return second
+            tx = _TxCleanup()
+            produced.append(tx)
+            return tx
+
+        pool = Qwen3InProcPool(pool_size=2, transcriber_factory=factory)
+        await pool.initialize()
+        sink = StringIO()
+        handler_id = logger.add(sink, level="WARNING")
+        try:
+            await pool.cleanup()
+        finally:
+            logger.remove(handler_id)
+        text = sink.getvalue()
+        assert boom.cleaned == 1
+        assert second.cleaned == 1, "第 1 个 tx 抛错后第 2 个 cleanup 仍必须被调用"
+        assert "QWEN3-INPROC-POOL-TX-CLEANUP-FAILED" in text
+        assert "idx=0" in text
+        assert "tx cleanup boom" in text
+        assert pool._txs == []
+        assert pool._initialized is False
+        await pool.initialize()
+        assert pool._initialized is True
+        assert len(pool._txs) == 2
+        assert all(tx is not boom and tx is not second for tx in pool._txs)

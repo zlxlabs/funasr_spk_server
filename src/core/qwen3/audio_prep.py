@@ -10,17 +10,20 @@ librosa fallback) 能直读 {wav, flac, ogg, mp3, opus}, 一律跳过 ffmpeg; �
 (缓存 key 依据), 由 apply_prepared_identity 统一回填。
 
 两个消费者:
-- src/core/qwen3_worker_process.py (multi-process worker, 同步上下文)
-- src/core/qwen3_inproc_pool.py:Qwen3InProcPool.transcribe (asyncio loop 内)
+- src/core/qwen3_worker_process.py (multi-process worker, 同步 prepare_qwen3_audio_input)
+- src/core/qwen3_inproc_pool.py:Qwen3InProcPool.transcribe
+  (asyncio loop, async_prepare_qwen3_audio_input, 不阻塞 event loop)
 """
 from __future__ import annotations
 
 import asyncio
 import concurrent.futures
 import os
-from contextlib import contextmanager
+import uuid
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
-from typing import Iterator, Optional
+from pathlib import Path
+from typing import AsyncIterator, Iterator, Optional
 
 from loguru import logger
 
@@ -60,11 +63,33 @@ class PreparedAudioInput:
             pass
 
 
-def _hash_original_file(audio_path: str) -> str:
-    """计算原始文件 hash, 同步与 asyncio loop 两种上下文都可用.
+def _make_unique_converted_wav_path(audio_path: str) -> str:
+    """同目录独占临时 wav：`<stem>.<uuid12>.converted.wav`，每次调用路径不同。
 
-    calculate_file_hash 是 async (aiofiles); worker 进程直接 asyncio.run,
-    InProc 池已在 event loop 内 — 丢到旁线线程起独立 loop, 不嵌套不阻塞。
+    仍以 `.converted.wav` 结尾，供 lease 清理按 `<stem>*.converted.wav` 回收。
+    并发处理同一文件（或同 stem 不同后缀）时不会互相覆盖，先退出的 cleanup
+    也不会删掉另一方的文件。
+    """
+    source = Path(audio_path)
+    token = uuid.uuid4().hex[:12]
+    return str(source.with_name(f"{source.stem}.{token}.converted.wav"))
+
+
+def _note_convert_failed(prepared: PreparedAudioInput, audio_path: str, conv_err: Exception) -> None:
+    """转码失败：先清掉可能已写出的半截文件，再告警；调用方保持原路径。"""
+    prepared.cleanup()
+    logger.warning(
+        f"QWEN3-AUDIO-PREP-CONVERT-FAILED: audio 转换失败 (将尝试直接读原文件): "
+        f"{os.path.basename(audio_path)}: {conv_err}"
+    )
+
+
+def _hash_original_file(audio_path: str) -> str:
+    """计算原始文件 hash。同步 worker 直接 asyncio.run。
+
+    calculate_file_hash 是 async (aiofiles)。若调用时已有 running loop,
+    丢到旁线线程起独立 loop, 不嵌套 asyncio.run。InProc 池不走这里,
+    改由 async_prepare_qwen3_audio_input 原生 await calculate_file_hash。
     """
     from src.utils.file_utils import calculate_file_hash
 
@@ -78,12 +103,14 @@ def _hash_original_file(audio_path: str) -> str:
 
 @contextmanager
 def prepare_qwen3_audio_input(audio_path: str) -> Iterator[PreparedAudioInput]:
-    """共享音频格式准备上下文 — worker 进程与 Qwen3InProcPool 唯一入口.
+    """同步音频格式准备上下文 — multi-process worker 入口.
 
-    sherpa-supported 格式原样透传 (不调 convert_to_wav); 其余格式 ffmpeg 转
-    <stem>.converted.wav, 保留原始文件 hash, 退出 (含异常) 时删除临时 wav。
-    转码失败打 QWEN3-AUDIO-PREP-CONVERT-FAILED 告警并回退原路径
+    sherpa-supported 格式原样透传 (不调 convert_to_wav); 其余格式 ffmpeg 转到
+    每次调用唯一的 `<stem>.<uuid12>.converted.wav`, 保留原始文件 hash,
+    退出 (含异常) 时删除临时 wav。转码失败先 cleanup 半截文件, 再打
+    QWEN3-AUDIO-PREP-CONVERT-FAILED 告警并回退原路径
     (既有 worker 语义: 转码失败不致命, 交给 _load_audio_mono_16k 兜底)。
+    InProc 池走 async_prepare_qwen3_audio_input, 本函数留给同步 worker。
     """
     audio_ext = os.path.splitext(audio_path)[1].lower()
     prepared = PreparedAudioInput(
@@ -97,7 +124,7 @@ def prepare_qwen3_audio_input(audio_path: str) -> Iterator[PreparedAudioInput]:
         try:
             from src.utils.file_utils import convert_to_wav
 
-            prepared.converted_wav_path = audio_path.rsplit(".", 1)[0] + ".converted.wav"
+            prepared.converted_wav_path = _make_unique_converted_wav_path(audio_path)
             convert_to_wav(audio_path, output_path=prepared.converted_wav_path)
             prepared.actual_audio_path = prepared.converted_wav_path
             logger.info(
@@ -105,11 +132,46 @@ def prepare_qwen3_audio_input(audio_path: str) -> Iterator[PreparedAudioInput]:
                 f"{os.path.basename(prepared.converted_wav_path)}"
             )
         except Exception as conv_err:
-            logger.warning(
-                f"QWEN3-AUDIO-PREP-CONVERT-FAILED: audio 转换失败 (将尝试直接读原文件): "
-                f"{os.path.basename(audio_path)}: {conv_err}"
+            _note_convert_failed(prepared, audio_path, conv_err)
+    try:
+        yield prepared
+    finally:
+        prepared.cleanup()
+
+
+@asynccontextmanager
+async def async_prepare_qwen3_audio_input(
+    audio_path: str,
+) -> AsyncIterator[PreparedAudioInput]:
+    """异步音频格式准备 — Qwen3InProcPool.transcribe 专用, 不阻塞 event loop。
+
+    与 prepare_qwen3_audio_input 共用 SHERPA_SUPPORTED_EXTENSIONS 和唯一临时路径。
+    非支持格式: 原生 await calculate_file_hash, 转码走
+    asyncio.to_thread(convert_to_wav)。失败同样先 cleanup 半截文件再打
+    QWEN3-AUDIO-PREP-CONVERT-FAILED, actual_audio_path 保持原路径。
+    退出 (含异常) 删除临时 wav。同步 worker 仍用 prepare_qwen3_audio_input。
+    """
+    from src.utils.file_utils import calculate_file_hash, convert_to_wav
+
+    audio_ext = os.path.splitext(audio_path)[1].lower()
+    prepared = PreparedAudioInput(
+        original_audio_path=audio_path, actual_audio_path=audio_path
+    )
+    if audio_ext not in SHERPA_SUPPORTED_EXTENSIONS:
+        if os.path.isfile(audio_path):
+            prepared.original_file_hash = await calculate_file_hash(audio_path)
+        try:
+            prepared.converted_wav_path = _make_unique_converted_wav_path(audio_path)
+            await asyncio.to_thread(
+                convert_to_wav, audio_path, output_path=prepared.converted_wav_path
             )
-            prepared.converted_wav_path = None
+            prepared.actual_audio_path = prepared.converted_wav_path
+            logger.info(
+                f"Qwen3 audio 转换 wav 成功: {os.path.basename(audio_path)} → "
+                f"{os.path.basename(prepared.converted_wav_path)}"
+            )
+        except Exception as conv_err:
+            _note_convert_failed(prepared, audio_path, conv_err)
     try:
         yield prepared
     finally:

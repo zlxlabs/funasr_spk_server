@@ -9,7 +9,10 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import threading
+import time
 from io import StringIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -88,7 +91,6 @@ def test_unsupported_format_converts_and_hashes_original(tmp_path, ext):
     """m4a/aac/mp4/mov/webm: 转 .converted.wav, hash 指向原始上传字节, 退出即删临时 wav."""
     audio = tmp_path / f"audio{ext}"
     audio.write_bytes(b"ORIGINAL BYTES")
-    converted = tmp_path / "audio.converted.wav"
 
     def fake_convert(inp, output_path=None):
         Path(output_path).write_bytes(b"WAV DATA")
@@ -96,7 +98,9 @@ def test_unsupported_format_converts_and_hashes_original(tmp_path, ext):
 
     with patch("src.utils.file_utils.convert_to_wav", side_effect=fake_convert):
         with prepare_qwen3_audio_input(str(audio)) as prepared:
-            assert prepared.actual_audio_path == str(converted)
+            assert prepared.actual_audio_path.endswith(".converted.wav")
+            assert prepared.actual_audio_path != str(audio)
+            converted = Path(prepared.actual_audio_path)
             assert prepared.original_file_hash == _md5(audio)
             assert converted.exists(), "with 块内临时 wav 必须存在"
     assert not converted.exists(), "退出 (正常路径) 后临时 wav 必须删除"
@@ -139,7 +143,6 @@ def test_temp_wav_removed_when_body_raises(tmp_path):
     """with 块体抛异常 (模拟 transcribe 炸) → 临时 wav 仍被清理."""
     audio = tmp_path / "a.m4a"
     audio.write_bytes(b"X")
-    converted = tmp_path / "a.converted.wav"
 
     def fake_convert(inp, output_path=None):
         Path(output_path).write_bytes(b"W")
@@ -148,6 +151,7 @@ def test_temp_wav_removed_when_body_raises(tmp_path):
     with patch("src.utils.file_utils.convert_to_wav", side_effect=fake_convert):
         with pytest.raises(RuntimeError, match="transcribe 炸了"):
             with prepare_qwen3_audio_input(str(audio)) as prepared:
+                converted = Path(prepared.actual_audio_path)
                 assert converted.exists()
                 raise RuntimeError("transcribe 炸了")
     assert not converted.exists(), "异常退出后临时 wav 必须删除"
@@ -177,6 +181,195 @@ async def test_prepare_inside_running_event_loop_hashes_original(tmp_path):
     with patch("src.utils.file_utils.convert_to_wav", side_effect=fake_convert):
         with prepare_qwen3_audio_input(str(audio)) as prepared:
             assert prepared.original_file_hash == _md5(audio)
+
+
+def test_concurrent_prepare_same_m4a_keeps_survivor_wav(tmp_path):
+    """同一 .m4a 并发两次准备：临时 wav 路径互不相同，先退出一方不得删掉另一方的文件。"""
+    audio = tmp_path / "same.m4a"
+    audio.write_bytes(b"ORIGINAL BYTES")
+    both_inside = threading.Barrier(2)
+    first_left = threading.Event()
+    seen = {}
+    errors = []
+
+    def fake_convert(inp, output_path=None):
+        Path(output_path).write_bytes(b"WAV")
+        return output_path
+
+    def run_first():
+        try:
+            with prepare_qwen3_audio_input(str(audio)) as prepared:
+                seen["first"] = prepared.actual_audio_path
+                both_inside.wait(timeout=3)
+        except Exception as exc:
+            errors.append(exc)
+            both_inside.abort()
+        finally:
+            first_left.set()
+
+    def run_second():
+        try:
+            with prepare_qwen3_audio_input(str(audio)) as prepared:
+                seen["second"] = prepared.actual_audio_path
+                both_inside.wait(timeout=3)
+                assert first_left.wait(timeout=3)
+                assert Path(prepared.actual_audio_path).exists(), (
+                    "先退出一方清理后，另一方的临时 wav 必须仍在"
+                )
+                assert not Path(seen["first"]).exists()
+        except Exception as exc:
+            errors.append(exc)
+            both_inside.abort()
+
+    with patch("src.utils.file_utils.convert_to_wav", side_effect=fake_convert):
+        threads = [
+            threading.Thread(target=run_first),
+            threading.Thread(target=run_second),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+            assert not thread.is_alive(), "并发准备超时（可能互相死锁）"
+    assert not errors, errors
+    assert seen["first"] != seen["second"]
+    assert seen["first"].endswith(".converted.wav")
+    assert seen["second"].endswith(".converted.wav")
+    assert not list(tmp_path.glob("*.converted.wav"))
+
+
+def test_convert_partial_file_removed_and_logs_marker(tmp_path):
+    """convert_to_wav 写出半截文件后抛异常：半截文件必须删除，告警含失败标记。"""
+    audio = tmp_path / "audio.m4a"
+    audio.write_bytes(b"X")
+    partials = []
+
+    def fake_convert(inp, output_path=None):
+        path = Path(output_path)
+        path.write_bytes(b"PARTIAL")
+        partials.append(path)
+        raise RuntimeError("ffmpeg 写到一半炸了")
+
+    sink = StringIO()
+    handler_id = logger.add(sink, level="WARNING")
+    try:
+        with patch("src.utils.file_utils.convert_to_wav", side_effect=fake_convert):
+            with prepare_qwen3_audio_input(str(audio)) as prepared:
+                assert prepared.actual_audio_path == str(audio)
+                assert prepared.converted_wav_path is None
+                assert prepared.original_file_hash == _md5(audio)
+    finally:
+        logger.remove(handler_id)
+    assert partials, "convert_to_wav 必须被调用并写出半截文件"
+    assert not partials[0].exists(), "半截临时 wav 必须删除"
+    assert not list(tmp_path.glob("*.converted.wav"))
+    assert "QWEN3-AUDIO-PREP-CONVERT-FAILED" in sink.getvalue()
+
+
+async def test_async_concurrent_prepare_same_m4a_keeps_survivor_wav(tmp_path):
+    """异步入口同样：并发两次准备同一 .m4a，先退出不破坏后退出的临时 wav。"""
+    from src.core.qwen3.audio_prep import async_prepare_qwen3_audio_input
+
+    audio = tmp_path / "same.m4a"
+    audio.write_bytes(b"ORIGINAL BYTES")
+    both_inside = asyncio.Event()
+    entered = {"n": 0}
+    first_left = asyncio.Event()
+    seen = {}
+
+    def fake_convert(inp, output_path=None):
+        Path(output_path).write_bytes(b"WAV")
+        return output_path
+
+    async def run_first():
+        async with async_prepare_qwen3_audio_input(str(audio)) as prepared:
+            seen["first"] = prepared.actual_audio_path
+            entered["n"] += 1
+            if entered["n"] == 2:
+                both_inside.set()
+            await both_inside.wait()
+        first_left.set()
+
+    async def run_second():
+        async with async_prepare_qwen3_audio_input(str(audio)) as prepared:
+            seen["second"] = prepared.actual_audio_path
+            entered["n"] += 1
+            if entered["n"] == 2:
+                both_inside.set()
+            await both_inside.wait()
+            await first_left.wait()
+            assert Path(prepared.actual_audio_path).exists(), (
+                "先退出一方清理后，另一方的临时 wav 必须仍在"
+            )
+            assert not Path(seen["first"]).exists()
+
+    with patch("src.utils.file_utils.convert_to_wav", side_effect=fake_convert):
+        await asyncio.wait_for(asyncio.gather(run_first(), run_second()), timeout=5)
+    assert seen["first"] != seen["second"]
+    assert seen["first"].endswith(".converted.wav")
+    assert seen["second"].endswith(".converted.wav")
+    assert not list(tmp_path.glob("*.converted.wav"))
+
+
+async def test_async_convert_partial_file_removed_and_logs_marker(tmp_path):
+    """异步转码写出半截文件后失败：同样先清掉半截文件再打失败标记。"""
+    from src.core.qwen3.audio_prep import async_prepare_qwen3_audio_input
+
+    audio = tmp_path / "audio.m4a"
+    audio.write_bytes(b"X")
+    partials = []
+
+    def fake_convert(inp, output_path=None):
+        path = Path(output_path)
+        path.write_bytes(b"PARTIAL")
+        partials.append(path)
+        raise RuntimeError("ffmpeg 写到一半炸了")
+
+    sink = StringIO()
+    handler_id = logger.add(sink, level="WARNING")
+    try:
+        with patch("src.utils.file_utils.convert_to_wav", side_effect=fake_convert):
+            async with async_prepare_qwen3_audio_input(str(audio)) as prepared:
+                assert prepared.actual_audio_path == str(audio)
+                assert prepared.converted_wav_path is None
+                assert prepared.original_file_hash == _md5(audio)
+    finally:
+        logger.remove(handler_id)
+    assert partials and not partials[0].exists()
+    assert "QWEN3-AUDIO-PREP-CONVERT-FAILED" in sink.getvalue()
+
+
+async def test_async_prepare_convert_wait_does_not_block_event_loop(tmp_path):
+    """convert_to_wav 在工作线程阻塞时，同一 event loop 上的其他协程仍能推进。"""
+    from src.core.qwen3.audio_prep import async_prepare_qwen3_audio_input
+
+    audio = tmp_path / "block.m4a"
+    audio.write_bytes(b"ORIGINAL")
+    entered = threading.Event()
+    progressed = threading.Event()
+    observed = {}
+
+    def blocking_convert(inp, output_path=None):
+        Path(output_path).write_bytes(b"WAV")
+        entered.set()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and not progressed.is_set():
+            time.sleep(0.01)
+        observed["during_block"] = progressed.is_set()
+        return output_path
+
+    async def watcher():
+        while not entered.is_set():
+            await asyncio.sleep(0.005)
+        progressed.set()
+
+    watcher_task = asyncio.create_task(watcher())
+    with patch("src.utils.file_utils.convert_to_wav", side_effect=blocking_convert):
+        async with async_prepare_qwen3_audio_input(str(audio)) as prepared:
+            assert prepared.actual_audio_path.endswith(".converted.wav")
+            assert prepared.actual_audio_path != str(audio)
+    await watcher_task
+    assert observed.get("during_block") is True
 
 
 # ==================== apply_prepared_identity (结果身份回填) ====================

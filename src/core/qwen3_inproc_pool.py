@@ -24,7 +24,10 @@ from typing import Any, Callable, Optional
 
 from loguru import logger
 
-from src.core.qwen3.audio_prep import apply_prepared_identity, prepare_qwen3_audio_input
+from src.core.qwen3.audio_prep import (
+    apply_prepared_identity,
+    async_prepare_qwen3_audio_input,
+)
 
 
 class Qwen3InProcPool:
@@ -92,9 +95,9 @@ class Qwen3InProcPool:
 
         tx = await self._available.get()
         try:
-            # 共享音频格式准备入口 (与 qwen3_worker_process 同语义, 不得绕过):
+            # 异步音频格式准备 (与 worker 的同步入口同语义, 不得绕过, 且不阻塞 loop):
             # 非支持格式转临时 .converted.wav 喂模型, 结果 file_name/file_hash 回填原始文件。
-            with prepare_qwen3_audio_input(audio_path) as prepared:
+            async with async_prepare_qwen3_audio_input(audio_path) as prepared:
                 result = await tx.transcribe(
                     audio_path=prepared.actual_audio_path,
                     task_id=task_id,
@@ -109,24 +112,35 @@ class Qwen3InProcPool:
     async def cleanup(self) -> None:
         """清空池并释放各 tx 资源 (幂等, 生命周期收口)。
 
-        调用各 tx 的可选 cleanup() (async / sync 均可, 无则跳过), 清空实例列表
-        并重置 init 状态 (cleanup 后可重新 initialize)。供 shutdown / 测试 teardown 用。
+        调用各 tx 的可选 cleanup() (async / sync 均可, 无则跳过)。单个 tx 抛异常时
+        打 QWEN3-INPROC-POOL-TX-CLEANUP-FAILED 并继续清理其余 tx; finally 无条件
+        清空实例列表并重置 init 状态 (cleanup 后可重新 initialize)。
+        供 shutdown / 测试 teardown 用。
         """
         import inspect
 
         if self._init_lock is None:
             self._init_lock = asyncio.Lock()
         async with self._init_lock:
-            for tx in self._txs:
-                tx_cleanup = getattr(tx, "cleanup", None)
-                if callable(tx_cleanup):
-                    outcome = tx_cleanup()
-                    if inspect.isawaitable(outcome):
-                        await outcome
-            self._txs.clear()
-            self._available = asyncio.Queue()
-            self._initialized = False
-            logger.info("[Qwen3InProcPool] 池已清理 (tx 全部释放)")
+            try:
+                for idx, tx in enumerate(self._txs):
+                    tx_cleanup = getattr(tx, "cleanup", None)
+                    if not callable(tx_cleanup):
+                        continue
+                    try:
+                        outcome = tx_cleanup()
+                        if inspect.isawaitable(outcome):
+                            await outcome
+                    except Exception as exc:
+                        logger.warning(
+                            "QWEN3-INPROC-POOL-TX-CLEANUP-FAILED: "
+                            f"idx={idx} error={exc!r}"
+                        )
+            finally:
+                self._txs.clear()
+                self._available = asyncio.Queue()
+                self._initialized = False
+                logger.info("[Qwen3InProcPool] 池已清理 (tx 全部释放)")
 
 
 def _default_transcriber_factory():
