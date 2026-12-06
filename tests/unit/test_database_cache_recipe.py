@@ -358,3 +358,158 @@ class TestRunRecipeRowsStrictIsolation:
             allow_cross_engine=False, options=TranscribeOptions(diarize=False),
         )
         assert miss is None, "不同配方的 nospk 查询不得命中他配方行"
+
+
+# ==================== Card A2: MLX 配方维 (模型/revision/量化/chunk 入摘要) ====================
+
+
+class TestMlxRecipeParams:
+    def test_mlx_recipe_includes_model_and_params(self):
+        id1 = build_qwen3_run_recipe(
+            asr_backend="mlx", diarize=True, diarize_backend=None, step_sec=1.0,
+            mlx_model_id="Qwen/Qwen3-ASR-1.7B", mlx_revision="abc123def456",
+            mlx_quant_bits=4, mlx_chunk_sec=30.0,
+        )
+        assert re.fullmatch(r"mlx-[0-9a-f]{12}", id1)
+        # 同参数确定性
+        id2 = build_qwen3_run_recipe(
+            asr_backend="mlx", diarize=True, diarize_backend=None, step_sec=1.0,
+            mlx_model_id="Qwen/Qwen3-ASR-1.7B", mlx_revision="abc123def456",
+            mlx_quant_bits=4, mlx_chunk_sec=30.0,
+        )
+        assert id1 == id2
+
+    def test_mlx_recipe_different_params_differ(self):
+        ids = {
+            build_qwen3_run_recipe(
+                asr_backend="mlx", diarize=True, diarize_backend=None, step_sec=1.0,
+                mlx_model_id="Qwen/Qwen3-ASR-1.7B", mlx_revision="aaa",
+                mlx_quant_bits=4, mlx_chunk_sec=30.0,
+            ),
+            build_qwen3_run_recipe(
+                asr_backend="mlx", diarize=True, diarize_backend=None, step_sec=1.0,
+                mlx_model_id="org/other", mlx_revision="aaa",
+                mlx_quant_bits=4, mlx_chunk_sec=30.0,
+            ),
+            build_qwen3_run_recipe(
+                asr_backend="mlx", diarize=True, diarize_backend=None, step_sec=1.0,
+                mlx_model_id="Qwen/Qwen3-ASR-1.7B", mlx_revision="bbb",
+                mlx_quant_bits=4, mlx_chunk_sec=30.0,
+            ),
+            build_qwen3_run_recipe(
+                asr_backend="mlx", diarize=True, diarize_backend=None, step_sec=1.0,
+                mlx_model_id="Qwen/Qwen3-ASR-1.7B", mlx_revision="aaa",
+                mlx_quant_bits=8, mlx_chunk_sec=30.0,
+            ),
+            build_qwen3_run_recipe(
+                asr_backend="mlx", diarize=True, diarize_backend=None, step_sec=1.0,
+                mlx_model_id="Qwen/Qwen3-ASR-1.7B", mlx_revision="aaa",
+                mlx_quant_bits=4, mlx_chunk_sec=20.0,
+            ),
+            build_qwen3_run_recipe(
+                asr_backend="mlx", diarize=True, diarize_backend=None, step_sec=1.0,
+                mlx_model_id="Qwen/Qwen3-ASR-1.7B", mlx_revision=None,
+                mlx_quant_bits=4, mlx_chunk_sec=30.0,
+            ),
+        }
+        assert len(ids) == 6, f"不同 MLX 参数必须产出不同配方 (含 revision=None), got {ids}"
+
+    def test_mlx_recipe_nospk_excludes_diarize_params(self):
+        """diarize=False: MLX 参数入摘要, diarize 参数不入 (卡面锁定)."""
+        a = build_qwen3_run_recipe(
+            asr_backend="mlx", diarize=False, diarize_backend="ort_cpu", step_sec=2.0,
+            mlx_model_id="m", mlx_revision="r", mlx_quant_bits=4, mlx_chunk_sec=30.0,
+        )
+        b = build_qwen3_run_recipe(
+            asr_backend="mlx", diarize=False, diarize_backend=None, step_sec=1.0,
+            mlx_model_id="m", mlx_revision="r", mlx_quant_bits=4, mlx_chunk_sec=30.0,
+        )
+        assert a == b
+
+    def test_gguf_path_ignores_mlx_kwargs(self):
+        """gguf 路径 100% 不变: 传 MLX kwargs 也按老逻辑 (默认 → None, 不进摘要)."""
+        assert build_qwen3_run_recipe(
+            asr_backend="gguf", diarize=True, diarize_backend=None, step_sec=1.0,
+            mlx_model_id="m", mlx_revision="r", mlx_quant_bits=4, mlx_chunk_sec=30.0,
+        ) is None
+        legacy = build_qwen3_run_recipe(
+            asr_backend="gguf", diarize=True, diarize_backend="ort_cpu", step_sec=1.0
+        )
+        with_kwargs = build_qwen3_run_recipe(
+            asr_backend="gguf", diarize=True, diarize_backend="ort_cpu", step_sec=1.0,
+            mlx_model_id="m", mlx_revision="r", mlx_quant_bits=4, mlx_chunk_sec=30.0,
+        )
+        assert legacy == with_kwargs
+
+
+class TestCacheParamsAutoMlxRecipe:
+    def test_config_mlx_yields_run_tag_with_wa_order(self, monkeypatch):
+        """config.qwen3.asr_backend=mlx → cache_params 自动折 qwen3+run:mlx-<sha12>+wa 维."""
+        _delenv_diarize_backend(monkeypatch)
+        from src.core.config import config
+        import src.core.qwen3.asr_mlx as asr_mlx_mod
+
+        monkeypatch.setattr(config.qwen3, "asr_backend", "mlx")
+        monkeypatch.setattr(asr_mlx_mod, "resolve_cached_mlx_revision", lambda mid: "abc123def456")
+        opts = TranscribeOptions(language="eng", diarize=True, word_align=True)
+        engine, allow_cross = cache_params("qwen3", opts)
+        assert re.fullmatch(
+            r"qwen3\+run:mlx-[0-9a-f]{12}\+wa:eng", engine
+        ), f"run → wa 顺序固定, got {engine}"
+        assert allow_cross is False
+
+    def test_config_mlx_nospk_tag(self, monkeypatch):
+        _delenv_diarize_backend(monkeypatch)
+        from src.core.config import config
+        import src.core.qwen3.asr_mlx as asr_mlx_mod
+
+        monkeypatch.setattr(config.qwen3, "asr_backend", "mlx")
+        monkeypatch.setattr(asr_mlx_mod, "resolve_cached_mlx_revision", lambda mid: None)
+        opts = TranscribeOptions(language=None, diarize=False, word_align=False)
+        engine, allow_cross = cache_params("qwen3", opts)
+        assert re.fullmatch(r"qwen3\+run:mlx-[0-9a-f]{12}\+nospk", engine), engine
+        assert allow_cross is False
+
+    def test_config_gguf_stays_bare(self, monkeypatch):
+        _delenv_diarize_backend(monkeypatch)
+        from src.core.config import config
+
+        monkeypatch.setattr(config.qwen3, "asr_backend", "gguf")
+        opts = TranscribeOptions(language=None, diarize=True, word_align=False)
+        engine, allow_cross = cache_params("qwen3", opts)
+        assert engine == "qwen3" and allow_cross is None
+
+    def test_funasr_engine_ignores_mlx_config(self, monkeypatch):
+        from src.core.config import config
+
+        monkeypatch.setattr(config.qwen3, "asr_backend", "mlx")
+        engine, _ = cache_params("funasr", TranscribeOptions())
+        assert engine == "funasr"
+
+    @pytest.mark.asyncio
+    async def test_mlx_rows_strict_isolation_real_db(self, tmp_path):
+        """真实 SQLite: qwen3+run:mlx-* 行写入后, 裸 qwen3 与他配方查询互不命中."""
+        from src.core.database import DatabaseManager
+
+        db = DatabaseManager(db_path=str(tmp_path / "mlx.db"))
+        await db.init_db()
+        recipe = "mlx-abc123def456"
+        await db.save_result(
+            _make_result("hM"), raw_result={"engine": "qwen3", "asr_backend": "mlx"},
+            engine=f"qwen3+run:{recipe}",
+        )
+        hit = await db.get_cached_result(
+            "hM", "json", engine=f"qwen3+run:{recipe}",
+            allow_cross_engine=False, options=TranscribeOptions(),
+        )
+        assert hit is not None and hit.file_hash == "hM"
+        miss_bare = await db.get_cached_result(
+            "hM", "json", engine="qwen3", allow_cross_engine=True,
+            options=TranscribeOptions(),
+        )
+        assert miss_bare is None, "裸请求不得命中 +run:mlx 行"
+        miss_other = await db.get_cached_result(
+            "hM", "json", engine="qwen3+run:mlx-000000000000",
+            allow_cross_engine=False, options=TranscribeOptions(),
+        )
+        assert miss_other is None, "不同 MLX 配方之间必须隔离"
