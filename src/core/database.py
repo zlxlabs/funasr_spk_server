@@ -95,12 +95,15 @@ def _qwen3_effective_run_recipe(options) -> Optional[str]:
     HF 缓存 revision (resolve_cached_mlx_revision, 无缓存 → None 也入摘要) /
     量化位宽 / chunk 秒; diarize_backend 用 FUNASR_QWEN3_DIARIZE_BACKEND 显式
     覆盖检测: 未设 → runtime 默认 (配方默认路径, 保裸 qwen3); 显式设置 → 非默认
-    配方 (同配方共享缓存); step 取 diarize_ort 现行常量 (PYANNOTE_STEP_SAMPLES / 16000)。
+    配方 (同配方共享缓存); step 读 config.qwen3.diarize_step_sec (Card A3, 缺属性
+    回退 diarize_ort 现行常量)。
     """
     from src.core.runtime import _env_diarize_backend_override
     from src.core.qwen3.diarize_ort import PYANNOTE_STEP_SAMPLES
 
     q = config.qwen3
+    # Card A3: step 读 diarize_step_sec 配置 (默认 1.0 保持裸 qwen3; 非 1.0 落 +run:)
+    step_sec = float(getattr(q, "diarize_step_sec", PYANNOTE_STEP_SAMPLES / 16000))
     if getattr(q, "asr_backend", "gguf") == "mlx":
         from src.core.qwen3.asr_mlx import resolve_cached_mlx_revision
 
@@ -108,7 +111,7 @@ def _qwen3_effective_run_recipe(options) -> Optional[str]:
             asr_backend="mlx",
             diarize=options.diarize,
             diarize_backend=_env_diarize_backend_override(),
-            step_sec=PYANNOTE_STEP_SAMPLES / 16000,
+            step_sec=step_sec,
             mlx_model_id=q.mlx_model_id,
             mlx_revision=resolve_cached_mlx_revision(q.mlx_model_id),
             mlx_quant_bits=q.mlx_quant_bits,
@@ -118,7 +121,7 @@ def _qwen3_effective_run_recipe(options) -> Optional[str]:
         asr_backend="gguf",
         diarize=options.diarize,
         diarize_backend=_env_diarize_backend_override(),
-        step_sec=PYANNOTE_STEP_SAMPLES / 16000,
+        step_sec=step_sec,
     )
 
 

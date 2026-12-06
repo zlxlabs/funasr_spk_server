@@ -608,6 +608,46 @@ def reset_session_cache() -> None:
     _MEL_FILTERBANK_CACHE.clear()
 
 
+def build_ort_cpu_embedding_extractor_fn(
+    embedding_model: str, max_segment_sec: float = 120.0,
+):
+    """ort_cpu cluster_merge 用的 TitaNet embedding 提取器 (Card A3): 复用
+    _get_titanet_session 的 (path, CPUExecutionProvider, intra=1, inter=1) 缓存
+    session (与 diarize 内部同 key 不重复加载, 并发时 ORT run 释放 GIL)。契约同
+    _cap_extractor_fn: <0.3s None; >max 等宽分段平均 (避 122.88s 图硬限); NaN 过滤;
+    L2 归一化; 全窗无效返回 None。
+    """
+    emb_sess = _get_titanet_session(
+        embedding_model, providers=["CPUExecutionProvider"], intra_threads=1, inter_threads=1,
+    )
+    import math
+
+    def extractor_fn(audio_16k, start, end) -> Optional[np.ndarray]:
+        sr = 16000
+        start = max(0.0, float(start))
+        end = min(len(audio_16k) / sr, float(end))
+        dur = end - start
+        if dur < 0.3:
+            return None
+        # 等宽分段 (每窗 >= max/2): 超长段逐窗 embedding 后平均, centroid 语义无损
+        n = math.ceil(dur / max_segment_sec) if dur > max_segment_sec else 1
+        win = dur / n
+        embs = []
+        for i in range(n):
+            a = int((start + i * win) * sr)
+            b = int(min(start + (i + 1) * win, end) * sr)
+            emb = compute_titanet_embedding(audio_16k[a:b], emb_sess)
+            if not np.isnan(emb).any():
+                embs.append(emb)  # NaN 段剔除 (与 diarize 内部提取同语义)
+        if not embs:
+            return None
+        c = np.mean(np.stack(embs), axis=0)
+        norm = float(np.linalg.norm(c))
+        return c / norm if norm > 0 else c
+
+    return extractor_fn
+
+
 def run_diarization_ort_cuda(
     audio_path: str, segmentation_model: str, embedding_model: str,
     num_speakers: Optional[int] = None, cluster_threshold: float = 0.9,

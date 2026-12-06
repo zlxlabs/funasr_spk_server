@@ -207,6 +207,7 @@ def _default_transcriber_factory():
         asr_backend=q.asr_backend,
         mlx_model_id=q.mlx_model_id, mlx_quant_bits=q.mlx_quant_bits,
         mlx_batch_size=q.mlx_batch_size, mlx_chunk_sec=q.mlx_chunk_sec,
+        diarize_step_sec=q.diarize_step_sec,
     )
     tx.embedding_model = q.embedding_model
     return tx

@@ -135,6 +135,7 @@ def run_diarization_dispatched(
     min_duration_on: float = 0.3,
     min_duration_off: float = 0.5,
     backend: Optional[str] = None,
+    step_samples: Optional[int] = None,
 ) -> list[dict]:
     """根据 runtime / env / 显式 backend 参数选 sherpa 或 ort_cuda 跑 diarize.
 
@@ -142,11 +143,17 @@ def run_diarization_dispatched(
 
     跟 run_diarization (sherpa) 行为 parity, 输出 schema 一致:
     [{"start": float, "end": float, "speaker": int}, ...]
+
+    step_samples (Card A3): ort_cuda/ort_cpu 时透传滑窗步长 (None=backend 默认
+    16000=1.0s); sherpa 后端固定 1.0s 步长, 非默认值仅告警不生效。
     """
     if backend is None:
         from src.core.runtime import detect_runtime
 
         backend = detect_runtime().recommend_diarize_backend()
+
+    # Card A3: None 时不带 kwarg (backend 函数各自默认), 保证测试桩兼容
+    step_kw = {"step_samples": step_samples} if step_samples is not None else {}
 
     if backend == "ort_cuda":
         from src.core.qwen3.diarize_ort import run_diarization_ort_cuda
@@ -159,6 +166,7 @@ def run_diarization_dispatched(
             cluster_threshold=cluster_threshold,
             min_duration_on=min_duration_on,
             min_duration_off=min_duration_off,
+            **step_kw,
         )
 
     if backend == "ort_cpu":
@@ -173,7 +181,11 @@ def run_diarization_dispatched(
             min_duration_on=min_duration_on,
             min_duration_off=min_duration_off,
             num_threads=num_threads,
+            **step_kw,
         )
+
+    if backend == "sherpa" and step_samples is not None and step_samples != 16000:
+        logger.warning(f"QWEN3-DIARIZE-STEP-IGNORED: sherpa backend 使用固定 1.0s 步长, 忽略 step_samples={step_samples}")
 
     # default: sherpa-onnx
     return run_diarization(

@@ -6,6 +6,8 @@ apply_cluster_centroid_merge 才需要, 内部函数都是纯 numpy/字典操作
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 from loguru import logger
 
@@ -34,6 +36,7 @@ def build_centroids(
     audio_16k: np.ndarray,
     segments_by_spk: dict,
     max_per_speaker: int = 30,
+    max_workers: int = 1,
 ) -> dict:
     """对每个 speaker, 抽取多段 embedding 求 L2 归一化的 centroid.
 
@@ -42,6 +45,9 @@ def build_centroids(
         audio_16k: 16kHz mono numpy array.
         segments_by_spk: dict[str -> list[{start, end}]].
         max_per_speaker: 每 speaker 最多取多少段 (取最长的 N 段).
+        max_workers: >1 且总段数 >1 时用 ThreadPoolExecutor 并发提取
+            (Card A3: ort_cpu intra=1 TitaNet session 并发, ORT run 释放 GIL);
+            1=原串行语义不变.
 
     Returns:
         dict[str -> np.ndarray (L2 normalized)]. 跳过没法算 embedding 的 speaker.
@@ -49,22 +55,38 @@ def build_centroids(
     单段 embedding 失败 (如底层模型对超长输入抛 RuntimeError) 只跳过该段,
     centroid 用剩余段算 — 兜底不让整层 cluster_merge 因一段阵亡.
     """
-    centroids: dict = {}
+    # 先按 speaker 选段 (与原实现同序), 再统一提取, 并发/串行共用一套归集逻辑
+    jobs: list = []
     for sp, segs in segments_by_spk.items():
         chosen = sorted(segs, key=lambda s: float(s["end"]) - float(s["start"]), reverse=True)[:max_per_speaker]
-        embs = []
-        for s in chosen:
-            try:
-                emb = extractor_fn(audio_16k, float(s["start"]), float(s["end"]))
-            except Exception as exc:
-                logger.warning(
-                    f"build_centroids: speaker {sp} 段 "
-                    f"[{float(s['start']):.1f},{float(s['end']):.1f}] embedding 失败, "
-                    f"跳过该段: {exc}"
-                )
-                continue
-            if emb is not None:
-                embs.append(emb)
+        jobs.extend((sp, s) for s in chosen)
+
+    def _extract_one(sp, s):
+        """单段提取 + 异常捕获告警 (失败返回 None, 归集时跳过该段)."""
+        try:
+            return extractor_fn(audio_16k, float(s["start"]), float(s["end"]))
+        except Exception as exc:
+            logger.warning(
+                f"build_centroids: speaker {sp} 段 "
+                f"[{float(s['start']):.1f},{float(s['end']):.1f}] embedding 失败, "
+                f"跳过该段: {exc}"
+            )
+            return None
+
+    if max_workers > 1 and len(jobs) > 1:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            results = list(pool.map(lambda item: _extract_one(*item), jobs))
+    else:
+        results = [_extract_one(sp, s) for sp, s in jobs]
+
+    embs_by_spk: dict = {}
+    for (sp, _s), emb in zip(jobs, results):
+        if emb is not None:
+            embs_by_spk.setdefault(sp, []).append(emb)
+
+    centroids: dict = {}
+    for sp in segments_by_spk:
+        embs = embs_by_spk.get(sp)
         if not embs:
             continue
         c = np.mean(np.stack(embs), axis=0)
@@ -283,6 +305,7 @@ def apply_cluster_centroid_merge(
     dominant_threshold: float = 0.6,
     dominant_minor_threshold: float = 0.5,
     max_per_speaker: int = 30,
+    max_workers: int = 1,
 ) -> tuple[list, list]:
     """cluster centroid merge 完整 pipeline 入口.
 
@@ -326,8 +349,15 @@ def apply_cluster_centroid_merge(
         # 没主 cluster: 不动
         return list(segments), log
 
+    if len(by_spk) <= 1:
+        # Card A3: 单人/空输入不可能合并, 短路省掉无谓的 embedding 提取 (零语义变化)
+        return list(segments), log
+
     # 2) build centroids
-    centroids = build_centroids(extractor_fn, audio_16k, by_spk, max_per_speaker=max_per_speaker)
+    centroids = build_centroids(
+        extractor_fn, audio_16k, by_spk,
+        max_per_speaker=max_per_speaker, max_workers=max_workers,
+    )
 
     # 3) Step 1: minor -> main
     minor_updates, minor_log = merge_minor_to_main(
