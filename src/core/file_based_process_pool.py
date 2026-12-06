@@ -3,6 +3,7 @@
 不使用共享内存，不使用Manager，通过文件系统通信
 """
 import asyncio
+import datetime
 import json
 import os
 import pickle
@@ -199,47 +200,24 @@ class FileBasedProcessPool:
             str(self._worker_task_dir(worker_id)),
         ]
 
-        # 创建日志目录
+        # 创建日志目录并写入启动分隔符
         log_dir = Path("logs/workers")
         log_dir.mkdir(parents=True, exist_ok=True)
-
-        # 为每个 worker 创建独立的日志文件
         worker_log = log_dir / f"worker_{worker_id}.log"
-
-        # 打开日志文件（追加模式）
         log_file = open(worker_log, 'a', encoding='utf-8')
-
-        # 写入分隔符，标记新进程启动
-        import datetime
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        log_file.write(f"\n{'='*80}\n")
-        log_file.write(f"Worker {worker_id} 启动 @ {timestamp}\n")
-        log_file.write(f"{'='*80}\n")
+        log_file.write(f"\n{'='*80}\nWorker {worker_id} 启动 @ {timestamp}\n{'='*80}\n")
         log_file.flush()
         private_dirs: Tuple[Path, ...] = ()
         try:
             environment, private_dirs = self._prepare_worker_environment(worker_id)
+            popen_kwargs: Dict[str, Any] = {"stdout": log_file, "stderr": log_file, "text": True, "env": environment}
             if sys.platform == "win32":
                 startupinfo = subprocess.STARTUPINFO()
                 startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
                 startupinfo.wShowWindow = subprocess.SW_HIDE
-                process = subprocess.Popen(
-                    cmd,
-                    stdout=log_file,
-                    stderr=log_file,
-                    startupinfo=startupinfo,
-                    text=True,
-                    encoding="utf-8",
-                    env=environment,
-                )
-            else:
-                process = subprocess.Popen(
-                    cmd,
-                    stdout=log_file,
-                    stderr=log_file,
-                    text=True,
-                    env=environment,
-                )
+                popen_kwargs.update({"startupinfo": startupinfo, "encoding": "utf-8"})
+            process = subprocess.Popen(cmd, **popen_kwargs)
         except Exception:
             self._remove_owned_paths(private_dirs)
             log_file.close()
@@ -529,16 +507,16 @@ class FileBasedProcessPool:
             await asyncio.sleep(0.01)
 
     async def _release_worker_lease(
-        self, lease: _TaskLease, force: bool, replenish: bool = False
+        self, lease: _TaskLease, force: bool, replenish: bool = False, reusable: bool = False
     ) -> None:
-        """等待单一退休任务；正常完成后补齐 worker，取消或关闭时不补齐。"""
+        """等待单一退休或归还任务；可复用热槽保留进程，否则回收并按需补齐。"""
         async with self._management_lock:
             if self._worker_tasks.get(lease.worker_id) is not lease:
                 return
             release_task = self._worker_releasing.get(lease.worker_id)
             if release_task is None or release_task.done():
                 release_task = asyncio.create_task(
-                    self._finish_worker_lease_release(lease, force, replenish)
+                    self._finish_worker_lease_release(lease, force, replenish, reusable)
                 )
                 self._worker_releasing[lease.worker_id] = release_task
 
@@ -547,13 +525,25 @@ class FileBasedProcessPool:
         await asyncio.shield(release_task)
 
     async def _finish_worker_lease_release(
-        self, lease: _TaskLease, force: bool, replenish: bool
+        self, lease: _TaskLease, force: bool, replenish: bool, reusable: bool = False
     ) -> None:
-        """锁外回收进程；失败则把余留资源移交 cleanup，不再占用 slot。"""
+        """锁外回收进程或归还热槽；失败则把余留资源移交 cleanup，不再占用 slot。"""
         worker_id = lease.worker_id
         failed = False
+        keep_alive = False
+        if reusable and not force and not self._shutdown_requested:
+            exit_code = lease.process.poll()
+            if exit_code is None:
+                keep_alive = True
+            else:
+                logger.warning(
+                    f"POOL-HOT-WORKER-DIED: worker_id={worker_id} "
+                    f"worker_pid={lease.process.pid} exit={exit_code}"
+                )
+                replenish = True
         try:
-            await self._reap_worker_process(lease.process, force=force)
+            if not keep_alive:
+                await self._reap_worker_process(lease.process, force=force)
             self._remove_owned_paths(
                 (
                     lease.task_file,
@@ -562,8 +552,9 @@ class FileBasedProcessPool:
                     *(lease.audio_file.parent.glob(f"{lease.audio_file.stem}*.converted.wav") if lease.audio_file.parent.exists() else ()),
                 )
             )
-            self._remove_owned_paths(self._worker_private_dirs_for_process(lease.process))
-            self._close_worker_log(lease.process)
+            if not keep_alive:
+                self._remove_owned_paths(self._worker_private_dirs_for_process(lease.process))
+                self._close_worker_log(lease.process)
         except BaseException as release_error:
             failed = True
             logger.error(
@@ -578,7 +569,8 @@ class FileBasedProcessPool:
                     self._quarantined_leases.setdefault(worker_id, []).append(lease)
                 self._worker_tasks.pop(worker_id)
                 self._worker_releasing.pop(worker_id)
-                self.worker_processes[worker_id] = None
+                if not keep_alive or failed:
+                    self.worker_processes[worker_id] = None
         if replenish:
             self._schedule_worker_replenish(worker_id)
 
@@ -687,9 +679,10 @@ class FileBasedProcessPool:
                     ):
                         raise RuntimeError(f"result ownership mismatch for task {task_id}")
                     if result_data["success"]:
+                        worker_reusable = bool(result_data.get("worker_reusable", False))
                         try:
                             await self._release_worker_lease(
-                                lease, force=False, replenish=True
+                                lease, force=False, replenish=not worker_reusable, reusable=worker_reusable
                             )
                         except Exception:
                             # 回收异常已记录，不覆盖已成功的推理结果。
@@ -735,23 +728,16 @@ class FileBasedProcessPool:
         """根据音频时长动态计算超时时间"""
         try:
             import librosa
-
             duration = librosa.get_duration(filename=audio_path)
-
             base_timeout = 300  # 5 分钟
             duration_factor = 0.3  # 每秒音频需要 0.3 秒处理
             calculated_timeout = int(base_timeout + duration * duration_factor)
-
-            min_timeout = 600
-            max_timeout = 3600
-
+            min_timeout, max_timeout = 600, 3600
             timeout = max(min_timeout, min(calculated_timeout, max_timeout))
-
             logger.info(
                 f"音频时长: {duration:.1f}s ({duration/60:.1f}分钟), 计算超时: {timeout}s ({timeout/60:.1f}分钟)"
             )
             return timeout
-
         except Exception as e:
             logger.warning(f"无法获取音频时长，使用默认超时: {e}")
             return 1200  # 默认20分钟

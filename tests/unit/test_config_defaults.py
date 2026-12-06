@@ -20,6 +20,7 @@ def repo_and_cwd(tmp_path):
     cwd.mkdir()
     for relative in (
         "src/__init__.py", "src/core/__init__.py", "src/core/config.py",
+        "src/core/funasr_perf_config.py",
         # config.py 依赖链 (Card A2): MLX 配置 mixin 拆到独立模块, 临时仓需同步拷贝
         "src/core/qwen3/__init__.py", "src/core/qwen3/mlx_config.py",
         "src/core/config_profiles.py", "src/core/runtime.py",

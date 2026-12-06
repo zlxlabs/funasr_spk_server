@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, validator, model_validator
 from loguru import logger
 from dotenv import load_dotenv
 from src.core.config_profiles import PROFILES
+from src.core.funasr_perf_config import FunASRPerfConfigMixin, apply_funasr_perf_env_overrides
 from src.core.qwen3.mlx_config import Qwen3MlxConfigMixin, apply_qwen3_mlx_env_overrides, validate_qwen3_mlx_runtime
 
 
@@ -34,7 +35,7 @@ class ServerConfig(BaseModel):
     model_config = {"protected_namespaces": ()}
 
 
-class FunASRConfig(BaseModel):
+class FunASRConfig(FunASRPerfConfigMixin):
     """FunASR模型配置"""
     model: str = "paraformer-zh"
     model_revision: str = "v2.0.4"
@@ -532,24 +533,11 @@ class Config(BaseModel):
         """应用环境变量覆盖"""
 
         # 初始化嵌套字典
-        if "server" not in config_data:
-            config_data["server"] = {}
-        if "funasr" not in config_data:
-            config_data["funasr"] = {}
-        if "transcription" not in config_data:
-            config_data["transcription"] = {}
-        if "database" not in config_data:
-            config_data["database"] = {}
-        if "notification" not in config_data:
-            config_data["notification"] = {}
-        if "auth" not in config_data:
-            config_data["auth"] = {}
-        if "logging" not in config_data:
-            config_data["logging"] = {}
-        if "qwen3" not in config_data:
-            config_data["qwen3"] = {}
-        if "observability" not in config_data:
-            config_data["observability"] = {}
+        for section in (
+            "server", "funasr", "transcription", "database",
+            "notification", "auth", "logging", "qwen3", "observability",
+        ):
+            config_data.setdefault(section, {})
 
         # ==================== 服务器配置 ====================
         cls._override_if_set(config_data["server"], "host", "FUNASR_SERVER_HOST")
@@ -564,6 +552,7 @@ class Config(BaseModel):
         cls._override_if_set(config_data["funasr"], "device", "FUNASR_DEVICE")
         cls._override_if_set(config_data["funasr"], "ncpu", "FUNASR_NCPU", int)
         cls._override_if_set(config_data["funasr"], "batch_size_s", "FUNASR_BATCH_SIZE_S", int)
+        apply_funasr_perf_env_overrides(config_data["funasr"], cls._override_if_set, cls._parse_bool)
 
         # 设备优先级 (逗号分隔)
         device_priority = os.getenv("FUNASR_DEVICE_PRIORITY")
