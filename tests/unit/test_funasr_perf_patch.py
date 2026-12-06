@@ -77,6 +77,14 @@ def _ref_to_device(data, device):
     }
 
 
+_CT_HELPER_KWARGS = {
+    "load_fn": _ref_load_text,
+    "split_words_fn": _ref_split_words,
+    "split_mini_fn": _ref_split_mini,
+    "to_device_fn": _ref_to_device,
+}
+
+
 def _upstream_ct_inference_reference(
     model,
     data_in,
@@ -212,7 +220,6 @@ class _FakeCTModel:
         self.jieba_usr_dict = jieba_usr_dict
         self._rule_fn = rule_fn
         self.inference_mode_states: list[bool] = []
-        self.per_call_squeezed_tensors: list[torch.Tensor] = []
 
     def punc_forward(self, text, text_lengths):
         self.inference_mode_states.append(torch.is_inference_mode_enabled())
@@ -244,10 +251,7 @@ def _run_both(text: str, rule_fn, *, split_size: int = 20, jieba_usr_dict=None):
         default_split_size=20,
         split_size=split_size,
         device="cpu",
-        load_fn=_ref_load_text,
-        split_words_fn=_ref_split_words,
-        split_mini_fn=_ref_split_mini,
-        to_device_fn=_ref_to_device,
+        **_CT_HELPER_KWARGS,
     )
     return ref_res, fast_res, fast_model
 
@@ -288,20 +292,12 @@ class TestFunASRPerfPatchConfig:
 
     def test_env_overrides(self, isolated_funasr_env, tmp_path, monkeypatch):
         cfg_file = tmp_path / "config.json"
-        cfg_file.write_text(
-            json.dumps(
-                {
-                    "server": {
-                        "temp_dir": str(tmp_path / "temp"),
-                        "upload_dir": str(tmp_path / "uploads"),
-                    },
-                    "funasr": {"model_dir": str(tmp_path / "models")},
-                    "database": {"path": str(tmp_path / "data" / "cache.db")},
-                    "logging": {"log_dir": str(tmp_path / "logs")},
-                }
-            ),
-            encoding="utf-8",
-        )
+        cfg_file.write_text(json.dumps({
+            "server": {"temp_dir": str(tmp_path / "temp"), "upload_dir": str(tmp_path / "uploads")},
+            "funasr": {"model_dir": str(tmp_path / "models")},
+            "database": {"path": str(tmp_path / "data" / "cache.db")},
+            "logging": {"log_dir": str(tmp_path / "logs")},
+        }), encoding="utf-8")
         monkeypatch.setenv("FUNASR_BATCH_SIZE_THRESHOLD_S", "120")
         monkeypatch.setenv("FUNASR_PUNC_SPLIT_SIZE", "100")
         monkeypatch.setenv("FUNASR_SPK_BATCH_SIZE", "64")
@@ -398,14 +394,7 @@ class TestFastCTTransformerInference:
     def test_empty_text_returns_empty_punc_array(self):
         model = _FakeCTModel(lambda *_a: 1)
         res, meta = fast_ct_transformer_inference(
-            model,
-            ["   "],
-            key=["empty-k"],
-            tokenizer=_SimpleTokenizer(),
-            load_fn=_ref_load_text,
-            split_words_fn=_ref_split_words,
-            split_mini_fn=_ref_split_mini,
-            to_device_fn=_ref_to_device,
+            model, ["   "], key=["empty-k"], tokenizer=_SimpleTokenizer(), **_CT_HELPER_KWARGS
         )
         assert meta == {}
         assert res[0]["key"] == "empty-k"
@@ -416,7 +405,6 @@ class TestFastCTTransformerInference:
     def test_single_batch_sync_and_no_elementwise_indexing(self, monkeypatch):
         """验证每批仅一次 .tolist() 批量同步，且不对 punctuations 做逐元素 __getitem__。"""
         sync_calls = {"tolist": 0, "getitem": 0}
-        orig_topk = torch.Tensor.topk
 
         class _Spy1DTensor:
             def __init__(self, inner: torch.Tensor):
@@ -439,21 +427,6 @@ class TestFastCTTransformerInference:
             def __len__(self):
                 return self._inner.numel()
 
-        class _SpyLogits:
-            def __init__(self, inner: torch.Tensor):
-                self._inner = inner
-
-            @property
-            def shape(self):
-                return self._inner.shape
-
-            def view(self, *args):
-                return _SpyLogits(self._inner.view(*args))
-
-            def topk(self, k, dim=1):
-                vals, idx = orig_topk(self._inner, k, dim=dim)
-                return vals, idx
-
         # 让 torch.squeeze 返回 _Spy1DTensor 以精确观测同步与索引次数
         orig_squeeze = torch.squeeze
 
@@ -467,16 +440,7 @@ class TestFastCTTransformerInference:
         model = _FakeCTModel(lambda idx, *_a: 2 if idx == 5 else 1)
         text = "一二三四五六七八九十" * 3  # 30 字, split_size=10 -> 3 批
         res, _ = fast_ct_transformer_inference(
-            model,
-            [text],
-            key=["k"],
-            tokenizer=_SimpleTokenizer(),
-            split_size=10,
-            device="cpu",
-            load_fn=_ref_load_text,
-            split_words_fn=_ref_split_words,
-            split_mini_fn=_ref_split_mini,
-            to_device_fn=_ref_to_device,
+            model, [text], key=["k"], tokenizer=_SimpleTokenizer(), split_size=10, device="cpu", **_CT_HELPER_KWARGS
         )
         assert sync_calls["tolist"] == 3
         assert sync_calls["getitem"] == 0
@@ -581,10 +545,10 @@ class TestPatchLifecycleAndFailureVisibility:
         monkeypatch.setitem(sys.modules, "funasr.models.ct_transformer.model", ct_mod)
         monkeypatch.setitem(sys.modules, "funasr.auto", auto_pkg)
         monkeypatch.setitem(sys.modules, "funasr.auto.auto_model", am_mod)
-        return _OrigCT, _OrigAM, calls
+        return ct_mod, am_mod, _OrigCT, _OrigAM, calls
 
     def test_disabled_skips_patching(self, monkeypatch):
-        ct_cls, am_cls, _ = self._install_fake_funasr_modules(monkeypatch)
+        _, _, ct_cls, am_cls, _ = self._install_fake_funasr_modules(monkeypatch)
         orig_ct = ct_cls.inference
         orig_am = am_cls.inference_with_vad
 
@@ -594,7 +558,7 @@ class TestPatchLifecycleAndFailureVisibility:
         assert am_cls.inference_with_vad is orig_am
 
     def test_idempotent_reapply_updates_config_and_reset_restores(self, monkeypatch):
-        ct_cls, am_cls, calls = self._install_fake_funasr_modules(monkeypatch)
+        _, _, ct_cls, am_cls, calls = self._install_fake_funasr_modules(monkeypatch)
         orig_ct = ct_cls.inference
         orig_am = am_cls.inference_with_vad
 
@@ -643,9 +607,7 @@ class TestPatchLifecycleAndFailureVisibility:
 
     def test_patched_inference_with_vad_batches_spk_and_matches_serial(self, monkeypatch):
         """验证 AutoModel.inference_with_vad 补丁在多 VAD 段下跨段批量提 spk_embedding 且结果与串行一致。"""
-        pkg = types.ModuleType("funasr")
-        auto_pkg = types.ModuleType("funasr.auto")
-        am_mod = types.ModuleType("funasr.auto.auto_model")
+        _, am_mod, _, _, _ = self._install_fake_funasr_modules(monkeypatch)
 
         def _deep_update(dst, src):
             for k, v in src.items():
@@ -655,7 +617,6 @@ class TestPatchLifecycleAndFailureVisibility:
                     dst[k] = v
 
         def _sv_chunk(vad_segments):
-            # vad_segments: [[start_s, end_s, np_audio]]
             s_sec, e_sec, arr = vad_segments[0]
             mid = len(arr) // 2
             mid_sec = (s_sec + e_sec) / 2.0
@@ -665,10 +626,10 @@ class TestPatchLifecycleAndFailureVisibility:
             out = [speech[int(seg[0] * 16) : int(seg[1] * 16)] for seg, _ in batch_sorted]
             return out, [len(x) for x in out]
 
-        def _postprocess(segments, _x, labels, spk_emb):
+        def _postprocess(segments, _x, labels, _spk_emb):
             return [[seg[0], seg[1], int(lbl)] for seg, lbl in zip(segments, labels)]
 
-        def _ts_sentence(punc_arr, ts, raw_text, return_raw_text=False):
+        def _ts_sentence(_punc_arr, ts, raw_text, return_raw_text=False):
             return [{"text": raw_text, "start": ts[0][0], "end": ts[-1][1]}]
 
         def _distribute_spk(sentence_list, sv_output):
@@ -704,21 +665,14 @@ class TestPatchLifecycleAndFailureVisibility:
 
             def inference(self, data_in, input_len=None, model=None, kwargs=None, **cfg):
                 if model is self.vad_model:
-                    # 刻意让第二段更短，验证 sorted_data 排序 + restored_data 还原
                     return [{"key": "utt1", "value": [[0, 600], [1000, 1200]]}]
                 if model is self.model:
-                    return [
-                        {"text": f"seg{idx}", "timestamp": [[0, 100]]}
-                        for idx in range(len(data_in))
-                    ]
+                    return [{"text": f"seg{idx}", "timestamp": [[0, 100]]} for idx in range(len(data_in))]
                 if model is self.punc_model:
                     return [{"text": data_in + "。", "punc_array": torch.tensor([1, 2])}]
                 if model is self.spk_model:
                     spk_batch_sizes_seen.append(len(data_in))
-                    embs = torch.stack(
-                        [torch.tensor([float(len(c)), float(c[0])]) for c in data_in],
-                        dim=0,
-                    )
+                    embs = torch.stack([torch.tensor([float(len(c)), float(c[0])]) for c in data_in], dim=0)
                     return [{"spk_embedding": embs}]
                 raise AssertionError("unexpected model")
 
@@ -726,17 +680,6 @@ class TestPatchLifecycleAndFailureVisibility:
                 raise AssertionError("should not run unpatched")
 
         am_mod.AutoModel = _FakeAutoModel
-        monkeypatch.setitem(sys.modules, "funasr", pkg)
-        monkeypatch.setitem(sys.modules, "funasr.auto", auto_pkg)
-        monkeypatch.setitem(sys.modules, "funasr.auto.auto_model", am_mod)
-
-        models_pkg = types.ModuleType("funasr.models")
-        ct_pkg = types.ModuleType("funasr.models.ct_transformer")
-        ct_mod = types.ModuleType("funasr.models.ct_transformer.model")
-        ct_mod.CTTransformer = type("_DummyCT", (), {"inference": lambda self, *a, **kw: ([], {})})
-        monkeypatch.setitem(sys.modules, "funasr.models", models_pkg)
-        monkeypatch.setitem(sys.modules, "funasr.models.ct_transformer", ct_pkg)
-        monkeypatch.setitem(sys.modules, "funasr.models.ct_transformer.model", ct_mod)
 
         status = apply_funasr_perf_patches(punc_split_size=20, spk_batch_size=8, enabled=True)
         assert status == {"punc": True, "spk": True}
@@ -750,3 +693,104 @@ class TestPatchLifecycleAndFailureVisibility:
         assert out[0]["timestamp"] == [[0, 100], [1000, 1100]]
         assert out[0]["sentence_info"][0]["spk"] == 0
         assert "spk_embedding" not in out[0]
+
+
+class TestWorkerAndLockPassthrough:
+    def test_worker_process_task_threshold_passthrough(self, tmp_path, monkeypatch):
+        from src.core import worker_process as wp
+
+        def _run_one(name: str, extra_task: dict):
+            audio = tmp_path / f"{name}.wav"
+            audio.write_bytes(b"wav")
+            task_file = tmp_path / f"worker_0_{name}.task"
+            payload = {
+                "task_id": name,
+                "audio_path": str(audio),
+                "source_audio_path": str(audio),
+                "batch_size_s": 300,
+                "hotword": "",
+                "use_pickle": True,
+                **extra_task,
+            }
+            task_file.write_text(json.dumps(payload), encoding="utf-8")
+            model = MagicMock()
+            model.generate.return_value = []
+            monkeypatch.setattr(wp, "release_accelerator_memory", lambda **_kw: None)
+            wp.process_task(0, model, str(task_file), str(tmp_path))
+            return model.generate.call_args.kwargs
+
+        monkeypatch.setattr(wp.global_config.funasr, "batch_size_threshold_s", 60)
+        assert "batch_size_threshold_s" not in _run_one("default60", {})
+        assert _run_one("explicit60", {"batch_size_threshold_s": 60})["batch_size_threshold_s"] == 60
+
+        monkeypatch.setattr(wp.global_config.funasr, "batch_size_threshold_s", 120)
+        assert _run_one("cfg120", {})["batch_size_threshold_s"] == 120
+
+    def test_worker_initialize_model_applies_perf_patches(self, tmp_path, monkeypatch):
+        from src.core import worker_process as wp
+
+        order: list[str] = []
+        monkeypatch.setattr(wp.global_config.funasr, "model_dir", str(tmp_path / "models"))
+        monkeypatch.setattr(wp.global_config.funasr, "punc_split_size", 100)
+        monkeypatch.setattr(wp.global_config.funasr, "spk_batch_size", 128)
+        monkeypatch.setattr(wp.global_config.funasr, "perf_patch_enabled", True)
+
+        def fake_apply(**kw):
+            order.append(("patch", kw))
+            return {"punc": True, "spk": True}
+
+        monkeypatch.setattr(wp, "apply_funasr_perf_patches", fake_apply)
+        monkeypatch.setattr(wp, "AutoModel", lambda **kw: order.append(("automodel", kw)) or "M")
+        assert wp.initialize_model("cpu") == "M"
+        assert order[0] == ("patch", {"punc_split_size": 100, "spk_batch_size": 128, "enabled": True})
+        assert order[1][0] == "automodel"
+
+    @pytest.mark.asyncio
+    async def test_funasr_transcriber_lock_mode_patches_and_threshold(self, tmp_path, monkeypatch):
+        import src.core.funasr_transcriber as ft_mod
+        from src.core.funasr_transcriber import FunASRTranscriber
+
+        base_cfg = FunASRTranscriber.__new__(FunASRTranscriber)._config_to_dict(config_module.config)
+        for field in ("batch_size_threshold_s", "punc_split_size", "spk_batch_size", "perf_patch_enabled"):
+            assert field in base_cfg["funasr"]
+
+        cfg = copy.deepcopy(base_cfg)
+        cfg["transcription"]["concurrency_mode"] = "lock"
+        cfg["funasr"]["model_dir"] = str(tmp_path / "models")
+        cfg["funasr"]["punc_split_size"] = 100
+        cfg["funasr"]["spk_batch_size"] = 64
+        cfg["funasr"]["perf_patch_enabled"] = True
+        cfg["funasr"]["batch_size_threshold_s"] = 120
+
+        tx = FunASRTranscriber(config=cfg)
+        seen_calls: list[dict] = []
+        fake_model = MagicMock()
+
+        def fake_generate(**kw):
+            seen_calls.append(dict(kw))
+            return [{"sentence_info": [{"start": 0, "end": 1000, "text": "好", "spk": 0}]}]
+
+        fake_model.generate.side_effect = fake_generate
+        patch_calls: list[dict] = []
+        monkeypatch.setattr(ft_mod.DeviceManager, "select_device", lambda _c: "cpu")
+        monkeypatch.setattr(ft_mod.DeviceManager, "apply_patches", lambda _d: None)
+        monkeypatch.setattr(ft_mod.DeviceManager, "log_device_selection", lambda _d, _c: None)
+        monkeypatch.setattr(
+            ft_mod, "apply_funasr_perf_patches", lambda **kw: patch_calls.append(kw) or {"punc": True, "spk": True}
+        )
+        monkeypatch.setattr(ft_mod, "AutoModel", lambda **_kw: fake_model)
+        monkeypatch.setattr(ft_mod, "get_audio_duration", lambda _p: 5.0)
+        monkeypatch.setattr(ft_mod, "release_accelerator_memory", lambda **_kw: None)
+        async def fake_hash(_p):
+            return "h"
+        monkeypatch.setattr("src.utils.file_utils.calculate_file_hash", fake_hash)
+
+        await tx.initialize()
+        assert patch_calls == [{"punc_split_size": 100, "spk_batch_size": 64, "enabled": True}]
+
+        await tx.transcribe("/fake/a.wav", "t-120")
+        assert seen_calls[-1]["batch_size_threshold_s"] == 120
+
+        tx.config["funasr"]["batch_size_threshold_s"] = 60
+        await tx.transcribe("/fake/a.wav", "t-60")
+        assert "batch_size_threshold_s" not in seen_calls[-1]

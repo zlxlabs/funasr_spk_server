@@ -31,6 +31,7 @@ from funasr import AutoModel
 from src.core.device_manager import DeviceManager
 from src.core.config import config as global_config
 from src.core.funasr_perf_config import get_current_process_rss_mb, should_worker_reuse
+from src.core.patches.funasr_perf_patch import apply_funasr_perf_patches
 from src.core.atomic_result_publish import publish_json_result, publish_pickle_result
 from src.core.atomic_result_publish import publish_text_marker
 
@@ -72,6 +73,19 @@ def initialize_model(device: str):
     funasr_config = global_config.funasr
     cache_dir = funasr_config.model_dir
     Path(cache_dir).mkdir(parents=True, exist_ok=True)
+
+    patch_status = apply_funasr_perf_patches(
+        punc_split_size=funasr_config.punc_split_size,
+        spk_batch_size=funasr_config.spk_batch_size,
+        enabled=funasr_config.perf_patch_enabled,
+    )
+    print(
+        f"[Worker] 推理优化配置: enabled={funasr_config.perf_patch_enabled}, "
+        f"batch_size_threshold_s={funasr_config.batch_size_threshold_s}, "
+        f"punc_split_size={funasr_config.punc_split_size}, "
+        f"spk_batch_size={funasr_config.spk_batch_size}, "
+        f"patches={patch_status}"
+    )
 
     print(f"[Worker] 初始化模型（设备: {device}）...")
     model = AutoModel(
@@ -131,6 +145,7 @@ def process_task(
     audio_path = task['audio_path']
     local_audio_path = Path(audio_path)
     batch_size_s = task.get('batch_size_s', global_config.funasr.batch_size_s)
+    batch_size_threshold_s = task.get('batch_size_threshold_s', global_config.funasr.batch_size_threshold_s)
     hotword = task.get('hotword', '')
     use_pickle = task.get('use_pickle', True)  # 默认使用pickle
     original_audio_path = task.get('source_audio_path', audio_path)
@@ -152,6 +167,7 @@ def process_task(
             file_size = os.path.getsize(audio_path)
             print(f"  - 文件大小: {file_size / 1024 / 1024:.2f} MB")
         print(f"  - batch_size_s: {batch_size_s}")
+        print(f"  - batch_size_threshold_s: {batch_size_threshold_s}")
         print(f"  - hotword_length={len(hotword)}")
 
         # ========== 诊断日志：检查设备状态 ==========
@@ -168,11 +184,15 @@ def process_task(
         print(f"[Worker-{os.getpid()}] [诊断] 开始调用 model.generate()...")
         start_time = time.time()
 
-        result = model.generate(
-            input=audio_path,
-            batch_size_s=batch_size_s,
-            hotword=hotword
-        )
+        generate_kwargs = {
+            'input': audio_path,
+            'batch_size_s': batch_size_s,
+            'hotword': hotword,
+        }
+        if batch_size_threshold_s != 60 or 'batch_size_threshold_s' in task:
+            generate_kwargs['batch_size_threshold_s'] = batch_size_threshold_s
+
+        result = model.generate(**generate_kwargs)
 
         elapsed = time.time() - start_time
         print(f"[Worker-{os.getpid()}] [诊断] model.generate() 完成，耗时: {elapsed:.2f}秒")
