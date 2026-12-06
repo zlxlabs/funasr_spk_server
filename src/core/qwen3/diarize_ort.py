@@ -23,6 +23,8 @@ from typing import Iterator, Optional, Tuple
 
 import numpy as np
 
+from src.core.qwen3.diarize_clustering import fast_clustering
+
 # 延迟 import: librosa/scipy 只在 mel 计算时用, 不污染 module import 路径。
 # hann 窗 / mel filterbank 按参数元组缓存 — TitaNet 热路径逐段调用, 重复构造
 # scipy/librosa filterbank 纯浪费; 缓存返回同一 ndarray, bitwise 一致
@@ -509,45 +511,6 @@ def compute_titanet_embedding(
     if norm > 1e-12:
         emb = emb / norm
     return emb
-
-
-def fast_clustering(
-    embeddings: np.ndarray,
-    num_clusters: Optional[int] = None,
-    threshold: float = 0.9,
-    method: str = "complete",
-) -> np.ndarray:
-    """sherpa-onnx FastClustering 兼容: cosine distance + agglomerative linkage.
-
-    Args:
-        embeddings: (N, D) float32, 建议 L2-normalized.
-        num_clusters: 固定簇数; None 时按 threshold 截断.
-        threshold: distance > threshold 时停止合并. cosine distance ∈ [0, 2].
-        method: scipy.cluster.hierarchy.linkage method.
-            - "complete" (默认): 最远距离合并, 与 sherpa HCLUST_METHOD_COMPLETE 一致
-            - "average" / "single": 仅实验用
-
-    Returns:
-        (N,) int32 labels in [0, K) — 0-based 连续.
-    """
-    from scipy.cluster.hierarchy import fcluster, linkage
-    from scipy.spatial.distance import pdist
-
-    n = int(embeddings.shape[0])
-    if n == 0:
-        return np.array([], dtype=np.int32)
-    if n == 1:
-        return np.array([0], dtype=np.int32)
-
-    dist = pdist(embeddings.astype(np.float64), metric="cosine")
-    Z = linkage(dist, method=method)
-    if num_clusters is not None:
-        labels = fcluster(Z, t=num_clusters, criterion="maxclust")
-    else:
-        labels = fcluster(Z, t=threshold, criterion="distance")
-    uniq = np.unique(labels)
-    remap = {old: new for new, old in enumerate(uniq)}
-    return np.array([remap[v] for v in labels], dtype=np.int32)
 
 
 # ==================== ORT session cache ====================
