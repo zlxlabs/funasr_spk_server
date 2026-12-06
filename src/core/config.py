@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, validator, model_validator
 from loguru import logger
 from dotenv import load_dotenv
 from src.core.config_profiles import PROFILES
+from src.core.qwen3.mlx_config import Qwen3MlxConfigMixin, apply_qwen3_mlx_env_overrides, validate_qwen3_mlx_runtime
 
 
 class ConfigFileUnavailableError(RuntimeError):
@@ -55,7 +56,7 @@ class FunASRConfig(BaseModel):
     model_config = {"protected_namespaces": ()}
 
 
-class Qwen3Config(BaseModel):
+class Qwen3Config(Qwen3MlxConfigMixin):
     """Qwen3-Diarize 引擎配置(C3 落地)
 
     服务器启动时,如果 transcription.default_engine == "qwen3", 这些字段会被
@@ -157,9 +158,8 @@ class Qwen3Config(BaseModel):
     #     (Mac/Cpu → CPUExecutionProvider, Cuda → CUDAExecutionProvider). 显式 EP
     #     字符串不被覆盖. 解析在 word_align wrapper 做 (不在 Pydantic, 区别于 sherpa provider).
     #   - word_align_batch_size: generate_emissions ONNX 推理 batch (CPU/默认).
-    #   - word_align_cuda_batch_size: CUDA EP 专用 batch. 显存落地 (2026-06-16):
-    #     CUDA batch>=2 在 3060 12GB 撞 BFCArena OOM, 锁死 1. WordAligner 在 provider
-    #     解析成 CUDA 时取此值, 否则取 word_align_batch_size. CPU fallback 仍用 16.
+    #   - word_align_cuda_batch_size: CUDA EP 专用 batch, 3060 12GB batch>=2 撞
+    #     BFCArena OOM 锁死 1 (2026-06-16); CPU fallback 仍用 word_align_batch_size.
     word_align_enabled: bool = False
     word_align_language: str = "chi"
     word_align_model_path: str = "./models/qwen3_diarize/ctc_forced_aligner/model.onnx"
@@ -173,8 +173,7 @@ class Qwen3Config(BaseModel):
     #   - word_align_preflight_free_mib: 加载 CUDA session 要求的最小空闲显存 (MiB).
     #     保守起点 4608 (~4.5GB: session ~3.4GB + 余量), 3060 真机标定后改准.
     #     换卡 / 调 pool_size 用 FUNASR_QWEN3_WORD_ALIGN_PREFLIGHT_FREE_MIB env 覆盖.
-    #   ⚠️ preflight 不替代 OOM fallback (codex #11, TOCTOU): 探完到建 session 之间
-    #     同卡其它进程仍可能吃掉显存, poison + CPU 兜底永远保留.
+    #     ⚠️ preflight 不替代 OOM fallback (codex #11, TOCTOU): 探完到建 session 之间
     word_align_preflight_enabled: bool = True
     word_align_preflight_free_mib: int = 4608
 
@@ -189,8 +188,7 @@ class Qwen3Config(BaseModel):
     word_align_sidecar_idle_ttl_sec: float = 90.0
     word_align_sidecar_align_timeout_sec: float = 180.0
 
-    # A2 治理 (D4): vendor encoder.py 原本直接读 os.environ.get(...) 这两个 env, 提升进 Pydantic
-    # backend_mlpackage_units: COREML_ANE_FULL 时 backend mlpackage 跑在哪个芯片
+    # backend_mlpackage_units: COREML_ANE_FULL 时 backend mlpackage 跑在哪个芯片 (A2 治理 D4: 从 vendor env 提升进 Pydantic)
     #   - CPU_AND_NE: 默认, frontend ANE + backend mlpackage ANE
     #     ⚠️ N=2 并发可能跟 frontend ANE 4 路冲突触发 llama.cpp ggml_abort, 用 CPU_AND_GPU 错开
     #   - CPU_AND_GPU: frontend 独占 ANE, backend 走 Metal GPU
@@ -470,6 +468,7 @@ class Config(BaseModel):
                 f"default_engine={engine} + runtime={runtime.name} 启动校验失败: {exc}. "
                 f"用 FUNASR_RUNTIME=cpu 降级或修依赖 (onnxruntime-gpu / LD_LIBRARY_PATH)."
             )
+        validate_qwen3_mlx_runtime(config, runtime, errors)
 
     @classmethod
     def _apply_profile_defaults(cls, config_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -597,6 +596,7 @@ class Config(BaseModel):
         cls._override_if_set(config_data["database"], "max_cache_count", "FUNASR_MAX_CACHE_COUNT", int)
 
         # ==================== Qwen3-Diarize 配置 ====================
+        apply_qwen3_mlx_env_overrides(config_data["qwen3"], cls._override_if_set)
         cls._override_if_set(config_data["qwen3"], "asr_model_dir", "FUNASR_QWEN3_ASR_MODEL_DIR")
         cls._override_if_set(config_data["qwen3"], "segmentation_model", "FUNASR_QWEN3_SEGMENTATION_MODEL")
         cls._override_if_set(config_data["qwen3"], "embedding_model", "FUNASR_QWEN3_EMBEDDING_MODEL")
