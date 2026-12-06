@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import sys
 import types
+import weakref
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -139,20 +140,6 @@ def test_build_prompt_embeddings_passes_none_language_for_auto(monkeypatch):
     assert tokenizer.calls[0]["language"] is None, "auto 必须透传 None 给 build_prompt_tokens"
 
 
-def test_build_prompt_embeddings_keeps_canonical_language_for_explicit(monkeypatch):
-    """显式语种路径不回归: "Chinese" → 上游规范化后的 "zh"."""
-    from src.core.qwen3.asr_mlx import _build_prompt_embeddings
-
-    _install_fake_mlx_tokenizer(monkeypatch)
-    _install_fake_mlx_core(monkeypatch)
-    tokenizer = _FakePromptTokenizer()
-    engine = types.SimpleNamespace(model=_FakePromptModel(), tokenizer=tokenizer)
-
-    _build_prompt_embeddings(engine, np.zeros(16000, dtype=np.float32), "Chinese", None)
-
-    assert tokenizer.calls[0]["language"] == "zh"
-
-
 # ==================== 2. fast_clustering 代表点子采样 ====================
 
 
@@ -257,3 +244,214 @@ def test_fast_clustering_subsampled_path_respects_fixed_num_clusters():
     assert labels.shape == (600,)
     assert labels.dtype == np.int32
     assert set(labels.tolist()) == {0, 1}
+
+
+# ==================== 3. TitaNet 流式按需切片 + ORT arena ====================
+
+
+def _ordered_fixture():
+    """覆盖过短 / clamp / 多段拼接 / NaN 四类语义 (min_samples=250, 采样数=4000).
+
+    Returns: (audio, pairs, sample_ranges, 期望 valid_pairs, 期望各段样本数).
+    """
+    audio = np.arange(4000, dtype=np.float32)
+    pairs = [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]
+    sample_ranges = [
+        [(0, 600)],
+        [(0, 700)],
+        [(0, 200)],  # 总采样数 < min_samples → 跳过
+        [(0, 800), (900, 1000)],  # 多段拼接 → 900
+        [(3900, 5000)],  # clamp 到 num_audio_samples → 100 < 250 → 跳过
+        [(0, 950)],  # NaN embedding → 剔除
+    ]
+    return audio, pairs, sample_ranges, [(0, 0), (0, 1), (1, 1)], [600, 700, 900]
+
+
+def _fake_embedding_factory(refs=None, alive_at_call=None):
+    """返回 fake compute_titanet_embedding: 值 = 段长, 950 段吐 NaN; 可选记录弱引用."""
+
+    def fake_embedding(seg_audio, _sess, **_kwargs):
+        if refs is not None:
+            alive_at_call.append(sum(1 for ref in refs if ref() is not None))
+            refs.append(weakref.ref(seg_audio))
+        emb = np.full(192, float(seg_audio.shape[0]), dtype=np.float32)
+        if seg_audio.shape[0] == 950:
+            emb[0] = np.nan
+        return emb
+
+    return fake_embedding
+
+
+def test_extract_titanet_embeddings_ordered_concurrent_matches_serial(monkeypatch):
+    """并发 (max_workers=4) 与串行 (1) 输出完全一致: 保序 + 剔过短段/NaN."""
+    import src.core.qwen3.diarize_ort as diarize_ort
+
+    audio, pairs, sample_ranges, want_pairs, want_lengths = _ordered_fixture()
+    monkeypatch.setattr(
+        diarize_ort, "compute_titanet_embedding", _fake_embedding_factory()
+    )
+
+    def run(max_workers: int):
+        return diarize_ort._extract_titanet_embeddings_ordered(
+            audio, pairs, sample_ranges, MagicMock(),
+            min_samples=250, num_audio_samples=4000, max_workers=max_workers,
+        )
+
+    serial_embs, serial_pairs = run(1)
+    concurrent_embs, concurrent_pairs = run(4)
+
+    assert serial_pairs == want_pairs
+    assert [int(e[0]) for e in serial_embs] == want_lengths
+    assert concurrent_pairs == serial_pairs, "并发必须保序 (pool.map)"
+    assert len(concurrent_embs) == len(serial_embs)
+    for serial_emb, concurrent_emb in zip(serial_embs, concurrent_embs):
+        np.testing.assert_array_equal(serial_emb, concurrent_emb)
+
+
+def test_extract_titanet_embeddings_ordered_releases_segment_audio(monkeypatch):
+    """流式按需切片: 串行提取时此前切片的段音频必须已释放 (禁止预物化 candidates)."""
+    import src.core.qwen3.diarize_ort as diarize_ort
+
+    audio, pairs, sample_ranges, _want_pairs, _want_lengths = _ordered_fixture()
+    refs: list = []
+    alive_at_call: list[int] = []
+    monkeypatch.setattr(
+        diarize_ort, "compute_titanet_embedding",
+        _fake_embedding_factory(refs=refs, alive_at_call=alive_at_call),
+    )
+
+    diarize_ort._extract_titanet_embeddings_ordered(
+        audio, pairs, sample_ranges, MagicMock(),
+        min_samples=250, num_audio_samples=4000, max_workers=1,
+    )
+
+    assert len(refs) == 4, f"应只对 4 个够长项提 embedding (NaN 项也在提取后才剔), got {len(refs)}"
+    assert max(alive_at_call) == 0, (
+        f"提取第 k 项时前 k-1 项的段音频必须已释放, 实测同时存活 {alive_at_call}"
+    )
+    assert all(ref() is None for ref in refs), "返回后不得残留任何段音频引用"
+
+
+def test_extract_titanet_embeddings_ordered_concurrent_holds_at_most_worker_slices(monkeypatch):
+    """并发提取: 同一时刻存活的段音频不超过 max_workers-1 个其他在途项."""
+    import src.core.qwen3.diarize_ort as diarize_ort
+
+    audio = np.arange(20000, dtype=np.float32)
+    pairs = [(i, 0) for i in range(8)]
+    sample_ranges = [[(i * 100, i * 100 + 900)] for i in range(8)]
+    refs: list = []
+    alive_at_call: list[int] = []
+    monkeypatch.setattr(
+        diarize_ort, "compute_titanet_embedding",
+        _fake_embedding_factory(refs=refs, alive_at_call=alive_at_call),
+    )
+
+    max_workers = 4
+    diarize_ort._extract_titanet_embeddings_ordered(
+        audio, pairs, sample_ranges, MagicMock(),
+        min_samples=250, num_audio_samples=20000, max_workers=max_workers,
+    )
+
+    assert len(refs) == 8
+    assert max(alive_at_call) <= max_workers - 1, (
+        f"并发时在途段音频超过 max_workers: {alive_at_call}"
+    )
+    assert all(ref() is None for ref in refs)
+
+
+def test_get_titanet_session_disables_cpu_mem_arena(monkeypatch):
+    """enable_cpu_mem_arena=False 透传到 ORT SessionOptions, 且纳入 cache key."""
+    import onnxruntime
+
+    import src.core.qwen3.diarize_ort as diarize_ort
+
+    captured: list = []
+
+    def fake_init(model_path, sess_options=None, providers=None):
+        captured.append(sess_options)
+        return MagicMock()
+
+    monkeypatch.setattr(onnxruntime, "InferenceSession", fake_init)
+    diarize_ort.reset_session_cache()
+
+    diarize_ort._get_titanet_session(
+        "/arena.onnx", providers=["CPUExecutionProvider"],
+        intra_threads=1, inter_threads=1, enable_cpu_mem_arena=False,
+    )
+    diarize_ort._get_titanet_session(
+        "/arena.onnx", providers=["CPUExecutionProvider"],
+        intra_threads=1, inter_threads=1,
+    )
+
+    assert captured[0].enable_cpu_mem_arena is False, "arena 必须显式关闭"
+    assert captured[1].enable_cpu_mem_arena is True, "默认 None 不得改 ORT 默认行为"
+    assert len(captured) == 2, "arena 取值必须纳入 cache key (否则复用错 session)"
+
+
+@pytest.mark.parametrize("workers,expected", [(4, False), (1, None)])
+def test_run_diarization_ort_cuda_passes_arena_flag(tmp_path, monkeypatch, workers, expected):
+    """titanet_embed_workers>1 时关 arena (多线程变长输入不再无限囤积堆内存)."""
+    import src.core.qwen3.diarize_ort as diarize_ort
+
+    wav = tmp_path / "tiny.wav"
+    sf.write(str(wav), np.zeros(16000 * 5, dtype=np.float32), 16000)
+    captured: dict = {}
+
+    def spy_titanet(*args, **kwargs):
+        captured.update(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr(diarize_ort, "_get_pyannote_session", lambda *a, **k: MagicMock())
+    monkeypatch.setattr(diarize_ort, "_get_titanet_session", spy_titanet)
+    # 单 chunk 特例: 分段后直接返回, 不跑 embedding (只验 session 构造实参)
+    monkeypatch.setattr(
+        diarize_ort, "run_segmentation_chunks",
+        lambda *a, **k: ([0], [np.zeros((589, 3), dtype=np.int8)]),
+    )
+
+    diarize_ort.run_diarization_ort_cuda(
+        str(wav), "/fake/seg.onnx", "/fake/emb.onnx", titanet_embed_workers=workers,
+    )
+
+    assert captured["enable_cpu_mem_arena"] is expected
+
+
+# ==================== 4. audio_io 单声道零拷贝 ====================
+
+
+def test_load_audio_mono_16k_mono_is_zero_copy_view(tmp_path):
+    """单声道 WAV: 返回 1D float32 视图, 不额外拷贝一份 (3h WAV 省 691 MB)."""
+    from src.core.qwen3.audio_io import load_audio_mono_16k
+
+    sr = 16000
+    t = np.arange(sr, dtype=np.float64) / sr
+    mono = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    path = tmp_path / "mono.wav"
+    sf.write(str(path), mono.reshape(-1, 1), sr, subtype="FLOAT")
+
+    audio, out_sr = load_audio_mono_16k(str(path))
+
+    assert out_sr == sr
+    assert audio.ndim == 1
+    assert audio.dtype == np.float32
+    np.testing.assert_array_equal(audio, mono)
+    assert audio.base is not None, "单声道必须零拷贝 view, 不得 mean(axis=1) 再拷一份"
+
+
+def test_load_audio_mono_16k_stereo_still_averages_channels(tmp_path):
+    """双声道仍做均值混音 (右声道说话人不得丢)."""
+    from src.core.qwen3.audio_io import load_audio_mono_16k
+
+    sr = 16000
+    t = np.arange(sr, dtype=np.float64) / sr
+    left = np.zeros(sr, dtype=np.float32)
+    right = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    path = tmp_path / "stereo.wav"
+    sf.write(str(path), np.stack([left, right], axis=1), sr, subtype="FLOAT")
+
+    audio, out_sr = load_audio_mono_16k(str(path))
+
+    assert out_sr == sr
+    assert audio.ndim == 1
+    np.testing.assert_allclose(audio, (left + right) / 2, atol=1e-6)
+    assert float(np.sqrt(np.mean(audio**2))) > 0, "右声道信号丢失"

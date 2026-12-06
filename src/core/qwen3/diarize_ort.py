@@ -525,25 +525,30 @@ def _default_providers() -> list:
 
 
 def _get_cached_ort_session(cache: dict, model_path: str, providers: Optional[list],
-                            intra_threads: int = 0, inter_threads: int = 0):
-    """按 (model_path, providers, intra, inter) key 加载 / cache ORT session.
+                            intra_threads: int = 0, inter_threads: int = 0,
+                            enable_cpu_mem_arena: Optional[bool] = None):
+    """按 (model_path, providers, intra, inter, arena) key 加载 / cache ORT session.
 
     intra/inter = 0 表示不设 SessionOptions (ORT 默认线程行为); >0 时显式设置 —
     ort_cpu backend 用它表达 pyannote intra=num_threads / TitaNet 单段 intra=1.
+    enable_cpu_mem_arena=None 保持 ORT 默认; False 时关闭 CPU memory arena
+    (多线程变长输入下 arena 囤积堆内存不归还, 3h 真机 +4,046 MB RSS)。
     """
     key = (model_path, tuple(providers) if providers else tuple(_default_providers()),
-           int(intra_threads), int(inter_threads))
+           int(intra_threads), int(inter_threads), enable_cpu_mem_arena)
     if key in cache:
         return cache[key]
     import onnxruntime as ort
 
     opts = None
-    if intra_threads > 0 or inter_threads > 0:
+    if intra_threads > 0 or inter_threads > 0 or enable_cpu_mem_arena is not None:
         opts = ort.SessionOptions()
         if intra_threads > 0:
             opts.intra_op_num_threads = intra_threads
         if inter_threads > 0:
             opts.inter_op_num_threads = inter_threads
+        if enable_cpu_mem_arena is False:
+            opts.enable_cpu_mem_arena = False
     sess = ort.InferenceSession(model_path, sess_options=opts, providers=list(key[1]))
     cache[key] = sess
     return sess
@@ -557,9 +562,11 @@ def _get_pyannote_session(model_path: str, providers: Optional[list] = None,
 
 
 def _get_titanet_session(model_path: str, providers: Optional[list] = None,
-                         intra_threads: int = 0, inter_threads: int = 0):
+                         intra_threads: int = 0, inter_threads: int = 0,
+                         enable_cpu_mem_arena: Optional[bool] = None):
     return _get_cached_ort_session(
-        _TITANET_SESSION_CACHE, model_path, providers, intra_threads, inter_threads
+        _TITANET_SESSION_CACHE, model_path, providers, intra_threads, inter_threads,
+        enable_cpu_mem_arena,
     )
 
 
@@ -641,6 +648,8 @@ def run_diarization_ort_cuda(
     emb_sess = _get_titanet_session(
         embedding_model, providers=providers,
         intra_threads=titanet_intra, inter_threads=titanet_intra,
+        # 多 worker 变长 TitaNet 推理下 ORT arena 囤积堆内存不归还 (3h 真机 +4,046 MB)
+        enable_cpu_mem_arena=False if titanet_embed_workers > 1 else None,
     )
 
     # 1. 批量分段 (每 chunk 独立 argmax — 不跨 chunk 平均)
@@ -701,33 +710,34 @@ def _extract_titanet_embeddings_ordered(
 ) -> Tuple[list[np.ndarray], list[Tuple[int, int]]]:
     """按原 pairs 顺序提取有效 TitaNet embedding (空段/过短/NaN 剔除语义不变).
 
+    流式切片: 只缓存 (pair, clamped_ranges) 整型元数据, 段音频在 _embed_one 内按需
+    拼接并随局部作用域释放 — 禁止预物化全部切片 (3h 真机 candidates 约 3.1 GB)。
     max_workers>1 时 ThreadPoolExecutor 并发跑单段推理 (ORT run 释放 GIL; CPU 下
     intra=1 单段 session 多 worker 实测快 3.18x), pool.map 保序。
     ⚠️ 禁止变长零填充 batching — 变长段 pad 后 embedding 漂移 (真机 cos=0.981)。
     """
-    candidates: list[Tuple[Tuple[int, int], np.ndarray]] = []
+    candidates: list[Tuple[Tuple[int, int], list[Tuple[int, int]]]] = []
     for pair, segs in zip(pairs, sample_ranges):
-        pieces = [audio[a : min(b, num_audio_samples)]
-                  for a, b in segs if min(b, num_audio_samples) > a]
-        if not pieces:
+        clamped = [(a, min(b, num_audio_samples)) for a, b in segs
+                   if min(b, num_audio_samples) > a]
+        if not clamped or sum(b - a for a, b in clamped) < min_samples:
             continue
-        seg_audio = np.concatenate(pieces)
-        if seg_audio.shape[0] < min_samples:
-            continue
-        candidates.append((pair, seg_audio))
+        candidates.append((pair, clamped))
 
-    def _embed(seg: np.ndarray) -> np.ndarray:
-        return compute_titanet_embedding(seg, emb_sess)
+    def _embed_one(segs: list[Tuple[int, int]]) -> np.ndarray:
+        # seg_audio 随本函数作用域释放, 峰值只持 max_workers 份而非全部段
+        seg_audio = np.concatenate([audio[a:b] for a, b in segs])
+        return compute_titanet_embedding(seg_audio, emb_sess)
 
     if max_workers > 1:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            computed = list(pool.map(_embed, [seg for _pair, seg in candidates]))
+            computed = list(pool.map(_embed_one, [segs for _pair, segs in candidates]))
     else:
-        computed = [_embed(seg) for _pair, seg in candidates]
+        computed = [_embed_one(segs) for _pair, segs in candidates]
 
     embeddings: list[np.ndarray] = []
     valid_pairs: list[Tuple[int, int]] = []
-    for (pair, _seg), emb in zip(candidates, computed):
+    for (pair, _segs), emb in zip(candidates, computed):
         if np.isnan(emb).any():
             # sherpa: NaN embedding 的 (chunk, speaker) 对直接剔除
             continue
