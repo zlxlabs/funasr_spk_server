@@ -252,8 +252,48 @@ def test_fast_clustering_subsampling_recovers_rare_speaker_missed_by_stride(monk
     main_idx = np.setdiff1d(np.arange(600), rare_idx)
     assert len({labels[main_idx[truth[main_idx] == k][0]] for k in range(4)}) == 4
     assert labels[rare_idx[0]] not in set(labels[main_idx])
-    assert any("clusters=5" in msg and "orphans=3" in msg for msg in spy.messages)
+    assert any("clusters=5" in msg and "micro=" in msg for msg in spy.messages)
 
+
+
+def test_fast_clustering_rare_speaker_near_centroid_but_far_from_member():
+    """稀有样本靠近质心，仍须遵守完整链接的最远成员距离。"""
+    from src.core.qwen3.diarize_clustering import fast_clustering
+
+    angle = np.deg2rad(20)
+    left = np.array([np.cos(angle), np.sin(angle), 0], dtype=np.float32)
+    right = np.array([np.cos(angle), -np.sin(angle), 0], dtype=np.float32)
+    rare = np.array([0.35, 0.7, np.sqrt(1 - 0.35**2 - 0.7**2)], dtype=np.float32)
+    emb = np.tile(np.stack([left, right]), (100, 1))
+    emb[[2, 3]] = rare
+    assert 1 - rare[0] < 0.9
+    assert 1 - np.dot(rare, right) > 0.9
+    assert set([2, 3]).isdisjoint(np.linspace(0, 199, 30, dtype=np.int64))
+
+    exact = fast_clustering(emb, max_exact_points=0)
+    labels = fast_clustering(emb, max_exact_points=30)
+    main = np.setdiff1d(np.arange(len(emb)), [2, 3])
+    assert len(set(exact)) == 2
+    assert len(set(labels)) == 2
+    assert len(set(labels[main])) == 1
+    assert labels[2] == labels[3] != labels[main[0]]
+    np.testing.assert_array_equal(labels[:, None] == labels, exact[:, None] == exact)
+
+
+def test_fast_clustering_caps_micro_clusters_for_orthogonal_inputs(monkeypatch):
+    """极端离散输入也须限制精确聚类规模，并稳定返回全量标签。"""
+    from src.core.qwen3 import diarize_clustering
+
+    spy = _LogSpy()
+    monkeypatch.setattr(diarize_clustering, "logger", spy)
+    emb = np.eye(80, dtype=np.float32)
+    labels = diarize_clustering.fast_clustering(emb, max_exact_points=10)
+    repeated = diarize_clustering.fast_clustering(emb, max_exact_points=10)
+    assert labels.shape == (80,)
+    assert labels.dtype == np.int32
+    np.testing.assert_array_equal(labels, repeated)
+    assert len(set(labels)) == 10
+    assert all("micro=10" in message for message in spy.messages)
 
 def test_fast_clustering_subsampled_path_respects_fixed_num_clusters():
     """子采样路径下 num_clusters 仍生效 (显式簇数不被 threshold 覆盖)."""
