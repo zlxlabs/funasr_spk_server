@@ -525,22 +525,36 @@ def _max_new_tokens(chunk_sec: float) -> int:
     return max(64, min(768, int(chunk_sec * 8)))
 
 
-def _build_prompt_token_ids(tokenizer: Any, n_audio_tokens: int, language: str, context: Optional[str]) -> List[int]:
+def _normalize_forced_language(language: Optional[str]) -> Optional[str]:
+    """强制语种归一: auto / 空 / none → None (交模型自动语种检测), 其余走上游规范化.
+
+    上游 canonicalize_language("auto") 会原样返回 "auto", 把 prompt 污染成
+    "language auto<asr_text>"; 而 build_prompt_tokens(language=None) +
+    parse_asr_output(user_language=None) 原生支持自动语种检测。
+    """
+    if language is None or str(language).strip().lower() in ("", "auto", "none"):
+        return None
+    from mlx_qwen3_asr.tokenizer import canonicalize_language
+
+    return canonicalize_language(language)
+
+
+def _build_prompt_token_ids(tokenizer: Any, n_audio_tokens: int, language: Optional[str], context: Optional[str]) -> List[int]:
     """上游 tokenizer.build_prompt_tokens 薄适配 (0.3.5: n_audio_tokens=, 语言先规范, context 非 None)."""
     return tokenizer.build_prompt_tokens(
         n_audio_tokens=n_audio_tokens, language=language, context=context or "",
     )
 
 
-def _parse_chunk_output(token_ids: List[int], tokenizer: Any, language: str) -> Tuple[str, str]:
+def _parse_chunk_output(token_ids: List[int], tokenizer: Any, language: Optional[str]) -> Tuple[str, str]:
     """上游 tokenizer.decode + parse_asr_output 薄适配 → (chunk 文本, 规范化语言).
 
     0.3.5 契约: 两函数都在 .tokenizer 子模块; parse_asr_output 输入 decode 后的
-    raw 文本 + user_language=规范语言, 返回 (lang, text)。
+    raw 文本 + user_language=规范语言 (None = 自动语种检测), 返回 (lang, text)。
     """
     from mlx_qwen3_asr.tokenizer import canonicalize_language, parse_asr_output
 
-    forced_lang = canonicalize_language(language)
+    forced_lang = _normalize_forced_language(language)
     raw_text = tokenizer.decode(token_ids)
     lang, text = parse_asr_output(raw_text, user_language=forced_lang)
     return text, (canonicalize_language(lang) or lang)
@@ -579,7 +593,7 @@ def _join_chunk_texts(texts: List[str]) -> str:
 
 
 def _build_prompt_embeddings(
-    engine: MlxASREngine, wave: np.ndarray, language: str, context: Optional[str]
+    engine: MlxASREngine, wave: np.ndarray, language: Optional[str], context: Optional[str]
 ) -> np.ndarray:
     """单 chunk 串行编码 → (L_i, D) float16 prompt embeddings (audio_tower 不 batch).
 
@@ -590,13 +604,12 @@ def _build_prompt_embeddings(
     """
     import mlx.core as mx
     from mlx_qwen3_asr.audio import compute_features
-    from mlx_qwen3_asr.tokenizer import canonicalize_language
 
     model = engine.model
     mel, feature_lens = compute_features(wave)
     audio_features, _ = model.audio_tower(mel.astype(mx.float16), feature_lens)
     n_audio = int(audio_features.shape[1])
-    forced_lang = canonicalize_language(language)
+    forced_lang = _normalize_forced_language(language)
     token_ids = _build_prompt_token_ids(engine.tokenizer, n_audio, forced_lang, context)
     input_ids = mx.array([token_ids], dtype=mx.int32)  # 2D (1, L)
     embeds = model._embed_tokens(input_ids, validate_input_ids=True)
@@ -679,7 +692,7 @@ def _decode_one_batch(
 def run_asr_mlx(
     audio_file: str,
     engine: MlxASREngine,
-    language: str = "Chinese",
+    language: Optional[str] = "Chinese",
     temperature: float = 0.4,
     context: Optional[str] = None,
 ) -> ASRResult:
