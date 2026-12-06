@@ -15,6 +15,7 @@ from funasr import AutoModel
 from src.models.schemas import TranscribeOptions, TranscriptionSegment, TranscriptionResult
 from src.utils.file_utils import convert_to_wav, get_audio_duration
 from src.core.device_manager import DeviceManager
+from src.core.patches.funasr_perf_patch import apply_funasr_perf_patches
 from src.utils.torch_utils import release_accelerator_memory
 
 
@@ -69,6 +70,10 @@ class FunASRTranscriber:
                 "spk_model_revision": config_obj.funasr.spk_model_revision,
                 "model_dir": config_obj.funasr.model_dir,
                 "batch_size_s": config_obj.funasr.batch_size_s,
+                "batch_size_threshold_s": config_obj.funasr.batch_size_threshold_s,
+                "punc_split_size": config_obj.funasr.punc_split_size,
+                "spk_batch_size": config_obj.funasr.spk_batch_size,
+                "perf_patch_enabled": config_obj.funasr.perf_patch_enabled,
                 "ncpu": config_obj.funasr.ncpu,
                 "device": config_obj.funasr.device,
                 "device_priority": config_obj.funasr.device_priority,
@@ -106,8 +111,22 @@ class FunASRTranscriber:
                 DeviceManager.apply_patches(device)
                 DeviceManager.log_device_selection(device, self.config)
 
-                # 从配置文件加载模型配置
+                # 从配置文件加载模型配置并应用推理加速补丁
                 funasr_config = self.config["funasr"]
+                patch_status = apply_funasr_perf_patches(
+                    punc_split_size=funasr_config.get("punc_split_size", 20),
+                    spk_batch_size=funasr_config.get("spk_batch_size", 256),
+                    enabled=funasr_config.get("perf_patch_enabled", True),
+                )
+                logger.info(
+                    "FunASR 推理优化配置: enabled={}, batch_size_threshold_s={}, "
+                    "punc_split_size={}, spk_batch_size={}, patches={}",
+                    funasr_config.get("perf_patch_enabled", True),
+                    funasr_config.get("batch_size_threshold_s", 60),
+                    funasr_config.get("punc_split_size", 20),
+                    funasr_config.get("spk_batch_size", 256),
+                    patch_status,
+                )
                 self.model = AutoModel(
                     model=funasr_config["model"],
                     model_revision=funasr_config["model_revision"],
@@ -264,11 +283,15 @@ class FunASRTranscriber:
                     def _generate_with_lock():
                         with self._model_lock:
                             logger.debug(f"[{task_id}] 获取模型锁，开始处理")
-                            result = self.model.generate(
-                                input=audio_path,  # 直接使用原始音频文件
-                                batch_size_s=self.config["funasr"]["batch_size_s"],
-                                hotword=hotword
-                            )
+                            generate_kwargs = {
+                                "input": audio_path,  # 直接使用原始音频文件
+                                "batch_size_s": self.config["funasr"]["batch_size_s"],
+                                "hotword": hotword,
+                            }
+                            threshold_s = self.config["funasr"].get("batch_size_threshold_s", 60)
+                            if threshold_s != 60:
+                                generate_kwargs["batch_size_threshold_s"] = threshold_s
+                            result = self.model.generate(**generate_kwargs)
                             logger.debug(f"[{task_id}] 释放模型锁，处理完成")
                             return result
                     

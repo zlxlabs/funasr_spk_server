@@ -83,7 +83,7 @@ def test_notification_without_webhook_is_rejected(repo_and_cwd):
 
 
 def test_external_cwd_uses_repo_config(repo_and_cwd):
-    """默认导入忽略 cwd 的同名文件，并保留仓根真实的批大小和队列上限。"""
+    """默认导入忽略 cwd 的同名文件，并保留仓根真实的批大小、队列上限与 FunASR 推理加速默认字段。"""
     repo, cwd = repo_and_cwd
     (cwd / "config.json").write_text(
         '{"funasr": {"batch_size_s": 1}, "transcription": {"max_queue_size": 2}}',
@@ -93,11 +93,23 @@ def test_external_cwd_uses_repo_config(repo_and_cwd):
     result = _run(repo, cwd, "-c", """
 import json
 from src.core.config import config
-print(json.dumps([config.funasr.batch_size_s, config.transcription.max_queue_size]))
+print(json.dumps([
+    config.funasr.batch_size_s,
+    config.transcription.max_queue_size,
+    config.funasr.batch_size_threshold_s,
+    config.funasr.punc_split_size,
+    config.funasr.spk_batch_size,
+    config.funasr.perf_patch_enabled,
+]))
 """, FUNASR_NOTIFICATION_ENABLED="false")
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == [
-        expected["funasr"]["batch_size_s"], expected["transcription"]["max_queue_size"],
+        expected["funasr"]["batch_size_s"],
+        expected["transcription"]["max_queue_size"],
+        60,
+        20,
+        256,
+        True,
     ]
 
 
