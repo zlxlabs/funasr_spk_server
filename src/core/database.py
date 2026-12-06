@@ -9,6 +9,7 @@ PR1 变更：
 - get_cached_result / save_result 增加 engine 参数（默认 funasr 保持向后兼容）
 """
 import aiosqlite
+import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
@@ -28,6 +29,55 @@ from src.models.schemas import TranscribeOptions, TranscriptionResult
 DEFAULT_ENGINE = "funasr"
 
 
+def build_qwen3_run_recipe(
+    *,
+    asr_backend: str = "gguf",
+    diarize: bool = True,
+    diarize_backend: Optional[str] = None,
+    step_sec: float = 1.0,
+) -> Optional[str]:
+    """生成 qwen3 缓存的运行配方 ID (纯函数, 确定性) — Card A1 目标 3.
+
+    默认旧路径 (asr_backend=="gguf" 且 diarize_backend 为 runtime 默认(None)
+    且 step_sec==1.0) 返回 None — 缓存键保持裸 qwen3, 100% 兼容旧缓存。
+    非默认配方 (显式 ort_cpu / asr_backend="mlx" / 非默认 step) 返回确定性
+    `<asr_backend>-<sha256(摘要)[:12]>`。diarize_backend=None 语义: 未显式指定
+    (即 runtime 推荐); diarize=False 时 diarize 参数不影响输出, 不纳入摘要。
+    """
+    if diarize:
+        summary = (
+            f"asr={asr_backend} diarize_backend={diarize_backend or 'auto'} "
+            f"step={step_sec:g}"
+        )
+        is_default = asr_backend == "gguf" and diarize_backend is None and step_sec == 1.0
+    else:
+        summary = f"asr={asr_backend}"
+        is_default = asr_backend == "gguf"
+    if is_default:
+        return None
+    digest = hashlib.sha256(summary.encode("utf-8")).hexdigest()[:12]
+    return f"{asr_backend}-{digest}"
+
+
+def _qwen3_effective_run_recipe(options) -> Optional[str]:
+    """解析当前有效配置对应的 run_recipe (仅 qwen3; 非 qwen3 免折维 → None)。
+
+    asr_backend 现状恒为 gguf vendor (Card A2 接 MLX 后在此读有效 asr backend);
+    diarize_backend 用 FUNASR_QWEN3_DIARIZE_BACKEND 显式覆盖检测: 未设 → runtime
+    默认 (配方默认路径, 保裸 qwen3); 显式设置 → 非默认配方 (同配方共享缓存);
+    step 取 diarize_ort 现行常量 (PYANNOTE_STEP_SAMPLES / 16000)。
+    """
+    from src.core.runtime import _env_diarize_backend_override
+    from src.core.qwen3.diarize_ort import PYANNOTE_STEP_SAMPLES
+
+    return build_qwen3_run_recipe(
+        asr_backend="gguf",
+        diarize=options.diarize,
+        diarize_backend=_env_diarize_backend_override(),
+        step_sec=PYANNOTE_STEP_SAMPLES / 16000,
+    )
+
+
 def compute_cache_engine(
     engine: str,
     *,
@@ -36,18 +86,21 @@ def compute_cache_engine(
     word_align_language: str,
     diarize: bool = True,
     output_format: str = "json",
+    run_recipe: Optional[str] = None,
 ) -> str:
-    """把 word_align / diarize 状态折进缓存用的 engine tag (D9 字符串折维).
+    """把 word_align / diarize / run 配方状态折进缓存用的 engine tag (D9 字符串折维).
 
-    word_align 给 segment 加 words、diarize=false 抹 speaker, 都是契约变化:
+    word_align 给 segment 加 words、diarize=false 抹 speaker、非默认 run 配方
+    (MLX ASR / 显式 diarize backend / 非默认 step) 改变输出分布, 都是契约变化:
     不同形态的结果不能互相命中. 所以缓存 key (file_hash, engine) 的 engine 维
     按固定顺序折状态 (缺省不写):
 
-    - qwen3                  (word_align 关 + diarize 开, 老 key 不变)
+    - qwen3                  (word_align 关 + diarize 开 + 默认配方, 老 key 不变)
+    - qwen3+run:<recipe>     (非默认运行配方, Card A1 配方维; strict 隔离)
     - qwen3+wa:<lang>        (word_align 开; lang = per-request language strip 后
                               非空则用之, 否则 config word_align_language 兜底)
     - qwen3+nospk            (diarize 关)
-    - qwen3+wa:<lang>+nospk  (两者叠加, 顺序固定 +wa 在前)
+    - qwen3+run:<r>+wa:<l>+nospk (顺序固定: run → wa → nospk)
     - 非 qwen3 → 原样 (funasr 免折维, D4: 存一行 diarized, serve 层按需投影)
 
     ⚠️ 决策 2A (2026-06-16): word_align 是 JSON-only (SRT 不挂词, transcribe :699 写死).
@@ -60,6 +113,8 @@ def compute_cache_engine(
     if engine != "qwen3":
         return engine
     tag = engine
+    if run_recipe:
+        tag += f"+run:{run_recipe}"
     # 决策 2A: SRT 行无词, 缓存维度上强制视 word_align 为关
     effective_wa = word_align_enabled and output_format == "json"
     if effective_wa:
@@ -79,12 +134,13 @@ def cache_lookup_params(
     word_align_language: str,
     diarize: bool = True,
     output_format: str = "json",
+    run_recipe: Optional[str] = None,
 ):
     """返回 (cache_engine, allow_cross_engine) 给 get_cached_result.
 
-    带折维 tag (+wa / +nospk) 时强制 strict (allow_cross_engine=False): 否则
-    跨引擎按 file_hash 回退可能命中形态不符的行 (无词 / 带 speaker), 把请求
-    降级成错误形态结果 (T-D #7).
+    带折维 tag (+wa / +nospk / +run:) 时强制 strict (allow_cross_engine=False):
+    否则跨引擎按 file_hash 回退可能命中形态不符的行 (无词 / 带 speaker / 非本
+    运行配方), 把请求降级成错误形态结果 (T-D #7; +run: 配方隔离 Card A1).
     """
     cache_engine = compute_cache_engine(
         engine,
@@ -93,6 +149,7 @@ def cache_lookup_params(
         word_align_language=word_align_language,
         diarize=diarize,
         output_format=output_format,
+        run_recipe=run_recipe,
     )
     allow_cross = False if cache_engine != engine else None
     return cache_engine, allow_cross
@@ -106,12 +163,15 @@ def cache_params(engine: str, options, output_format: str = "json") -> tuple:
     全局 config. language / diarize 同样从 options 读. 写入只用第一个元素 (tag), 查询两个都用.
 
     output_format 透传给 compute_cache_engine 做 2A 的 SRT 降 +wa.
+    Card A1 配方维: qwen3 自动按当前有效配置折 +run:<recipe> (默认 GGUF 路径
+    保持裸 qwen3; 显式 diarize backend 覆盖 → 非默认配方), 见 _qwen3_effective_run_recipe.
 
     Args:
         engine: ASR 引擎名 (task.engine 或 session 回退 default_engine 后的值).
         options: TranscribeOptions (language / diarize / word_align).
         output_format: json / srt (SRT 时 +wa 折维降级, 决策 2A).
     """
+    run_recipe = _qwen3_effective_run_recipe(options) if engine == "qwen3" else None
     return cache_lookup_params(
         engine,
         word_align_enabled=options.word_align,
@@ -119,6 +179,7 @@ def cache_params(engine: str, options, output_format: str = "json") -> tuple:
         word_align_language=config.qwen3.word_align_language,
         diarize=options.diarize,
         output_format=output_format,
+        run_recipe=run_recipe,
     )
 
 

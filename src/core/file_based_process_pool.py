@@ -559,7 +559,7 @@ class FileBasedProcessPool:
                     lease.task_file,
                     lease.result_file,
                     lease.audio_file,
-                    lease.audio_file.with_suffix(".converted.wav"),
+                    *(lease.audio_file.parent.glob(f"{lease.audio_file.stem}*.converted.wav") if lease.audio_file.parent.exists() else ()),
                 )
             )
             self._remove_owned_paths(self._worker_private_dirs_for_process(lease.process))

@@ -18,7 +18,8 @@
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -249,3 +250,200 @@ class TestErrorHandling:
         # 第二个 task 仍能跑 (pool 没漏 slot)
         result, _ = await pool.transcribe("b.wav", "t2")
         assert result.task_id == "t2"
+
+
+# ==================== 共享音频格式准备 (audio_prep) 集成 (Card A1) ====================
+
+
+def _md5_of(path) -> str:
+    import hashlib
+
+    return hashlib.md5(Path(path).read_bytes()).hexdigest()
+
+
+class TestAudioPrepIntegration:
+    """Qwen3InProcPool.transcribe 必须走 async_prepare_qwen3_audio_input:
+    非支持格式转码喂模型, 结果 file_name/file_hash 回填原始上传文件, 临时 wav 即时清理."""
+
+    async def test_m4a_converted_and_identity_restored(self, tmp_path):
+        from src.core.qwen3_inproc_pool import Qwen3InProcPool
+
+        original = tmp_path / "episode.m4a"
+        original.write_bytes(b"EPISODE BYTES")
+        captured = {}
+        tx = MagicMock()
+        tx.initialize = AsyncMock(return_value=None)
+
+        async def _transcribe(audio_path, task_id, progress_callback=None, output_format="json", options=None):
+            captured["path"] = audio_path
+            return _fake_json_result(task_id)
+
+        tx.transcribe = AsyncMock(side_effect=_transcribe)
+        pool = Qwen3InProcPool(pool_size=1, transcriber_factory=lambda: tx)
+
+        def fake_convert(inp, output_path=None):
+            Path(output_path).write_bytes(b"WAV DATA")
+            return output_path
+
+        with patch("src.utils.file_utils.convert_to_wav", side_effect=fake_convert):
+            result, _raw = await pool.transcribe(str(original), "t-m4a")
+
+        assert captured["path"].endswith(".converted.wav"), "模型输入应是转码后的临时 wav"
+        assert result.file_name == "episode.m4a", "file_name 应回填原始上传文件名"
+        assert result.file_hash == _md5_of(original), "file_hash 应回填原始上传字节 hash"
+        assert not list(tmp_path.glob("*.converted.wav")), "transcribe 返回后临时 wav 已清理"
+
+    async def test_wav_passthrough_does_not_convert(self, tmp_path):
+        from src.core.qwen3_inproc_pool import Qwen3InProcPool
+
+        wav = tmp_path / "a.wav"
+        wav.write_bytes(b"WAV")
+        tx = MagicMock()
+        tx.initialize = AsyncMock(return_value=None)
+
+        async def _transcribe(audio_path, task_id, progress_callback=None, output_format="json", options=None):
+            return _fake_json_result(task_id)
+
+        tx.transcribe = AsyncMock(side_effect=_transcribe)
+        pool = Qwen3InProcPool(pool_size=1, transcriber_factory=lambda: tx)
+
+        with patch("src.utils.file_utils.convert_to_wav") as mock_conv:
+            result, _raw = await pool.transcribe(str(wav), "t-wav")
+        mock_conv.assert_not_called()
+        assert result.file_hash == "h", "未转码时 file_hash 保持模型计算值"
+
+
+# ==================== cleanup 生命周期 (Card A1) ====================
+
+
+class _TxCleanup:
+    """带 async cleanup 的 fake tx."""
+
+    def __init__(self):
+        self.cleaned = 0
+
+    async def initialize(self):
+        return None
+
+    async def cleanup(self):
+        self.cleaned += 1
+
+
+class _TxSyncCleanup:
+    """带同步 cleanup 的 fake tx."""
+
+    def __init__(self):
+        self.cleaned = 0
+
+    async def initialize(self):
+        return None
+
+    def cleanup(self):
+        self.cleaned += 1
+
+
+class _TxNoCleanup:
+    """无 cleanup 属性的 fake tx (当前 Qwen3DiarizeTranscriber 形态)."""
+
+    async def initialize(self):
+        return None
+
+
+class _TxCleanupBoom:
+    """cleanup 抛 RuntimeError 的 fake tx。"""
+
+    def __init__(self):
+        self.cleaned = 0
+
+    async def initialize(self):
+        return None
+
+    async def cleanup(self):
+        self.cleaned += 1
+        raise RuntimeError("tx cleanup boom")
+
+
+class TestPoolCleanup:
+    async def test_cleanup_awaits_tx_cleanup_and_clears_pool(self):
+        from src.core.qwen3_inproc_pool import Qwen3InProcPool
+
+        txs = [_TxCleanup(), _TxCleanup()]
+        txs_iter = iter(txs)
+        pool = Qwen3InProcPool(pool_size=2, transcriber_factory=lambda: next(txs_iter))
+        await pool.initialize()
+        await pool.cleanup()
+        assert all(t.cleaned == 1 for t in txs)
+        assert pool._txs == []
+        assert pool._initialized is False
+
+    async def test_cleanup_is_idempotent(self):
+        from src.core.qwen3_inproc_pool import Qwen3InProcPool
+
+        txs = [_TxCleanup()]
+        txs_iter = iter(txs)
+        pool = Qwen3InProcPool(pool_size=1, transcriber_factory=lambda: next(txs_iter))
+        await pool.initialize()
+        await pool.cleanup()
+        await pool.cleanup()  # 第二次 no-op
+        assert txs[0].cleaned == 1
+
+    async def test_cleanup_supports_sync_and_missing_tx_cleanup(self):
+        from src.core.qwen3_inproc_pool import Qwen3InProcPool
+
+        sync_tx = _TxSyncCleanup()
+        plain_tx = _TxNoCleanup()
+        txs_iter = iter([sync_tx, plain_tx])
+        pool = Qwen3InProcPool(pool_size=2, transcriber_factory=lambda: next(txs_iter))
+        await pool.initialize()
+        await pool.cleanup()
+        assert sync_tx.cleaned == 1
+
+    async def test_cleanup_before_initialize_is_noop(self):
+        from src.core.qwen3_inproc_pool import Qwen3InProcPool
+
+        pool = Qwen3InProcPool(pool_size=1, transcriber_factory=lambda: MagicMock())
+        await pool.cleanup()  # 未 init 也不得抛错
+
+    async def test_cleanup_continues_when_one_tx_raises_and_resets(self):
+        """单个 tx.cleanup 抛错不得跳过其余 tx，且池状态仍要重置并可再次 initialize。"""
+        from io import StringIO
+
+        from loguru import logger
+
+        from src.core.qwen3_inproc_pool import Qwen3InProcPool
+
+        boom = _TxCleanupBoom()
+        second = _TxCleanup()
+        produced = []
+
+        def factory():
+            if not produced:
+                produced.append(boom)
+                return boom
+            if len(produced) == 1:
+                produced.append(second)
+                return second
+            tx = _TxCleanup()
+            produced.append(tx)
+            return tx
+
+        pool = Qwen3InProcPool(pool_size=2, transcriber_factory=factory)
+        await pool.initialize()
+        sink = StringIO()
+        handler_id = logger.add(sink, level="WARNING")
+        try:
+            await pool.cleanup()
+        finally:
+            logger.remove(handler_id)
+        text = sink.getvalue()
+        assert boom.cleaned == 1
+        assert second.cleaned == 1, "第 1 个 tx 抛错后第 2 个 cleanup 仍必须被调用"
+        assert "QWEN3-INPROC-POOL-TX-CLEANUP-FAILED" in text
+        assert "idx=0" in text
+        assert "tx cleanup boom" in text
+        assert pool._txs == []
+        assert pool._initialized is False
+        await pool.initialize()
+        assert pool._initialized is True
+        assert len(pool._txs) == 2
+        assert all(tx is not boom and tx is not second for tx in pool._txs)

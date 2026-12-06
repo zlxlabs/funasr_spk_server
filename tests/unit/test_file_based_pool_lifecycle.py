@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
-from src.core.file_based_process_pool import FileBasedProcessPool
+from src.core.file_based_process_pool import FileBasedProcessPool, _TaskLease
 
 
 FAKE_WORKER = Path(__file__).parents[1] / "fixtures/workers/fake_file_pool_worker.py"
@@ -595,3 +595,51 @@ async def test_cleanup_reap_failure_is_visible_and_preserves_run_dir(tmp_path, m
     pool._reap_worker_process = original_reap
     await pool.cleanup()
     assert not run_task_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_lease_release_removes_uuid_converted_wav(tmp_path, monkeypatch):
+    """lease 释放清掉 `<stem>.<uuid>.converted.wav`，不误删其他 stem 的临时 wav。"""
+    pool = _pool(tmp_path, monkeypatch)
+    audio = tmp_path / "lease-audio.m4a"
+    audio.write_bytes(b"audio")
+    legacy = audio.with_suffix(".converted.wav")
+    unique = audio.with_name(f"{audio.stem}.deadbeefcafe.converted.wav")
+    unrelated = tmp_path / "other.deadbeefcafe.converted.wav"
+    legacy.write_bytes(b"old")
+    unique.write_bytes(b"new")
+    unrelated.write_bytes(b"keep")
+    task_file = tmp_path / "t.task"
+    result_file = tmp_path / "t.pkl"
+    task_file.write_text("{}", encoding="utf-8")
+    result_file.write_bytes(b"pkl")
+
+    class _Proc:
+        pid = 99
+
+    process = _Proc()
+    lease = _TaskLease(
+        task_id="t-lease",
+        worker_id=0,
+        process=process,
+        task_file=task_file,
+        result_file=result_file,
+        audio_file=audio,
+    )
+    pool._ensure_capacity(0)
+    pool.worker_processes[0] = process
+    pool._worker_tasks[0] = lease
+    pool._worker_releasing[0] = None
+
+    async def noop_reap(proc, force=False):
+        return None
+
+    pool._reap_worker_process = noop_reap
+    await pool._finish_worker_lease_release(lease, force=False, replenish=False)
+
+    assert not unique.exists(), "<stem>.<uuid>.converted.wav 必须随 lease 释放删除"
+    assert not legacy.exists(), "旧 <stem>.converted.wav 仍必须删除"
+    assert unrelated.exists(), "其他 stem 的临时 wav 不得被清掉"
+    assert not audio.exists()
+    assert not task_file.exists()
+    assert not result_file.exists()
