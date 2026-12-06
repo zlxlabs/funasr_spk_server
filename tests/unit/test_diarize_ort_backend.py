@@ -197,13 +197,17 @@ def test_labels_to_turns_drops_segment_below_min_duration_on():
 
 
 def _make_fake_pyannote_session(class_idx: int):
+    """batch-aware fake pyannote session: 按 feed 的 B 返回 (B, 589, 7), 累计 fed_rows."""
     sess = MagicMock()
     fake_in = MagicMock()
     fake_in.name = "x"
     sess.get_inputs.return_value = [fake_in]
+    sess.fed_rows = 0
 
     def fake_run(_, feed):
-        out = np.zeros((1, 589, 7), dtype=np.float32)
+        batch = feed["x"].shape[0]
+        sess.fed_rows += batch
+        out = np.zeros((batch, 589, 7), dtype=np.float32)
         out[..., class_idx] = 1.0
         return [out]
 
@@ -343,6 +347,7 @@ def test_run_diarization_ort_cuda_survives_slot_permutation_across_chunks(tmp_pa
     sf.write(str(audio_path), audio, 16000)
 
     # fake pyannote: 第 i 个 chunk 把 A 标到 slot i%3, B 标到 slot (i+1)%3
+    # (batch-aware: 按 feed 的 B 逐行产出, 行序 = 全局 chunk 序)
     call_idx = {"i": 0}
     sess = MagicMock()
     fake_in = MagicMock()
@@ -350,14 +355,17 @@ def test_run_diarization_ort_cuda_survives_slot_permutation_across_chunks(tmp_pa
     sess.get_inputs.return_value = [fake_in]
 
     def fake_seg_run(_, feed):
-        i = call_idx["i"]
-        call_idx["i"] += 1
-        start_sample = i * PYANNOTE_STEP_SAMPLES
-        f_b = int(np.clip(round((boundary - start_sample) / PYANNOTE_CHUNK_SAMPLES * 589), 0, 589))
-        out = np.zeros((1, 589, 7), dtype=np.float32)
-        out[0, :f_b, 1 + i % 3] = 1.0  # A → 单人 class (slot i%3)
-        out[0, f_b:, 1 + (i + 1) % 3] = 1.0  # B → 单人 class (slot (i+1)%3)
-        return [out]
+        rows = []
+        for _ in range(feed["x"].shape[0]):
+            i = call_idx["i"]
+            call_idx["i"] += 1
+            start_sample = i * PYANNOTE_STEP_SAMPLES
+            f_b = int(np.clip(round((boundary - start_sample) / PYANNOTE_CHUNK_SAMPLES * 589), 0, 589))
+            row = np.zeros((589, 7), dtype=np.float32)
+            row[:f_b, 1 + i % 3] = 1.0  # A → 单人 class (slot i%3)
+            row[f_b:, 1 + (i + 1) % 3] = 1.0  # B → 单人 class (slot (i+1)%3)
+            rows.append(row)
+        return [np.stack(rows)]
 
     sess.run.side_effect = fake_seg_run
 
@@ -455,3 +463,116 @@ def test_dispatch_explicit_backend_param_overrides_runtime():
         )
     sherpa_mock.assert_called_once()
     ort_mock.assert_not_called()
+
+
+# ==================== step_samples 全链路透传 (Card A1) ====================
+
+
+def _write_20s_two_tone_wav(tmp_path):
+    """20s 音频: 前 10s +0.5 DC, 后 10s -0.5 DC — 保证 pipeline 走到 embedding/聚类各阶段."""
+    import soundfile as sf
+
+    n = 16000 * 20
+    audio = np.concatenate(
+        [
+            np.full(16000 * 10, 0.5, dtype=np.float32),
+            np.full(n - 16000 * 10, -0.5, dtype=np.float32),
+        ]
+    )
+    audio_path = tmp_path / "twenty.wav"
+    sf.write(str(audio_path), audio, 16000)
+    return str(audio_path)
+
+
+def _spy_grid_functions(captured: dict):
+    """包装 diarize_ort 三个网格函数, 记录 window_shift 实参后委托真实现."""
+    import src.core.qwen3.diarize_ort as diarize_ort
+
+    real_spf = diarize_ort.compute_speakers_per_frame
+    real_pairs = diarize_ort.get_chunk_speaker_sample_indexes
+    real_grid = diarize_ort.compute_speaker_count_grid
+
+    def spy_spf(chunk_labels, **kwargs):
+        captured["spf"] = kwargs.get("window_shift")
+        return real_spf(chunk_labels, **kwargs)
+
+    def spy_pairs(chunk_labels, **kwargs):
+        captured["pairs"] = kwargs.get("window_shift")
+        return real_pairs(chunk_labels, **kwargs)
+
+    def spy_grid(relabeled, num_samples, **kwargs):
+        captured["grid"] = kwargs.get("window_shift")
+        return real_grid(relabeled, num_samples, **kwargs)
+
+    return (
+        patch.object(diarize_ort, "compute_speakers_per_frame", side_effect=spy_spf),
+        patch.object(
+            diarize_ort, "get_chunk_speaker_sample_indexes", side_effect=spy_pairs
+        ),
+        patch.object(
+            diarize_ort, "compute_speaker_count_grid", side_effect=spy_grid
+        ),
+    )
+
+
+def test_run_diarization_ort_cuda_threads_custom_step_samples_through_pipeline(tmp_path):
+    """自定义 step_samples=80000 全链路穿透: chunk 数按 0.5s 步进, 三个网格函数
+    收到的 window_shift 均为 80000 (Card A1 验收 1)."""
+    from src.core.qwen3.diarize_ort import run_diarization_ort_cuda
+
+    audio_path = _write_20s_two_tone_wav(tmp_path)
+    seg_sess = _make_fake_pyannote_session(class_idx=1)
+    captured: dict = {}
+    p_spf, p_pairs, p_grid = _spy_grid_functions(captured)
+
+    with patch(
+        "src.core.qwen3.diarize_ort._get_pyannote_session", return_value=seg_sess
+    ), patch(
+        "src.core.qwen3.diarize_ort._get_titanet_session",
+        return_value=_make_fake_titanet_session(np.ones(192, dtype=np.float32)),
+    ), p_spf, p_pairs, p_grid:
+        turns = run_diarization_ort_cuda(
+            audio_path,
+            segmentation_model="/fake/seg.onnx",
+            embedding_model="/fake/emb.onnx",
+            step_samples=80000,
+        )
+
+    assert len(turns) >= 1
+    # 20s @ step 80000 → (20-10)/5 + 1 = 3 chunks (批量送入后行总数不变)
+    assert seg_sess.fed_rows == 3
+    assert captured["spf"] == 80000
+    assert captured["pairs"] == 80000
+    assert captured["grid"] == 80000
+
+
+def test_run_diarization_ort_cuda_default_step_samples_stays_16000(tmp_path):
+    """不传 step_samples → 默认 16000 (1s): 20s 音频 11 chunks, 网格函数 window_shift=16000.
+    默认行为回归守卫 (Card A1 锁定决策)."""
+    from src.core.qwen3.diarize_ort import (
+        PYANNOTE_STEP_SAMPLES,
+        run_diarization_ort_cuda,
+    )
+
+    audio_path = _write_20s_two_tone_wav(tmp_path)
+    seg_sess = _make_fake_pyannote_session(class_idx=1)
+    captured: dict = {}
+    p_spf, p_pairs, p_grid = _spy_grid_functions(captured)
+
+    with patch(
+        "src.core.qwen3.diarize_ort._get_pyannote_session", return_value=seg_sess
+    ), patch(
+        "src.core.qwen3.diarize_ort._get_titanet_session",
+        return_value=_make_fake_titanet_session(np.ones(192, dtype=np.float32)),
+    ), p_spf, p_pairs, p_grid:
+        turns = run_diarization_ort_cuda(
+            audio_path,
+            segmentation_model="/fake/seg.onnx",
+            embedding_model="/fake/emb.onnx",
+        )
+
+    assert len(turns) >= 1
+    assert seg_sess.fed_rows == 11  # (20-10)/1 + 1
+    assert captured["spf"] == PYANNOTE_STEP_SAMPLES == 16000
+    assert captured["pairs"] == 16000
+    assert captured["grid"] == 16000

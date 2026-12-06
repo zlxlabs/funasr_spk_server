@@ -115,22 +115,37 @@ def test_powerset_to_multilabel_batched_input_preserves_leading_dim():
 
 
 def _make_mock_session(class_idx: int = 0):
-    """构造一个 mock ORT session, 每次 run 返回全 one-hot 在 class_idx 上 (1, 589, 7).
+    """batch-aware mock ORT session: 按 feed 的 B 返回 (B, 589, 7), 全行 one-hot 在 class_idx.
 
     Class 0 = silence; class 1/2/3 = single speaker; class 4/5/6 = overlapping.
+    """
+    return _make_rowvaried_mock_session(lambda _row: class_idx)
+
+
+def _make_rowvaried_mock_session(class_resolver):
+    """按全局 chunk 序号产出 one-hot class 的 batch-aware mock ORT session.
+
+    row 计数器跨 run 调用累计 — b=1 与 b>1 时同一 chunk 拿到相同 logits
+    (chunk 输入序一致), 这是 batch_size 等价性测试的基石.
     """
     sess = MagicMock()
     fake_input = MagicMock()
     fake_input.name = "x"
     sess.get_inputs.return_value = [fake_input]
+    counter = {"row": 0}
 
     def fake_run(_outputs, feed):
-        # 验证 feed 是 (1, 1, 160000) float32
         x = feed["x"]
-        assert x.shape == (1, 1, 160000), f"unexpected feed shape {x.shape}"
-        out = np.zeros((1, 589, 7), dtype=np.float32)
-        out[..., class_idx] = 1.0
-        return [out]
+        assert x.ndim == 3 and x.shape[1] == 1 and x.shape[2] == 160000, (
+            f"unexpected feed shape {x.shape}"
+        )
+        rows = []
+        for _ in range(x.shape[0]):
+            out = np.zeros((589, 7), dtype=np.float32)
+            out[..., class_resolver(counter["row"])] = 1.0
+            counter["row"] += 1
+            rows.append(out)
+        return [np.stack(rows)]
 
     sess.run.side_effect = fake_run
     return sess
@@ -167,24 +182,11 @@ def test_run_segmentation_chunks_keeps_chunks_independent():
     """关键不变量: 各 chunk argmax 互不影响 (绝不跨 chunk 平均 logits).
 
     chunk0 标 slot0, 其余 chunk 标 slot1 — 两个 chunk 的 label 必须各自干净,
-    不出现平均/融合后的混叠.
+    不出现平均/融合后的混叠. 批推理下按行拆分, 逐 chunk 独立性不变.
     """
     from src.core.qwen3.diarize_ort import run_segmentation_chunks
 
-    sess = MagicMock()
-    fake_input = MagicMock()
-    fake_input.name = "x"
-    sess.get_inputs.return_value = [fake_input]
-    call = {"i": 0}
-
-    def fake_run(_outputs, feed):
-        i = call["i"]
-        call["i"] += 1
-        out = np.zeros((1, 589, 7), dtype=np.float32)
-        out[..., 1 if i == 0 else 2] = 1.0  # chunk0 → slot0, 其余 → slot1
-        return [out]
-
-    sess.run.side_effect = fake_run
+    sess = _make_rowvaried_mock_session(lambda i: 1 if i == 0 else 2)
 
     audio = np.zeros(12 * 16000, dtype=np.float32)
     _starts, labels = run_segmentation_chunks(audio, sess)
@@ -193,3 +195,78 @@ def test_run_segmentation_chunks_keeps_chunks_independent():
     np.testing.assert_array_equal(labels[0][:, 1], 0)
     np.testing.assert_array_equal(labels[1][:, 0], 0)
     np.testing.assert_array_equal(labels[1][:, 1], 1)
+
+
+# ==================== batch_size 批推理 (Card A1 提速, 零漂移) ====================
+
+
+def test_run_segmentation_chunks_batch16_equivalent_to_batch1():
+    """批推理零漂移不变式: batch_size=16 与 batch_size=1 的 (starts, labels) 逐帧一致.
+
+    pyannote 逐帧独立, 批推理不引入跨 chunk 融合; 真机实测 max_abs_diff=0.0.
+    """
+    from src.core.qwen3.diarize_ort import run_segmentation_chunks
+
+    audio = (np.random.RandomState(7).randn(35 * 16000) * 0.1).astype(np.float32)
+    starts1, labels1 = run_segmentation_chunks(
+        audio, _make_rowvaried_mock_session(lambda i: 1 + i % 3), batch_size=1
+    )
+    starts16, labels16 = run_segmentation_chunks(
+        audio, _make_rowvaried_mock_session(lambda i: 1 + i % 3), batch_size=16
+    )
+    assert starts1 == starts16
+    assert len(labels1) == len(labels16)
+    for a, b in zip(labels1, labels16):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_run_segmentation_chunks_tail_batch_naturally_shrinks():
+    """32s 音频 → 23 chunks / batch_size=16 → 两次 run: B=16 + 尾批 B=7."""
+    from src.core.qwen3.diarize_ort import run_segmentation_chunks
+
+    audio = np.zeros(32 * 16000, dtype=np.float32)
+    sess = _make_rowvaried_mock_session(lambda _i: 0)
+    batch_shapes: list = []
+    orig_run = sess.run.side_effect
+
+    def recording_run(_outputs, feed):
+        batch_shapes.append(feed["x"].shape[0])
+        return orig_run(_outputs, feed)
+
+    sess.run.side_effect = recording_run
+
+    starts, labels = run_segmentation_chunks(audio, sess, batch_size=16)
+    assert len(starts) == len(labels) == 23  # (32-10)/1 + 1
+    assert batch_shapes == [16, 7], f"尾批应自然缩容, got {batch_shapes}"
+
+
+def test_run_segmentation_chunks_custom_step_samples_yields_more_chunks():
+    """step_samples=80000 (0.5s 窗移): 30s 音频 → (30-10)/5+1 = 5 chunks, 步进 80000."""
+    from src.core.qwen3.diarize_ort import run_segmentation_chunks
+
+    audio = np.zeros(30 * 16000, dtype=np.float32)
+    starts, labels = run_segmentation_chunks(
+        audio, _make_rowvaried_mock_session(lambda _i: 1), step_samples=80000, batch_size=4
+    )
+    assert starts == [0, 80000, 160000, 240000, 320000]
+    assert len(labels) == 5
+
+
+def test_run_segmentation_chunks_default_step_samples_is_16000():
+    """默认 step_samples 仍为 PYANNOTE_STEP_SAMPLES=16000 (1s) — 默认行为不回归."""
+    import inspect
+
+    from src.core.qwen3.diarize_ort import (
+        PYANNOTE_STEP_SAMPLES,
+        run_segmentation_chunks,
+    )
+
+    assert (
+        inspect.signature(run_segmentation_chunks).parameters["step_samples"].default
+        == PYANNOTE_STEP_SAMPLES
+        == 16000
+    )
+    audio = np.zeros(30 * 16000, dtype=np.float32)
+    starts, _labels = run_segmentation_chunks(audio, _make_rowvaried_mock_session(lambda _i: 0))
+    assert len(starts) == 21  # (30-10)/1 + 1
+    assert starts[1] == 16000
