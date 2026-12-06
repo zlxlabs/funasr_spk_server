@@ -35,15 +35,44 @@ def build_qwen3_run_recipe(
     diarize: bool = True,
     diarize_backend: Optional[str] = None,
     step_sec: float = 1.0,
+    mlx_model_id: Optional[str] = None,
+    mlx_revision: Optional[str] = None,
+    mlx_quant_bits: Optional[int] = None,
+    mlx_chunk_sec: Optional[float] = None,
 ) -> Optional[str]:
-    """生成 qwen3 缓存的运行配方 ID (纯函数, 确定性) — Card A1 目标 3.
+    """生成 qwen3 缓存的运行配方 ID (纯函数, 确定性) — Card A1 目标 3 / Card A2 扩展.
 
     默认旧路径 (asr_backend=="gguf" 且 diarize_backend 为 runtime 默认(None)
     且 step_sec==1.0) 返回 None — 缓存键保持裸 qwen3, 100% 兼容旧缓存。
     非默认配方 (显式 ort_cpu / asr_backend="mlx" / 非默认 step) 返回确定性
     `<asr_backend>-<sha256(摘要)[:12]>`。diarize_backend=None 语义: 未显式指定
     (即 runtime 推荐); diarize=False 时 diarize 参数不影响输出, 不纳入摘要。
+    Card A2: asr_backend="mlx" 时模型/revision/量化/chunk 参数纳入摘要
+    (MLX 输出分布随这些参数变化, 不同配置严禁互中); gguf 路径完全忽略这些参数。
+
+    ⚠️ 成对不变式 (R2): mlx 的 revision 必须确定 —— 空 revision (None/空串/纯空白) 直接抛
+    ValueError(QWEN3-MLX-REVISION-REQUIRED), 既不拼 `rev=None` 生成可复用键, 也不退回裸
+    qwen3 (那会命中 GGUF 老缓存行)。配套闸门见 cache_allowed_for。
     """
+    if asr_backend == "mlx":
+        rev = (mlx_revision or "").strip()
+        if not rev:
+            raise ValueError(
+                "QWEN3-MLX-REVISION-REQUIRED: MLX 缓存配方必须提供确定的不可变 revision"
+            )
+
+        # model/quant/chunk 为 None 也入摘要 (确定性): A1 旧调用不带这些参数时形态稳定
+        def _fmt(value):
+            return f"{value:g}" if isinstance(value, (int, float)) else str(value)
+
+        summary = (
+            f"asr=mlx model={mlx_model_id} rev={rev} "
+            f"quant={mlx_quant_bits} chunk={_fmt(mlx_chunk_sec)}"
+        )
+        if diarize:
+            summary += f" diarize_backend={diarize_backend or 'auto'} step={step_sec:g}"
+        digest = hashlib.sha256(summary.encode("utf-8")).hexdigest()[:12]
+        return f"mlx-{digest}"
     if diarize:
         summary = (
             f"asr={asr_backend} diarize_backend={diarize_backend or 'auto'} "
@@ -62,14 +91,29 @@ def build_qwen3_run_recipe(
 def _qwen3_effective_run_recipe(options) -> Optional[str]:
     """解析当前有效配置对应的 run_recipe (仅 qwen3; 非 qwen3 免折维 → None)。
 
-    asr_backend 现状恒为 gguf vendor (Card A2 接 MLX 后在此读有效 asr backend);
-    diarize_backend 用 FUNASR_QWEN3_DIARIZE_BACKEND 显式覆盖检测: 未设 → runtime
-    默认 (配方默认路径, 保裸 qwen3); 显式设置 → 非默认配方 (同配方共享缓存);
-    step 取 diarize_ort 现行常量 (PYANNOTE_STEP_SAMPLES / 16000)。
+    Card A2: asr_backend 读 config.qwen3.asr_backend; mlx 时额外纳入模型 id /
+    HF 缓存 revision (resolve_cached_mlx_revision, 无缓存 → None 也入摘要) /
+    量化位宽 / chunk 秒; diarize_backend 用 FUNASR_QWEN3_DIARIZE_BACKEND 显式
+    覆盖检测: 未设 → runtime 默认 (配方默认路径, 保裸 qwen3); 显式设置 → 非默认
+    配方 (同配方共享缓存); step 取 diarize_ort 现行常量 (PYANNOTE_STEP_SAMPLES / 16000)。
     """
     from src.core.runtime import _env_diarize_backend_override
     from src.core.qwen3.diarize_ort import PYANNOTE_STEP_SAMPLES
 
+    q = config.qwen3
+    if getattr(q, "asr_backend", "gguf") == "mlx":
+        from src.core.qwen3.asr_mlx import resolve_cached_mlx_revision
+
+        return build_qwen3_run_recipe(
+            asr_backend="mlx",
+            diarize=options.diarize,
+            diarize_backend=_env_diarize_backend_override(),
+            step_sec=PYANNOTE_STEP_SAMPLES / 16000,
+            mlx_model_id=q.mlx_model_id,
+            mlx_revision=resolve_cached_mlx_revision(q.mlx_model_id),
+            mlx_quant_bits=q.mlx_quant_bits,
+            mlx_chunk_sec=q.mlx_chunk_sec,
+        )
     return build_qwen3_run_recipe(
         asr_backend="gguf",
         diarize=options.diarize,
@@ -188,9 +232,31 @@ def cache_params_for(task) -> tuple:
     return cache_params(task.engine, task.options, task.output_format)
 
 
-def cache_allowed_for(options: TranscribeOptions) -> bool:
-    """有效 terms 不得命中或写入普通缓存；空 terms 保持旧缓存语义。"""
-    return not options.terms
+def cache_allowed_for(options: TranscribeOptions, engine: Optional[str] = None) -> bool:
+    """有效 terms 不得命中或写入普通缓存；空 terms 保持旧缓存语义。
+
+    Card A2 R2 成对不变式: MLX 配方必须绑定确定的不可变 revision 才能复用缓存。
+    revision 不确定 (多 snapshot 无 refs/main / 非 snapshots 布局 / 尚未加载) 时
+    读写同时跳过并告警 QWEN3-MLX-CACHE-BYPASSED-NO-REVISION —— 否则不同实际
+    revision 的结果会共用同一个 `rev=None` 配方键互中。build_mlx_engine 真实加载
+    并记录 _LOADED_MLX_REVISIONS 后自动恢复可缓存。
+
+    engine 省略时取 config.transcription.default_engine (既有单参调用 100% 兼容);
+    非 qwen3 引擎或 asr_backend="gguf" 时零额外开销直接放行。
+    """
+    if options.terms:
+        return False
+    effective = engine or config.transcription.default_engine
+    if effective == "qwen3" and getattr(config.qwen3, "asr_backend", "gguf") == "mlx":
+        from src.core.qwen3.asr_mlx import resolve_cached_mlx_revision
+
+        if not (resolve_cached_mlx_revision(config.qwen3.mlx_model_id) or "").strip():
+            logger.warning(
+                "QWEN3-MLX-CACHE-BYPASSED-NO-REVISION: MLX revision 不确定, 读写缓存同时跳过 "
+                f"(model={config.qwen3.mlx_model_id})"
+            )
+            return False
+    return True
 
 
 def cache_save_engine_for(task, has_words: bool) -> str:

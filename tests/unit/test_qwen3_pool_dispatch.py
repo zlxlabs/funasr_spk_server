@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+import types
+
 import pytest
 
 
@@ -101,3 +103,62 @@ class TestSingletonCache:
         a = mod.get_qwen3_pool_transcriber()
         b = mod.get_qwen3_pool_transcriber()
         assert a is b
+
+
+class TestMlxMacRouting:
+    """Card A2: mac_ane + asr_backend=mlx → Qwen3InProcPool(pool_size=1); gguf 保持多进程池."""
+
+    def test_mac_mlx_routes_to_inproc_pool_size1(self, monkeypatch):
+        from src.core import qwen3_pool_transcriber as mod
+        from src.core.qwen3_inproc_pool import Qwen3InProcPool
+        from src.core.config import config
+        from src.core.runtime import MacRuntime
+
+        monkeypatch.setattr(mod, "detect_runtime", lambda: MacRuntime())
+        monkeypatch.setattr(config.qwen3, "asr_backend", "mlx")
+
+        result = mod.get_qwen3_pool_transcriber()
+        assert isinstance(result, Qwen3InProcPool)
+        assert result.pool_size == 1, "MLX 统一内存单实例, pool_size 恒 1"
+
+    def test_mac_mlx_missing_attr_stays_multiprocess(self, monkeypatch):
+        """config.qwen3 无 asr_backend 属性时按 gguf 兜底 → 多进程池 (向后兼容哨兵)."""
+        from src.core import qwen3_pool_transcriber as mod
+        from src.core.qwen3_pool_transcriber import Qwen3PoolTranscriber
+        from src.core.config import config
+        from src.core.runtime import MacRuntime
+
+        monkeypatch.setattr(mod, "detect_runtime", lambda: MacRuntime())
+        monkeypatch.setattr(config, "qwen3", types.SimpleNamespace(), raising=False)
+        result = mod.get_qwen3_pool_transcriber()
+        assert isinstance(result, Qwen3PoolTranscriber), "getattr 兜底 gguf → 多进程池"
+
+    def test_mac_gguf_explicit_stays_multiprocess(self, monkeypatch):
+        """显式 asr_backend=gguf + mac_ane → 仍走 FileBasedProcessPool (历史行为)."""
+        from src.core import qwen3_pool_transcriber as mod
+        from src.core.qwen3_pool_transcriber import Qwen3PoolTranscriber
+        from src.core.config import config
+        from src.core.runtime import MacRuntime
+
+        monkeypatch.setattr(mod, "detect_runtime", lambda: MacRuntime())
+        monkeypatch.setattr(config.qwen3, "asr_backend", "gguf")
+        result = mod.get_qwen3_pool_transcriber()
+        assert isinstance(result, Qwen3PoolTranscriber)
+
+    def test_cuda_mlx_still_inproc_with_pool_size(self, monkeypatch):
+        """cuda runtime 不受 asr_backend 影响 (mlx 只在 mac_ane 生效), pool_size 照 config."""
+        from src.core import qwen3_pool_transcriber as mod
+        from src.core.qwen3_inproc_pool import Qwen3InProcPool
+        from src.core.config import config
+        from src.core.runtime import CudaRuntime
+
+        monkeypatch.setattr(mod, "detect_runtime", lambda: CudaRuntime())
+        monkeypatch.setattr(config.qwen3, "asr_backend", "mlx")
+        original = config.transcription.qwen3_pool_size
+        try:
+            config.transcription.qwen3_pool_size = 2
+            result = mod.get_qwen3_pool_transcriber()
+            assert isinstance(result, Qwen3InProcPool)
+            assert result.pool_size == 2
+        finally:
+            config.transcription.qwen3_pool_size = original

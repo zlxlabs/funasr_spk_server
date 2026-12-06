@@ -18,7 +18,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
+import types
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -447,3 +449,227 @@ class TestPoolCleanup:
         assert pool._initialized is True
         assert len(pool._txs) == 2
         assert all(tx is not boom and tx is not second for tx in pool._txs)
+
+
+# ==================== Card A2: MLX 配置透传 + 内存遥测 ====================
+
+
+class TestDefaultFactoryMlxPassthrough:
+    def test_default_factory_passes_mlx_fields(self, monkeypatch):
+        """_default_transcriber_factory 必须透传 5 个 MLX 配置字段 (与单例工厂映射一致)."""
+        from src.core import qwen3_inproc_pool as mod
+        from src.core.config import config
+
+        captured = {}
+
+        class _FakeTx:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        # factory 函数内 from src.core.qwen3_transcriber import ..., 故 patch 源模块
+        import src.core.qwen3_transcriber as tx_mod
+
+        monkeypatch.setattr(tx_mod, "Qwen3DiarizeTranscriber", _FakeTx)
+        mod._default_transcriber_factory()
+        assert captured["asr_backend"] == config.qwen3.asr_backend == "gguf"
+        assert captured["mlx_model_id"] == "Qwen/Qwen3-ASR-1.7B"
+        assert captured["mlx_quant_bits"] == 4
+        assert captured["mlx_batch_size"] == 16
+        assert captured["mlx_chunk_sec"] == 30.0
+
+
+class TestMlxMemoryTelemetry:
+    @pytest.mark.asyncio
+    async def test_mlx_backend_logs_memory_telemetry(self, monkeypatch, tmp_path):
+        """asr_backend=mlx 的 tx 每次调度记一条内存遥测 (RSS + get_mlx_memory_stats)."""
+        from src.core import qwen3_inproc_pool as mod
+
+        messages: list[str] = []
+
+        class _SpyLogger:
+            def info(self, msg, *a, **k):
+                messages.append(str(msg))
+
+            def warning(self, *a, **k):
+                pass
+
+        monkeypatch.setattr(mod, "logger", _SpyLogger())
+        import src.core.qwen3.asr_mlx as asr_mlx_mod
+
+        monkeypatch.setattr(
+            asr_mlx_mod, "get_mlx_memory_stats",
+            lambda: {"active_mb": 1.0, "cache_mb": 2.0},
+        )
+        tx = _make_tx_mock()
+        tx.asr_backend = "mlx"
+        pool = mod.Qwen3InProcPool(pool_size=1, transcriber_factory=lambda: tx)
+        await pool.transcribe(audio_path=str(tmp_path / "a.wav"), task_id="t-tel")
+        assert any("mlx 内存遥测" in m for m in messages), messages
+        assert any("metal_active=1.0MB" in m for m in messages)
+
+    @pytest.mark.asyncio
+    async def test_gguf_backend_skips_telemetry(self, monkeypatch, tmp_path):
+        """gguf tx 零遥测开销 (零额外日志)."""
+        from src.core import qwen3_inproc_pool as mod
+
+        messages: list[str] = []
+
+        class _SpyLogger:
+            def info(self, msg, *a, **k):
+                messages.append(str(msg))
+
+            def warning(self, *a, **k):
+                pass
+
+        monkeypatch.setattr(mod, "logger", _SpyLogger())
+        tx = _make_tx_mock()  # 默认无 asr_backend 属性 → getattr 兜底 gguf
+        pool = mod.Qwen3InProcPool(pool_size=1, transcriber_factory=lambda: tx)
+        await pool.transcribe(audio_path=str(tmp_path / "a.wav"), task_id="t")
+        assert not any("内存遥测" in m for m in messages), messages
+
+
+# ==================== Card A2 E2E: .m4a → 池 → MLX 路由 → 并行 ASR+Diarize → 缓存隔离 ====================
+
+import shutil as _shutil
+import subprocess as _subprocess
+
+_HAS_FFMPEG = _shutil.which("ffmpeg") is not None
+
+
+def _make_m4a(path, seconds=1.0):
+    """真实 .m4a (ffmpeg sine + aac) — 走 async_prepare_qwen3_audio_input 转码路径."""
+    _subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error",
+         "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
+         "-c:a", "aac", str(path)],
+        check=True, capture_output=True,
+    )
+    return str(path)
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="需要 ffmpeg 生成 .m4a 测试数据")
+class TestMlxEndToEndChain:
+    """卡面 E2E-Assertion: Qwen3InProcPool + mock MlxASREngine 全链路单测.
+
+    真实 .m4a 经 async_prepare_qwen3_audio_input 转码 → Qwen3DiarizeTranscriber
+    (asr_backend="mlx") 批处理 ASR + Diarize 并行 → 后处理 → 标准 TranscriptionResult
+    与 raw_result["asr_backend"]=="mlx" → DatabaseManager +run:mlx-* 隔离缓存。
+    """
+
+    @pytest.fixture
+    def mlx_chain(self, monkeypatch, tmp_path):
+        from src.core.config import config
+        from src.core.qwen3.asr import ASRChunkItem, ASRResult
+        from src.core.qwen3_transcriber import Qwen3DiarizeTranscriber
+
+        # 6s 音频: 每说话人 3s > spurious_min_total (2s), 不被假说话人过滤吞掉
+        m4a = _make_m4a(tmp_path / "clip.m4a", seconds=6.0)
+
+        fake_engine = types.SimpleNamespace(model_id="Qwen/Qwen3-ASR-1.7B")
+
+        def fake_run_asr_mlx(audio_file, engine, language="Chinese",
+                             temperature=0.4, context=None):
+            assert engine is fake_engine, "ASR 必须拿到 build_mlx_engine 产物"
+            return ASRResult(
+                text="你好你好我是说话人一我是说话人二", items=[],
+                chunks=[
+                    ASRChunkItem(text="你好你好我是说话人一", start=0.0, end=3.0, index=0),
+                    ASRChunkItem(text="我是说话人二", start=3.0, end=6.0, index=1),
+                ],
+                duration=6.0, elapsed=0.1, rtf=0.1, peak_rss_mb=100.0, rss_delta_mb=5.0,
+                backend="mlx", model_id="Qwen/Qwen3-ASR-1.7B",
+                model_revision="abc123def456", metadata={"decode_mode": "greedy"},
+            )
+
+        turns = [
+            {"start": 0.0, "end": 3.0, "speaker": 0},
+            {"start": 3.0, "end": 6.0, "speaker": 1},
+        ]
+
+        import src.core.qwen3_transcriber as tx_mod
+        import src.core.qwen3.asr_mlx as asr_mlx_mod
+
+        monkeypatch.setattr(tx_mod, "build_mlx_engine", lambda **kwargs: fake_engine)
+        monkeypatch.setattr(tx_mod, "run_asr_mlx", fake_run_asr_mlx)
+        monkeypatch.setattr(
+            tx_mod, "run_diarization_dispatched", lambda *a, **k: turns
+        )
+        monkeypatch.setattr(config.qwen3, "asr_backend", "mlx")
+        # R2 成对不变式: MLX 配方必须绑定确定 revision (Linux 无 HF 缓存 → 真实探测为 None)
+        monkeypatch.setattr(
+            asr_mlx_mod, "resolve_cached_mlx_revision", lambda mid: "abc123def456",
+        )
+        # Linux 无 mlx: 池遥测函数按消费面 patch (真机 A3 验收真值)
+        monkeypatch.setattr(
+            asr_mlx_mod, "get_mlx_memory_stats",
+            lambda: {"active_mb": 1.0, "cache_mb": 2.0},
+        )
+
+        tx = Qwen3DiarizeTranscriber(
+            asr_model_dir="/fake/asr", segmentation_model="/fake/seg.onnx",
+            embedding_model="/fake/emb.onnx",
+            asr_backend="mlx", mlx_model_id="Qwen/Qwen3-ASR-1.7B",
+            silence_align_enabled=False,  # 真实 ffmpeg silencedetect 慢且与本卡无关
+            cluster_merge_enabled=False,
+        )
+        from src.core.qwen3_inproc_pool import Qwen3InProcPool
+
+        pool = Qwen3InProcPool(pool_size=1, transcriber_factory=lambda: tx)
+        return pool, m4a, tx_mod
+
+    @pytest.mark.asyncio
+    async def test_full_chain_json_result_and_raw_backend(self, mlx_chain):
+        pool, m4a, tx_mod = mlx_chain
+        result, raw = await pool.transcribe(audio_path=m4a, task_id="t-e2e")
+        assert isinstance(result, TranscriptionResult)
+        assert result.file_name == "clip.m4a", "结果身份必须指向原始上传文件 (非 .converted.wav)"
+        assert raw["asr_backend"] == "mlx"
+        assert raw["asr_model_id"] == "Qwen/Qwen3-ASR-1.7B"
+        assert raw["asr_model_revision"] == "abc123def456"
+        assert raw["engine"] == "qwen3"
+        assert len(result.segments) == 2
+        assert result.speakers == ["Speaker1", "Speaker2"]
+        assert all(seg.speaker for seg in result.segments)
+        # .m4a 走了转码路径: 池 transcribe 后无残留临时 wav (cleanup 幂等)
+        import glob as _glob
+
+        leftovers = _glob.glob(m4a.replace(".m4a", "*.converted.wav"))
+        assert leftovers == [], f"转码临时文件必须被清理: {leftovers}"
+
+    @pytest.mark.asyncio
+    async def test_full_chain_cache_isolation(self, mlx_chain, tmp_path, monkeypatch):
+        """链路产出经 cache_params_for 折维后写入 +run:mlx-* 行, 裸查询隔离."""
+        pool, m4a, tx_mod = mlx_chain
+        from src.core.config import config
+        from src.core.database import DatabaseManager, cache_params_for
+        from src.models.schemas import TranscribeOptions, TranscriptionTask
+
+        result, raw = await pool.transcribe(audio_path=m4a, task_id="t-cache")
+
+        task = TranscriptionTask(
+            task_id="t-cache", file_name="clip.m4a", file_path=m4a,
+            file_size=1, file_hash=result.file_hash, engine="qwen3",
+            options=TranscribeOptions(), output_format="json",
+        )
+        cache_engine, allow_cross = cache_params_for(task)
+        assert re.fullmatch(r"qwen3\+run:mlx-[0-9a-f]{12}", cache_engine), cache_engine
+        assert allow_cross is False
+
+        monkeypatch.setenv("FUNASR_DATA_DIR", str(tmp_path / "data"))
+        db = DatabaseManager(db_path=str(tmp_path / "e2e.db"))
+        await db.init_db()
+        await db.save_result(result, raw_result=raw, engine=cache_engine)
+
+        hit = await db.get_cached_result(
+            result.file_hash, "json", engine=cache_params_for(task)[0],
+            allow_cross_engine=allow_cross, options=TranscribeOptions(),
+        )
+        assert hit is not None, "+run:mlx 配方精确命中"
+        assert hit.file_hash == result.file_hash
+
+        bare = await db.get_cached_result(
+            result.file_hash, "json", engine="qwen3",
+            allow_cross_engine=config.transcription.cache_cross_engine,
+            options=TranscribeOptions(),
+        )
+        assert bare is None, "裸 qwen3 不得跨配方命中 MLX 行"

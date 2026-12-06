@@ -153,7 +153,8 @@ def get_qwen3_pool_transcriber() -> Any:
 
     pool_size 共用 config.transcription.qwen3_pool_size.
 
-    Mac (MacRuntime) 行为 100% 不变: 仍走原 multi-process pool, 跟历史一致.
+    Card A2: mac_ane + asr_backend=mlx → Qwen3InProcPool(pool_size=1) (MLX 统一内存
+    单实例真批处理, 跨进程无意义); Mac gguf 仍走 FileBasedProcessPool 与历史一致.
     详细决策见 docs/开发/gpu加速/2026-05-23-CUDA并发突破.md.
     """
     global _qwen3_pool_singleton
@@ -171,6 +172,13 @@ def get_qwen3_pool_transcriber() -> Any:
             f"(避开 CUDNN cross-process race, 见 docs/开发/gpu加速/2026-05-23)"
         )
         _qwen3_pool_singleton = Qwen3InProcPool(pool_size=pool_size)
+    elif runtime.name == "mac_ane" and getattr(config.qwen3, "asr_backend", "gguf") == "mlx":
+        from src.core.qwen3_inproc_pool import Qwen3InProcPool
+        logger.info(
+            "[qwen3-pool] runtime=mac_ane + asr_backend=mlx → Qwen3InProcPool(pool_size=1) "
+            "(MLX 统一内存单实例, Card A2)"
+        )
+        _qwen3_pool_singleton = Qwen3InProcPool(pool_size=1)
     else:
         logger.info(
             f"[qwen3-pool] runtime={runtime.name} → Qwen3PoolTranscriber multi-process pool "

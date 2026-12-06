@@ -5,24 +5,16 @@
         JSON 模式 -> (TranscriptionResult, raw_result_dict)
         SRT  模式 -> {format, content, file_name, file_hash, duration, processing_time, raw_result}
 
-内部组装 (diarize=True, 默认):
-    1. ASR  (src.core.qwen3.asr.run_asr) — 拿全文 text + duration (与 2 并行)
-    2. Diarize (src.core.qwen3.diarize.run_diarization_dispatched) — 拿 turns
-    3. filter_spurious_speakers — 假说话人碎片归并
-    4. apply_cluster_centroid_merge — 过聚 cluster 合并
-    5. merge_asr_chunks_and_diarize — ASR chunk 文本切到 turn
-    6. apply_short_segment_guard — 微短段 drop / ABA 平滑 / 同 spk 合并
-    7. apply_silence_align — 切点吸附最近静音中点
-    8. word_align (可选, JSON-only) — MMS CTC-FA 词级时间戳增量挂 segment.words
-    9. relabel_segments_by_duration_desc — Speaker ID 按时长降序稳定化
+内部组装 (diarize=True, 默认): ASR 与 Diarize 并行 → filter_spurious_speakers →
+cluster_centroid_merge → merge_asr_chunks_and_diarize → short_segment_guard →
+silence_align → word_align (可选, JSON-only) → relabel_segments_by_duration_desc.
 
-diarize=False (per-request options.diarize, 设计定案 D2/D5/D8):
-    1. 仅 ASR (跳 Diarize + 上面 3/4/6/9 speaker 后处理层, 省算力)
-    2. 段直接来自 ASR ~40s chunk 时间窗 (无 chunks 时单段全文兜底)
-    7/8 照常 (silence_align / word_align 与 speaker 正交)
-    出口: TranscriptionSegment.speaker=None, speakers=[], SRT 无 SpeakerN: 前缀
+diarize=False (D2/D5/D8): 仅 ASR, 段直接来自 ASR ~40s chunk 时间窗, 跳过
+speaker 后处理层 (3/4/6/9), silence_align / word_align 照常; 出口 speaker=None.
 
-ASR 引擎(libllama.dylib + Metal context) 实例级 lazy 单例, 进程内复用.
+ASR 引擎实例级 lazy 单例 (asr_backend 二选一, Card A2):
+- "gguf" (默认): 模块级 build_engine/run_asr (vendor llama.cpp, 30+ 处 patch 兼容)
+- "mlx": build_mlx_engine/run_asr_mlx (MLX Q4 真批处理, 见 src/core/qwen3/asr_mlx.py)
 """
 from __future__ import annotations
 
@@ -34,6 +26,7 @@ from typing import Any, Callable, Optional, Tuple, Union
 from loguru import logger
 
 from src.core.qwen3.asr import build_engine, build_qwen_context, run_asr
+from src.core.qwen3.asr_mlx import build_mlx_engine, run_asr_mlx
 from src.core.qwen3.cluster_merge import apply_cluster_centroid_merge
 from src.core.qwen3.diarize import (
     _load_audio_mono_16k,
@@ -68,24 +61,20 @@ from src.utils.file_utils import calculate_file_hash
 from src.utils.silence_detect import ffmpeg_speech_regions
 
 
-# TitaNet ONNX 导出图的 Where mask 维硬编码 12288 帧 (x10ms hop = 122.88s),
-# >=123s 的单段输入直接 RuntimeError (sherpa wrapper 与 ORT 直跑同边界, 见
-# docs/开发/2026-06-10-cluster_merge-extractor-122s崩溃-新session-prompt.md).
-# 120s 留安全余量; centroid 语义上分块平均无损 (192 维声纹 120s 已绰绰有余).
+# TitaNet ONNX 图 Where mask 维硬编码 12288 帧 (hop 10ms), >=123s 单段直接
+# RuntimeError (见 docs/开发/2026-06-10-cluster_merge-extractor-122s崩溃-新session-prompt.md);
+# 120s 留安全余量, 分块平均对 centroid 语义无损.
 MAX_EXTRACTOR_SEGMENT_SEC = 120.0
 
 
 
 
 def _cap_extractor_fn(raw_fn, max_segment_sec: float = MAX_EXTRACTOR_SEGMENT_SEC):
-    """把 raw extractor 包成段长受限版, 底层永远收到 <= max_segment_sec 的段.
+    """把 raw extractor 包成段长受限版: 超限段切等宽窗 (每窗 >= max/2) 逐窗
+    embedding 后平均再 L2 归一化; 窗级 None 跳过, 全 None 返回 None.
 
-    超限段切成 n = ceil(dur / max) 个等宽连续窗 (每窗 >= max/2, 不会出现碎窗),
-    逐窗 embedding 后平均再 L2 归一化; 窗级 None (太短/越界) 跳过, 全 None 返回 None.
-
-    Args:
-        raw_fn: callable (audio_16k, start, end) -> np.ndarray or None.
-        max_segment_sec: 单次底层调用允许的最大段长 (秒).
+    raw_fn: callable (audio_16k, start, end) -> np.ndarray or None.
+    max_segment_sec: 单次底层调用允许的最大段长 (秒).
     """
     import math
 
@@ -115,11 +104,8 @@ def _cap_extractor_fn(raw_fn, max_segment_sec: float = MAX_EXTRACTOR_SEGMENT_SEC
 
 
 def build_embedding_extractor_fn(cfg_like):
-    """构造 sherpa SpeakerEmbeddingExtractor 包装成 callable.
-
-    返回 callable (audio, start, end) -> np.ndarray or None, 已带段长上限
-    (_cap_extractor_fn): >120s 的段自动切窗平均, 避开 TitaNet 122.88s 崩溃.
-    extractor 真正 build 是惰性的, 调一次创建后 closure 复用.
+    """构造 sherpa SpeakerEmbeddingExtractor 包装成 callable (带 120s 段长上限,
+    >120s 自动切窗平均避开 TitaNet 122.88s 崩溃; extractor 惰性 build, closure 复用).
 
     cfg_like: 鸭子类型, 需要 embedding_model / provider 属性 (Qwen3Config 或 self).
     """
@@ -163,19 +149,13 @@ def apply_cluster_centroid_merge_to_turns(
     *,
     extractor_fn=None,
 ) -> tuple[list, list]:
-    """加载 audio + 调 apply_cluster_centroid_merge.
+    """加载 audio + 调 apply_cluster_centroid_merge (enabled=False 零开销直接返回).
 
-    enabled=False 时直接返回原 turns (零开销, 不加载 audio).
+    turns: [{speaker, start, end}] (sherpa diarize 输出); audio_path: 音频路径;
+    cfg_like: 需 cluster_merge_* 字段 + embedding_model + provider; extractor_fn
+    预 build 的 callable (None 则现 build, 推荐 caller 用 lazy singleton 复用).
 
-    Args:
-        turns: List[dict] of {speaker, start, end} (sherpa diarize 输出).
-        audio_path: 音频文件路径.
-        cfg_like: 鸭子类型, 需要 cluster_merge_* 字段 + embedding_model + provider.
-        extractor_fn: 预 build 好的 extractor callable. None 时按 cfg_like 现 build
-            (老路径, 每次 task ~5-10s 浪费). 推荐 caller 用 lazy singleton 复用.
-
-    Returns:
-        (new_turns, log) — turns 的 speaker 字段被重写, log 是 merge events.
+    Returns: (new_turns, log) — speaker 字段被重写, log 是 merge events.
     """
     if not getattr(cfg_like, "cluster_merge_enabled", True):
         return list(turns), []
@@ -208,20 +188,13 @@ def apply_silence_align_to_segments(
     audio_duration: float,
     qwen3_config,
 ) -> tuple[list[Segment], dict]:
-    """对 Segment 列表做 silence-aware 切点吸附 (snap-to-silence).
+    """对 Segment 列表做 silence-aware 切点吸附 (enabled=False 零开销; ffmpeg
+    silencedetect 60min ~2s, RTF 影响 <1%).
 
-    enabled=False 时直接返回原列表 (零开销, 不跑 ffmpeg).
-    ffmpeg silencedetect 在 60min 上 ~2s, 整体 RTF 影响 <1%.
+    segments: merge (+short_guard) 后的 Segment 列表; audio_path: 已转好的 wav;
+    audio_duration: 总时长 (秒); qwen3_config: 读 silence_* 字段的 Qwen3Config.
 
-    Args:
-        segments: merge_asr_chunks_and_diarize (+short_guard) 后的 Segment 列表.
-        audio_path: 已转好的 wav 路径 (worker 内 actual_audio_path).
-        audio_duration: 音频总时长 (秒).
-        qwen3_config: Qwen3Config 实例 (读 silence_* 字段).
-
-    Returns:
-        (new_segments, stats). stats 含 enabled / snapped_starts / snapped_ends 等.
-        ffmpeg 失败时返回原列表 + stats 含 error 字段, 不阻塞主流程.
+    Returns: (new_segments, stats); ffmpeg 失败时返回原列表 + stats.error, 不阻塞.
     """
     if not getattr(qwen3_config, "silence_align_enabled", True):
         return segments, {"enabled": False}
@@ -255,22 +228,13 @@ def apply_nospk_split_to_segments(
     audio_duration: float,
     qwen3_config,
 ) -> tuple[list[Segment], dict]:
-    """diarize=false 的超长段分层切分 wrapper (照 apply_silence_align_to_segments 形状).
+    """diarize=false 超长段分层切分 wrapper (词隙切→静音切→硬切, 见 segment_split.py).
 
-    enabled=False / 空输入 / ffmpeg 异常 → fallback to input, 不阻塞主流程.
-    切分策略 (词隙切→静音切→硬切) 见 src/core/qwen3/segment_split.py.
-    与 silence_align 各自调一次 ffmpeg silencedetect (60min ~2s, RTF <1%),
-    不共享 speech_regions 以保持两层独立可关.
+    enabled=False / 空输入 / ffmpeg 异常 → fallback to input 不阻塞; 与 silence_align
+    各自独立调 ffmpeg silencedetect (不共享 speech_regions, 保持两层独立可关).
 
-    Args:
-        segments: nospk 路径的 Segment 列表 (ASR chunk 出段, 可能已挂 words).
-        audio_path: 已转好的 wav 路径 (worker 内 actual_audio_path).
-        audio_duration: 音频总时长 (秒).
-        qwen3_config: Qwen3Config 实例 (读 nospk_split_* + silence_vad_* 字段).
-
-    Returns:
-        (new_segments, stats). stats 含 enabled / split_segments / word_split /
-        silence_split / hard_cuts; ffmpeg 失败时含 error 字段.
+    segments: nospk 路径 Segment 列表; audio_path: 已转好 wav; qwen3_config: 读
+    nospk_split_* + silence_vad_* 字段. Returns: (new_segments, stats).
     """
     if not getattr(qwen3_config, "nospk_split_enabled", True):
         return segments, {"enabled": False}
@@ -415,6 +379,9 @@ class Qwen3DiarizeTranscriber:
         word_align_preflight_enabled: bool = True,
         word_align_preflight_free_mib: int = 4608,
         word_align_sidecar_enabled: bool = True,
+        # Card A2: MLX 批处理 ASR 后端选项 (默认 gguf 零行为变化)
+        asr_backend="gguf", mlx_model_id="Qwen/Qwen3-ASR-1.7B", mlx_quant_bits=4,
+        mlx_batch_size=16, mlx_chunk_sec=30.0,
     ):
         self.asr_model_dir = asr_model_dir
         self.segmentation_model = segmentation_model
@@ -455,6 +422,9 @@ class Qwen3DiarizeTranscriber:
         self.word_align_preflight_enabled = word_align_preflight_enabled
         self.word_align_preflight_free_mib = word_align_preflight_free_mib
         self.word_align_sidecar_enabled = word_align_sidecar_enabled
+        self.asr_backend = asr_backend
+        self.mlx_model_id, self.mlx_quant_bits = mlx_model_id, mlx_quant_bits
+        self.mlx_batch_size, self.mlx_chunk_sec = mlx_batch_size, mlx_chunk_sec
 
         # 引擎单例 — 第一次 transcribe 时构造, 后续复用
         self._asr_engine = None
@@ -548,13 +518,11 @@ class Qwen3DiarizeTranscriber:
             )
 
     def _word_align_segments(self, audio_path, asr_chunks, merged_segments, effective_lang, task_id):
-        """词级时间戳挂段 + CUDA→CPU fallback + OOM poison. 同步, 在 executor 跑.
+        """词级时间戳挂段 + CUDA→CPU fallback + OOM poison. 同步, executor 跑.
 
-        返回 (merged_segments, stats). 流程:
-          1. 已 poison → 直接 CPU aligner, 不赌 CUDA
-          2. 否则试 primary aligner (provider=auto, 可能 CUDA)
-          3. primary 抛 CUDA 资源错误 (is_resource_error) 且 primary 是 CUDA → poison + dispose + CPU 重试
-          4. CPU 也失败 / 非资源错误 → 段不带词 + error, 整请求不挂 (decisions A/2A-CQ)
+        流程: 已 poison → CPU; 否则 primary (可能 CUDA); CUDA 资源错误 → poison +
+        dispose + CPU 重试; CPU 也失败 / 非资源错误 → 段不带词, 请求不挂 (A/2A-CQ).
+        返回 (merged_segments, stats).
         """
         from src.core.qwen3.word_align import is_resource_error
 
@@ -651,10 +619,9 @@ class Qwen3DiarizeTranscriber:
             return merged_segments, {"enabled": True, "error": str(exc), "language": effective_lang}
 
     def _word_align_primary_is_cuda(self) -> bool:
-        """primary word_align provider 是否解析成 CUDA (决定走 sidecar 还是进程内).
+        """primary word_align provider 是否解析成 CUDA (决定 sidecar vs 进程内).
 
-        不构造 WordAligner (省), 直接解析 provider="auto" → runtime EP. cuda runtime
-        → True (走 sidecar); Mac/Cpu → False (进程内 CPU, A4 作用域).
+        不构造 WordAligner (省), 直接解析 provider="auto" → runtime EP 判定.
         """
         from src.core.qwen3.word_align import resolve_word_align_providers
 
@@ -748,23 +715,54 @@ class Qwen3DiarizeTranscriber:
         return segs, stats
 
     def _ensure_engine(self):
-        """惰性构造 ASR 引擎(libllama + Metal context 加载耗时, 进程内复用)"""
+        """惰性构造 ASR 引擎 (加载耗时大, 进程内复用).
+
+        gguf 保持模块级 build_engine 直调 (既有 30+ 处 patch 兼容不变);
+        mlx 走 build_mlx_engine (HF 模型 + Q4 量化, 见 asr_mlx.py).
+        """
         if self._asr_engine is None:
-            logger.info(f"首次构造 Qwen3-ASR 引擎(asr_model_dir={self.asr_model_dir})")
-            self._asr_engine = build_engine(self.asr_model_dir)
+            if self.asr_backend == "mlx":
+                logger.info(
+                    f"首次构造 MLX ASR 引擎(model_id={self.mlx_model_id}, "
+                    f"quant={self.mlx_quant_bits}, batch={self.mlx_batch_size})"
+                )
+                self._asr_engine = build_mlx_engine(
+                    model_id=self.mlx_model_id,
+                    quant_bits=self.mlx_quant_bits,
+                    batch_size=self.mlx_batch_size,
+                    chunk_sec=self.mlx_chunk_sec,
+                )
+            else:
+                logger.info(f"首次构造 Qwen3-ASR 引擎(asr_model_dir={self.asr_model_dir})")
+                self._asr_engine = build_engine(self.asr_model_dir)
         return self._asr_engine
 
+    def _run_asr_for_backend(self, audio_path, engine, context):
+        """按 asr_backend 分发单次 ASR (线程池内跑; gguf 直调模块级 run_asr 保 patch 兼容)."""
+        if self.asr_backend == "mlx":
+            return run_asr_mlx(
+                audio_path, engine,
+                language=self.language, temperature=self.temperature, context=context,
+            )
+        return run_asr(
+            audio_path, engine,
+            language=self.language, temperature=self.temperature, context=context,
+        )
+
+    def cleanup(self):
+        """释放引擎资源 (幂等; mlx 引擎清统一内存 cache, gguf 无 cleanup 则跳过)."""
+        engine, self._asr_engine = self._asr_engine, None
+        engine_cleanup = getattr(engine, "cleanup", None)
+        if callable(engine_cleanup):
+            engine_cleanup()
+            logger.info("ASR 引擎已释放 (cleanup)")
+
     async def initialize(self):
-        """提前触发引擎加载(可选, 不调也会在 transcribe 时 lazy 加载).
+        """提前触发引擎加载 (可选, 不调也会 transcribe 时 lazy 加载).
 
-        PR4 follow-up: 同时 eager warm sherpa embedding extractor, 让第一个
-        cluster_merge task 不含 3-5s 的 extractor build overhead. extractor
-        warmup 独立 try/except, 失败不阻塞 ASR engine 可用性 (生产时 sherpa
-        模型缺失/加载慢等场景, ASR 仍能跑, cluster_merge 在 task 内 lazy 重试).
-
-        ORT-CUDA sprint: 启动前打一行 runtime summary, 给运维确认当前 runtime
-        + diarize backend + sherpa num_threads, 排查环境问题用. Mac 上保持 no-op
-        (MacRuntime.validate() 不抛), Linux + CUDA 上 validate() 会 fail-fast.
+        同时 eager warm sherpa embedding extractor (省首个 cluster_merge task
+        3-5s build overhead; warm 失败仅告警不阻塞 ASR). 并打一行 runtime
+        summary 供运维确认; Linux+CUDA 上 validate() fail-fast, Mac no-op.
         """
         from src.core.runtime import describe_runtime, detect_runtime
 
@@ -831,14 +829,7 @@ class Qwen3DiarizeTranscriber:
         if do_diarize:
             # ASR + Diarize 并行(PoC 实测真并行节省 ~50% wall time)
             asr_future = loop.run_in_executor(
-                None,
-                lambda: run_asr(
-                    audio_path,
-                    engine,
-                    language=self.language,
-                    temperature=self.temperature,
-                    context=context,
-                ),
+                None, self._run_asr_for_backend, audio_path, engine, context,
             )
             diarize_future = loop.run_in_executor(
                 None,
@@ -881,14 +872,7 @@ class Qwen3DiarizeTranscriber:
                     f"[{task_id}] diarize=false: config num_speakers={self.num_speakers} 闲置不生效"
                 )
             asr_result = await loop.run_in_executor(
-                None,
-                lambda: run_asr(
-                    audio_path,
-                    engine,
-                    language=self.language,
-                    temperature=self.temperature,
-                    context=context,
-                ),
+                None, self._run_asr_for_backend, audio_path, engine, context,
             )
             turns = []
         await self._report_progress(progress_callback, 80, task_id)
@@ -1075,7 +1059,13 @@ class Qwen3DiarizeTranscriber:
             "diarize": do_diarize,
             "nospk_split": nospk_split_stats,
             "engine": "qwen3",
+            # Card A2: 后端身份与 MLX 元数据 (缓存/排查用; gguf 时 ASRResult 元字段为 None)
+            "asr_backend": getattr(asr_result, "backend", "gguf"),
         }
+        if getattr(asr_result, "model_id", None) is not None:
+            raw_result["asr_model_id"] = asr_result.model_id
+            raw_result["asr_model_revision"] = asr_result.model_revision
+            raw_result["asr_metadata"] = asr_result.metadata
 
         # 转 TranscriptionSegment, speaker int -> "Speaker{i+1}" (JSON / SRT 共用).
         # SRT 模式也携真 segments: 缓存层存真 segments 才能支撑 SRT 缓存命中重建
@@ -1200,6 +1190,9 @@ def get_qwen3_transcriber() -> Qwen3DiarizeTranscriber:
         word_align_preflight_enabled=q.word_align_preflight_enabled,
         word_align_preflight_free_mib=q.word_align_preflight_free_mib,
         word_align_sidecar_enabled=q.word_align_sidecar_enabled,
+        asr_backend=q.asr_backend,
+        mlx_model_id=q.mlx_model_id, mlx_quant_bits=q.mlx_quant_bits,
+        mlx_batch_size=q.mlx_batch_size, mlx_chunk_sec=q.mlx_chunk_sec,
     )
     # transcriber 需要 embedding_model 字段 (build_embedding_extractor_fn 鸭子类型读)
     _qwen3_singleton.embedding_model = q.embedding_model
