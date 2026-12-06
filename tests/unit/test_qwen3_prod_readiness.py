@@ -234,6 +234,27 @@ def test_fast_clustering_subsamples_large_n_with_high_purity(monkeypatch):
     assert "n=600" in subsampled[0] and "max_exact=200" in subsampled[0] and "clusters=4" in subsampled[0]
 
 
+def test_fast_clustering_subsampling_recovers_rare_speaker_missed_by_stride(monkeypatch):
+    """未被等距采样命中的短暂说话人仍应形成独立簇。"""
+    from src.core.qwen3 import diarize_clustering
+
+    spy = _LogSpy()
+    monkeypatch.setattr(diarize_clustering, "logger", spy)
+    emb, truth = _interleaved_four_speakers()
+    rare_idx = np.array([2, 3, 4])
+    assert set(rare_idx).isdisjoint(set(np.linspace(0, 599, 100, dtype=np.int64)))
+    emb[rare_idx] = np.eye(1, 32, 4, dtype=np.float32)
+
+    labels = diarize_clustering.fast_clustering(emb, max_exact_points=100)
+
+    assert len(set(labels)) == 5
+    assert len(set(labels[rare_idx])) == 1
+    main_idx = np.setdiff1d(np.arange(600), rare_idx)
+    assert len({labels[main_idx[truth[main_idx] == k][0]] for k in range(4)}) == 4
+    assert labels[rare_idx[0]] not in set(labels[main_idx])
+    assert any("clusters=5" in msg and "orphans=3" in msg for msg in spy.messages)
+
+
 def test_fast_clustering_subsampled_path_respects_fixed_num_clusters():
     """子采样路径下 num_clusters 仍生效 (显式簇数不被 threshold 覆盖)."""
     from src.core.qwen3.diarize_clustering import fast_clustering

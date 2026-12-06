@@ -45,6 +45,8 @@ def _exact_cluster(
     from scipy.cluster.hierarchy import fcluster, linkage
     from scipy.spatial.distance import pdist
 
+    if len(embeddings) == 1:
+        return np.array([0], dtype=np.int32)
     dist = pdist(embeddings.astype(np.float64), metric="cosine")
     Z = linkage(dist, method=method)
     if num_clusters is not None:
@@ -56,19 +58,25 @@ def _exact_cluster(
     return np.array([remap[v] for v in labels], dtype=np.int32)
 
 
-def _assign_nearest_centroid(embeddings: np.ndarray, centroids: np.ndarray) -> np.ndarray:
+def _assign_nearest_centroid(
+    embeddings: np.ndarray, centroids: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
     """全量样本分块 L2 归一化后与质心做内积, argmax 取最近质心簇标.
 
     内积 = 余弦相似度 (两侧均 L2 归一化), argmax 即最小 cosine distance 的簇。
     """
     n = int(embeddings.shape[0])
     out = np.empty(n, dtype=np.int32)
+    max_sims = np.empty(n, dtype=np.float32)
     for start in range(0, n, _ASSIGN_CHUNK_ROWS):
         block = embeddings[start : start + _ASSIGN_CHUNK_ROWS].astype(np.float32)
         norms = np.linalg.norm(block, axis=1, keepdims=True)
         block = block / np.maximum(norms, 1e-12)
-        out[start : start + block.shape[0]] = np.argmax(block @ centroids.T, axis=1)
-    return out
+        sims = block @ centroids.T
+        nearest = np.argmax(sims, axis=1)
+        out[start : start + block.shape[0]] = nearest
+        max_sims[start : start + block.shape[0]] = sims[np.arange(block.shape[0]), nearest]
+    return out, max_sims
 
 
 def fast_clustering(
@@ -115,10 +123,26 @@ def fast_clustering(
         norm = float(np.linalg.norm(centroid))
         centroids[k] = centroid / norm if norm > 0 else centroid
     # 4. 全量最近质心归属; 代表点保留精确聚类结果
-    labels = _assign_nearest_centroid(embeddings, centroids)
+    labels, max_sims = _assign_nearest_centroid(embeddings, centroids)
     labels[idx] = sub_labels
-    # 归属只会落在已有簇标上且每簇至少含一个代表点 → 标签天然 0..K-1 连续
+    orphan_count = 0
+    total_clusters = num_sub_clusters
+    if num_clusters is None:
+        orphan_mask = 1.0 - max_sims > threshold
+        orphan_mask[idx] = False
+        orphan_idx = np.flatnonzero(orphan_mask)
+        orphan_count = int(orphan_idx.size)
+        if orphan_count:
+            if orphan_count <= max_exact_points:
+                orphan_labels = _exact_cluster(embeddings[orphan_idx], None, threshold, method)
+            else:
+                orphan_labels = fast_clustering(
+                    embeddings[orphan_idx], None, threshold, method, max_exact_points
+                )
+            labels[orphan_idx] = num_sub_clusters + orphan_labels
+            total_clusters = int(labels.max()) + 1
     logger.info(
-        f"{SUBSAMPLED_LOG_MARKER} n={n} max_exact={max_exact_points} clusters={num_sub_clusters}"
+        f"{SUBSAMPLED_LOG_MARKER} n={n} max_exact={max_exact_points} "
+        f"clusters={total_clusters} orphans={orphan_count}"
     )
     return labels
