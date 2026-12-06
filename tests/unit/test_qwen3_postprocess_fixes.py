@@ -145,7 +145,8 @@ def test_non_positive_num_speakers_uses_automatic_clustering(tmp_path, monkeypat
     monkeypatch.setattr(
         diarize_ort,
         "run_segmentation_chunks",
-        lambda _audio, _session: ([0, 16000], [chunk0, chunk1]),
+        # Card A1: run_diarization_ort_cuda 全链路透传 step_samples kwarg, mock 需吞掉额外 kwargs
+        lambda _audio, _session, **_kwargs: ([0, 16000], [chunk0, chunk1]),
     )
     monkeypatch.setattr(
         diarize_ort, "compute_titanet_embedding",
