@@ -49,14 +49,24 @@ def build_qwen3_run_recipe(
     (即 runtime 推荐); diarize=False 时 diarize 参数不影响输出, 不纳入摘要。
     Card A2: asr_backend="mlx" 时模型/revision/量化/chunk 参数纳入摘要
     (MLX 输出分布随这些参数变化, 不同配置严禁互中); gguf 路径完全忽略这些参数。
+
+    ⚠️ 成对不变式 (R2): mlx 的 revision 必须确定 —— 空 revision (None/空串/纯空白) 直接抛
+    ValueError(QWEN3-MLX-REVISION-REQUIRED), 既不拼 `rev=None` 生成可复用键, 也不退回裸
+    qwen3 (那会命中 GGUF 老缓存行)。配套闸门见 cache_allowed_for。
     """
     if asr_backend == "mlx":
-        # None 也入摘要 (确定性): A1 旧调用不带 MLX 参数时的形态保持稳定
+        rev = (mlx_revision or "").strip()
+        if not rev:
+            raise ValueError(
+                "QWEN3-MLX-REVISION-REQUIRED: MLX 缓存配方必须提供确定的不可变 revision"
+            )
+
+        # model/quant/chunk 为 None 也入摘要 (确定性): A1 旧调用不带这些参数时形态稳定
         def _fmt(value):
             return f"{value:g}" if isinstance(value, (int, float)) else str(value)
 
         summary = (
-            f"asr=mlx model={mlx_model_id} rev={mlx_revision} "
+            f"asr=mlx model={mlx_model_id} rev={rev} "
             f"quant={mlx_quant_bits} chunk={_fmt(mlx_chunk_sec)}"
         )
         if diarize:
@@ -222,9 +232,31 @@ def cache_params_for(task) -> tuple:
     return cache_params(task.engine, task.options, task.output_format)
 
 
-def cache_allowed_for(options: TranscribeOptions) -> bool:
-    """有效 terms 不得命中或写入普通缓存；空 terms 保持旧缓存语义。"""
-    return not options.terms
+def cache_allowed_for(options: TranscribeOptions, engine: Optional[str] = None) -> bool:
+    """有效 terms 不得命中或写入普通缓存；空 terms 保持旧缓存语义。
+
+    Card A2 R2 成对不变式: MLX 配方必须绑定确定的不可变 revision 才能复用缓存。
+    revision 不确定 (多 snapshot 无 refs/main / 非 snapshots 布局 / 尚未加载) 时
+    读写同时跳过并告警 QWEN3-MLX-CACHE-BYPASSED-NO-REVISION —— 否则不同实际
+    revision 的结果会共用同一个 `rev=None` 配方键互中。build_mlx_engine 真实加载
+    并记录 _LOADED_MLX_REVISIONS 后自动恢复可缓存。
+
+    engine 省略时取 config.transcription.default_engine (既有单参调用 100% 兼容);
+    非 qwen3 引擎或 asr_backend="gguf" 时零额外开销直接放行。
+    """
+    if options.terms:
+        return False
+    effective = engine or config.transcription.default_engine
+    if effective == "qwen3" and getattr(config.qwen3, "asr_backend", "gguf") == "mlx":
+        from src.core.qwen3.asr_mlx import resolve_cached_mlx_revision
+
+        if not (resolve_cached_mlx_revision(config.qwen3.mlx_model_id) or "").strip():
+            logger.warning(
+                "QWEN3-MLX-CACHE-BYPASSED-NO-REVISION: MLX revision 不确定, 读写缓存同时跳过 "
+                f"(model={config.qwen3.mlx_model_id})"
+            )
+            return False
+    return True
 
 
 def cache_save_engine_for(task, has_words: bool) -> str:

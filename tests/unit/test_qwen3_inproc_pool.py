@@ -595,6 +595,10 @@ class TestMlxEndToEndChain:
             tx_mod, "run_diarization_dispatched", lambda *a, **k: turns
         )
         monkeypatch.setattr(config.qwen3, "asr_backend", "mlx")
+        # R2 成对不变式: MLX 配方必须绑定确定 revision (Linux 无 HF 缓存 → 真实探测为 None)
+        monkeypatch.setattr(
+            asr_mlx_mod, "resolve_cached_mlx_revision", lambda mid: "abc123def456",
+        )
         # Linux 无 mlx: 池遥测函数按消费面 patch (真机 A3 验收真值)
         monkeypatch.setattr(
             asr_mlx_mod, "get_mlx_memory_stats",
