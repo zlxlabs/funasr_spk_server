@@ -443,6 +443,12 @@ def build_mlx_engine(
     _LOADED_MLX_REVISIONS[model_id] = revision  # 记录实际加载的 revision (配方真源)
     if quant_bits in (4, 8) and not getattr(model, "quantized", False):
         mlx_nn.quantize(model, bits=quant_bits, group_size=64)
+        # Card A3 P1: 量化是惰性图, 必须 eval 物化到当前线程 Metal stream, 否则
+        # transcribe 落另一线程触发 'There is no Stream(gpu, N)' SIGABRT;
+        # 同时清掉未量化 FP16 原始权重 cache (真机 RSS 4773MB → 493MB).
+        if hasattr(model, "parameters") and hasattr(mx, "eval"):
+            mx.eval(model.parameters())
+        _clear_mlx_cache(mx)
         logger.info(f"MLX 模型已量化: bits={quant_bits} group_size=64")
     eos_token_ids = _resolve_eos_token_ids(tokenizer)
     pad = getattr(tokenizer, "pad_token_id", None)

@@ -10,6 +10,8 @@ asr_backend="gguf" (默认) 时所有逻辑 no-op, 对既有 GGUF/Linux/FunASR �
 from __future__ import annotations
 
 import importlib.util
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Literal
 
 from pydantic import BaseModel, Field
@@ -25,6 +27,8 @@ _MLX_ENV_FIELDS = (
     ("mlx_quant_bits", "FUNASR_QWEN3_MLX_QUANT_BITS", int),
     ("mlx_batch_size", "FUNASR_QWEN3_MLX_BATCH_SIZE", int),
     ("mlx_chunk_sec", "FUNASR_QWEN3_MLX_CHUNK_SEC", float),
+    # Card A3: ort diarize 滑窗步长秒 (默认 1.0 零回归; 2.0 实测 diarize 2.1x)
+    ("diarize_step_sec", "FUNASR_QWEN3_DIARIZE_STEP_SEC", float),
 )
 
 # MLX 后端必需的 Python 依赖 (find_spec 探测, 不真 import)
@@ -44,8 +48,52 @@ class Qwen3MlxConfigMixin(BaseModel):
     mlx_quant_bits: Literal[0, 4, 8] = 4
     mlx_batch_size: int = Field(default=16, ge=1)
     mlx_chunk_sec: float = Field(default=30.0, gt=0)
+    # diarize 滑窗步长秒 (转 step_samples = round(sec * 16000)); 仅 ort backend 生效,
+    # 纳入缓存配方 (非 1.0 → +run: 隔离)。默认 1.0 与历史行为一致。
+    diarize_step_sec: float = Field(default=1.0, gt=0)
 
     model_config = {"protected_namespaces": ()}
+
+
+class MlxThreadExecutor:
+    """MLX 专用单线程执行器 — 引擎生命周期钉死在同一线程 (Card A3 P1 修复)."""
+
+    def __init__(self) -> None:
+        self._executor = None
+        # Gate R1: 惰性创建与关闭摘取共用一把锁, 防并发首次访问建出两个线程池
+        self._lock = threading.Lock()
+
+    @property
+    def executor(self):
+        """惰性单线程执行器 (thread_name_prefix 供线程转储排查识别).
+
+        锁内检查并创建, 并发首次访问只建一个池 (单线程 Metal Stream 亲和前提).
+        """
+        with self._lock:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="qwen3-mlx"
+                )
+            return self._executor
+
+    def run_and_close(self, cleanup_fn) -> None:
+        """在执行器线程上同步跑 cleanup_fn 并释放线程池 (幂等, 不泄漏线程).
+
+        锁内原子摘取 (与并发首次访问互斥; 摘取后 executor 属性不再发池),
+        锁外执行 cleanup_fn — 不持锁跑用户回调防死锁。执行器未创建时直接
+        调 cleanup_fn (无 Metal stream 亲和需求); cleanup_fn 异常经
+        fut.result() 原样向上传播, finally 保证 shutdown(wait=False) 无条件执行。
+        """
+        with self._lock:
+            ex, self._executor = self._executor, None
+        try:
+            if ex is not None and callable(cleanup_fn):
+                ex.submit(cleanup_fn).result()
+            elif callable(cleanup_fn):
+                cleanup_fn()
+        finally:
+            if ex is not None:
+                ex.shutdown(wait=False)
 
 
 def apply_qwen3_mlx_env_overrides(qwen3_dict: Dict[str, Any], override_fn) -> None:
