@@ -10,6 +10,7 @@ asr_backend="gguf" (默认) 时所有逻辑 no-op, 对既有 GGUF/Linux/FunASR �
 from __future__ import annotations
 
 import importlib.util
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Literal
 
@@ -59,32 +60,40 @@ class MlxThreadExecutor:
 
     def __init__(self) -> None:
         self._executor = None
+        # Gate R1: 惰性创建与关闭摘取共用一把锁, 防并发首次访问建出两个线程池
+        self._lock = threading.Lock()
 
     @property
     def executor(self):
-        """惰性单线程执行器 (thread_name_prefix 供线程转储排查识别)."""
-        if self._executor is None:
-            self._executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="qwen3-mlx"
-            )
-        return self._executor
+        """惰性单线程执行器 (thread_name_prefix 供线程转储排查识别).
+
+        锁内检查并创建, 并发首次访问只建一个池 (单线程 Metal Stream 亲和前提).
+        """
+        with self._lock:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="qwen3-mlx"
+                )
+            return self._executor
 
     def run_and_close(self, cleanup_fn) -> None:
         """在执行器线程上同步跑 cleanup_fn 并释放线程池 (幂等, 不泄漏线程).
 
-        执行器未创建时直接调 cleanup_fn (无 Metal stream 亲和需求);
-        cleanup_fn 异常经 fut.result() 原样向上传播, finally 保证
-        shutdown(wait=False) + 置空无条件执行。
+        锁内原子摘取 (与并发首次访问互斥; 摘取后 executor 属性不再发池),
+        锁外执行 cleanup_fn — 不持锁跑用户回调防死锁。执行器未创建时直接
+        调 cleanup_fn (无 Metal stream 亲和需求); cleanup_fn 异常经
+        fut.result() 原样向上传播, finally 保证 shutdown(wait=False) 无条件执行。
         """
+        with self._lock:
+            ex, self._executor = self._executor, None
         try:
-            if self._executor is not None and callable(cleanup_fn):
-                self._executor.submit(cleanup_fn).result()
+            if ex is not None and callable(cleanup_fn):
+                ex.submit(cleanup_fn).result()
             elif callable(cleanup_fn):
                 cleanup_fn()
         finally:
-            if self._executor is not None:
-                self._executor.shutdown(wait=False)
-                self._executor = None
+            if ex is not None:
+                ex.shutdown(wait=False)
 
 
 def apply_qwen3_mlx_env_overrides(qwen3_dict: Dict[str, Any], override_fn) -> None:
