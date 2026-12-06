@@ -161,6 +161,20 @@ def run_diarization_dispatched(
             min_duration_off=min_duration_off,
         )
 
+    if backend == "ort_cpu":
+        from src.core.qwen3.diarize_ort import run_diarization_ort_cpu
+
+        return run_diarization_ort_cpu(
+            audio_path,
+            segmentation_model=segmentation_model,
+            embedding_model=embedding_model,
+            num_speakers=num_speakers,
+            cluster_threshold=cluster_threshold,
+            min_duration_on=min_duration_on,
+            min_duration_off=min_duration_off,
+            num_threads=num_threads,
+        )
+
     # default: sherpa-onnx
     return run_diarization(
         audio_path,

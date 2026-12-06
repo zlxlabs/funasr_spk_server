@@ -19,6 +19,8 @@ sherpa 的正确做法: 每 chunk 独立 argmax, embedding 按 (chunk, local_spe
 """
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -642,3 +644,251 @@ def test_compute_titanet_log_mel_filterbank_cache_keyed_by_params(monkeypatch):
     assert mel_calls == [(80, 512), (64, 512)], (
         f"同参数不应重复构造 filterbank, 实际构造序列 {mel_calls}"
     )
+
+
+# ==================== ort_cpu backend / session cache key (Card A1) ====================
+
+
+def test_extract_titanet_embeddings_ordered_with_threadpool_keeps_order():
+    """max_workers>1: ThreadPoolExecutor 并发提取后结果顺序与 candidates 严格一致,
+    NaN 段剔除语义不变 (Card A1 验收 2: 严格保持原 pairs 顺序且跳过 NaN/短段)."""
+    import src.core.qwen3.diarize_ort as diarize_ort
+
+    audio = np.arange(1000, dtype=np.float32)
+    pairs = [(0, 0), (0, 1), (1, 0), (1, 1)]
+    sample_ranges = [
+        [(0, 400)],
+        [(0, 300)],
+        [(0, 200)],  # < min_samples=250 → 跳过
+        [(0, 500)],
+    ]
+
+    def fake_embedding(seg_audio, _sess, **_kwargs):
+        emb = np.full(192, float(seg_audio.shape[0]), dtype=np.float32)
+        if seg_audio.shape[0] == 500:
+            emb[0] = np.nan  # 模拟 NaN embedding 段
+        return emb
+
+    with patch.object(diarize_ort, "compute_titanet_embedding", side_effect=fake_embedding):
+        embeddings, valid_pairs = diarize_ort._extract_titanet_embeddings_ordered(
+            audio, pairs, sample_ranges, MagicMock(), min_samples=250,
+            num_audio_samples=1000, max_workers=4,
+        )
+
+    # 顺序: (0,0)=400, (0,1)=300, (1,1)=500-NaN 被剔 → 只剩前两个
+    assert valid_pairs == [(0, 0), (0, 1)]
+    assert [int(e[0]) for e in embeddings] == [400, 300]
+
+
+class TestOrtSessionCacheKey:
+    """session cache key = (model_path, providers_tuple, intra, inter) (Card A1 验收)."""
+
+    def setup_method(self):
+        from src.core.qwen3.diarize_ort import reset_session_cache
+
+        reset_session_cache()
+
+    def test_same_key_reuses_session_different_key_rebuilds(self, monkeypatch):
+        import onnxruntime
+
+        import src.core.qwen3.diarize_ort as diarize_ort
+
+        constructed = []
+        fake_sess = MagicMock()
+
+        def fake_init(model_path, sess_options=None, providers=None):
+            constructed.append((model_path, tuple(providers), sess_options))
+            return fake_sess
+
+        monkeypatch.setattr(onnxruntime, "InferenceSession", fake_init)
+
+        s1 = diarize_ort._get_pyannote_session(
+            "/m.onnx", providers=["CPUExecutionProvider"], intra_threads=4
+        )
+        s2 = diarize_ort._get_pyannote_session(
+            "/m.onnx", providers=["CPUExecutionProvider"], intra_threads=4
+        )
+        s3 = diarize_ort._get_pyannote_session(
+            "/m.onnx", providers=["CPUExecutionProvider"], intra_threads=1
+        )
+        s4 = diarize_ort._get_titanet_session(
+            "/m.onnx", providers=["CPUExecutionProvider"], intra_threads=1, inter_threads=1
+        )
+        assert s1 is s2, "同 key session 应复用不重建"
+        assert len(constructed) == 3, f"异 key 应重建, 实际构造 {constructed}"
+        assert s3 is not None and s4 is not None
+        # key 含 providers / intra / inter
+        assert constructed[0][1] == ("CPUExecutionProvider",)
+        assert constructed[0][2].intra_op_num_threads == 4
+
+    def test_default_threads_leave_session_options_unset(self, monkeypatch):
+        """intra=inter=0 (ort_cuda 默认路径) → 不设 SessionOptions, ORT 默认线程行为不变."""
+        import onnxruntime
+
+        import src.core.qwen3.diarize_ort as diarize_ort
+
+        captured = {}
+
+        def fake_init(model_path, sess_options=None, providers=None):
+            captured["opts"] = sess_options
+            return MagicMock()
+
+        monkeypatch.setattr(onnxruntime, "InferenceSession", fake_init)
+        diarize_ort._get_pyannote_session("/m.onnx")
+        assert captured["opts"] is None
+
+
+def _install_fake_ort_factory(monkeypatch, seg_mock_box: dict, emb_mock_box: dict):
+    """替身 onnxruntime.InferenceSession: 按 model_path 返回 pyannote / TitaNet mock,
+    并记录构造实参 (providers / sess_options)."""
+    import onnxruntime
+
+    from tests.unit.test_diarize_ort_backend import (
+        _make_fake_pyannote_session,
+        _make_fake_titanet_session,
+    )
+
+    constructed = []
+    emb_vec = np.ones(192, dtype=np.float32)
+
+    def fake_init(model_path, sess_options=None, providers=None):
+        constructed.append(
+            {"model": model_path, "providers": list(providers or []), "opts": sess_options}
+        )
+        if model_path.endswith("seg.onnx"):
+            sess = _make_fake_pyannote_session(class_idx=1)
+            seg_mock_box["sess"] = sess
+        else:
+            sess = _make_fake_titanet_session(emb_vec)
+            emb_mock_box["sess"] = sess
+        return sess
+
+    monkeypatch.setattr(onnxruntime, "InferenceSession", fake_init)
+    return constructed
+
+
+class TestRunDiarizationOrtCpu:
+    """run_diarization_ort_cpu: 显式 CPU provider + pyannote intra=num_threads +
+    TitaNet intra=1/inter=1 线程池并发 (Card A1 验收 2)."""
+
+    def test_cpu_backend_config_and_two_speaker_result(self, tmp_path, monkeypatch):
+        audio_path = _write_20s_two_tone_wav(tmp_path)
+        seg_box: dict = {}
+        emb_box: dict = {}
+        constructed = _install_fake_ort_factory(monkeypatch, seg_box, emb_box)
+
+        e1 = np.zeros(192, dtype=np.float32)
+        e1[0] = 1.0
+        e2 = np.zeros(192, dtype=np.float32)
+        e2[1] = 1.0
+
+        def sign_based_embedding(seg_audio, _sess, **_kwargs):
+            # 按音频 DC 符号区分说话人 (与槽位置换回归测试同一套 fake 语义)
+            return e1 if float(np.mean(seg_audio)) > 0 else e2
+
+        executor_kwargs = []
+
+        def recording_executor(*args, **kwargs):
+            executor_kwargs.append(kwargs.get("max_workers", args[0] if args else None))
+            return ThreadPoolExecutor(*args, **kwargs)
+
+        import src.core.qwen3.diarize_ort as diarize_ort
+
+        diarize_ort.reset_session_cache()
+        with patch.object(
+            diarize_ort, "ThreadPoolExecutor", side_effect=recording_executor
+        ), patch.object(
+            diarize_ort, "compute_titanet_embedding", side_effect=sign_based_embedding
+        ):
+            turns = diarize_ort.run_diarization_ort_cpu(
+                audio_path,
+                segmentation_model="/fake/seg.onnx",
+                embedding_model="/fake/emb.onnx",
+                num_threads=3,
+            )
+
+        assert len(turns) >= 1
+        assert len({t["speaker"] for t in turns}) == 2, "双说话人语义不得因并发丢失"
+        # 构造实参: 显式 CPU provider; pyannote intra=3; TitaNet intra=1/inter=1
+        assert all(c["providers"] == ["CPUExecutionProvider"] for c in constructed)
+        seg_opts = next(c["opts"] for c in constructed if c["model"].endswith("seg.onnx"))
+        emb_opts = next(c["opts"] for c in constructed if c["model"].endswith("emb.onnx"))
+        assert seg_opts.intra_op_num_threads == 3
+        assert emb_opts.intra_op_num_threads == 1
+        assert emb_opts.inter_op_num_threads == 1
+        # TitaNet 走 ThreadPoolExecutor(max_workers=3)
+        assert executor_kwargs and executor_kwargs[0] == 3
+
+    @pytest.mark.parametrize("cpu_count,expected", [(64, 8), (2, 2)])
+    def test_num_threads_fallback_caps_at_8(self, tmp_path, monkeypatch, cpu_count, expected):
+        """num_threads<=0 → 回落 min(os.cpu_count() or 4, 8) (Card A1 假设)."""
+        seg_box: dict = {}
+        emb_box: dict = {}
+        constructed = _install_fake_ort_factory(monkeypatch, seg_box, emb_box)
+        monkeypatch.setattr(os, "cpu_count", lambda: cpu_count)
+
+        import src.core.qwen3.diarize_ort as diarize_ort
+
+        diarize_ort.reset_session_cache()
+        audio_path = tmp_path / "tiny.wav"
+        sf_write_tiny_16k(str(audio_path))
+
+        diarize_ort.run_diarization_ort_cpu(
+            str(audio_path),
+            segmentation_model="/fake/seg.onnx",
+            embedding_model="/fake/emb.onnx",
+            num_threads=0,
+        )
+        seg_opts = next(c["opts"] for c in constructed if c["model"].endswith("seg.onnx"))
+        assert seg_opts.intra_op_num_threads == expected
+
+
+def sf_write_tiny_16k(path: str) -> None:
+    """写 5s 16k 测试 wav (单 chunk 特例路径, 不触发 embedding)."""
+    import soundfile as sf
+
+    sf.write(path, np.zeros(16000 * 5, dtype=np.float32), 16000)
+
+
+# ==================== dispatch ort_cpu 路由 (Card A1) ====================
+
+
+def test_dispatch_explicit_backend_ort_cpu_routes_to_ort_cpu():
+    from src.core.qwen3 import diarize as diarize_mod
+
+    with patch.object(diarize_mod, "run_diarization") as sherpa_mock, patch(
+        "src.core.qwen3.diarize_ort.run_diarization_ort_cpu",
+        return_value=[{"start": 0.0, "end": 1.0, "speaker": 0}],
+    ) as cpu_mock, patch(
+        "src.core.qwen3.diarize_ort.run_diarization_ort_cuda"
+    ) as cuda_mock:
+        result = diarize_mod.run_diarization_dispatched(
+            "/fake.wav",
+            segmentation_model="/seg.onnx",
+            embedding_model="/emb.onnx",
+            backend="ort_cpu",
+            num_threads=4,
+        )
+    sherpa_mock.assert_not_called()
+    cuda_mock.assert_not_called()
+    cpu_mock.assert_called_once()
+    assert result[0]["speaker"] == 0
+
+
+def test_dispatch_env_override_ort_cpu_routes_to_ort_cpu(monkeypatch):
+    """FUNASR_QWEN3_DIARIZE_BACKEND=ort_cpu 强制走 ort_cpu backend (Mac 提速启用方式)."""
+    monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "ort_cpu")
+    from src.core.qwen3 import diarize as diarize_mod
+
+    with patch.object(diarize_mod, "run_diarization") as sherpa_mock, patch(
+        "src.core.qwen3.diarize_ort.run_diarization_ort_cpu",
+        return_value=[{"start": 0.0, "end": 1.0, "speaker": 0}],
+    ) as cpu_mock:
+        result = diarize_mod.run_diarization_dispatched(
+            "/fake.wav",
+            segmentation_model="/seg.onnx",
+            embedding_model="/emb.onnx",
+        )
+    sherpa_mock.assert_not_called()
+    cpu_mock.assert_called_once()
+    assert result[0]["speaker"] == 0

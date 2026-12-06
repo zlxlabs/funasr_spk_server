@@ -17,15 +17,15 @@ sherpa-onnx CUDA build 的 C++ wrapper 跟 llama.cpp CUDA 撞 segfault (见 docs
 """
 from __future__ import annotations
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 from typing import Iterator, Optional, Tuple
 
 import numpy as np
 
-# 延迟 import: librosa/scipy 只在 mel 计算时用, 不污染 module import 路径
-
-# hann 窗 / mel filterbank 按参数元组缓存 — TitaNet 热路径逐段调用,
-# 重复构造 scipy/librosa filterbank 纯浪费; 缓存返回同一 ndarray, bitwise 一致
+# 延迟 import: librosa/scipy 只在 mel 计算时用, 不污染 module import 路径。
+# hann 窗 / mel filterbank 按参数元组缓存 — TitaNet 热路径逐段调用, 重复构造
+# scipy/librosa filterbank 纯浪费; 缓存返回同一 ndarray, bitwise 一致
 _HANN_WINDOW_CACHE: dict[tuple, np.ndarray] = {}
 _MEL_FILTERBANK_CACHE: dict[tuple, np.ndarray] = {}
 
@@ -34,18 +34,14 @@ def _scipy_hann_window(size: int) -> np.ndarray:
     key = ("hann", int(size))
     if key not in _HANN_WINDOW_CACHE:
         from scipy.signal.windows import hann as _hann
-
         _HANN_WINDOW_CACHE[key] = _hann(size, sym=False).astype(np.float32)
     return _HANN_WINDOW_CACHE[key]
 
 
-def _librosa_mel_filterbank(
-    sr: int, n_fft: int, n_mels: int, fmin: float, fmax: float
-) -> np.ndarray:
+def _librosa_mel_filterbank(sr: int, n_fft: int, n_mels: int, fmin: float, fmax: float) -> np.ndarray:
     key = ("mel", int(sr), int(n_fft), int(n_mels), float(fmin), float(fmax))
     if key not in _MEL_FILTERBANK_CACHE:
         import librosa
-
         _MEL_FILTERBANK_CACHE[key] = librosa.filters.mel(
             sr=sr, n_fft=n_fft, n_mels=n_mels, fmin=fmin, fmax=fmax
         ).astype(np.float32)
@@ -117,9 +113,7 @@ def _powerset_to_multilabel(
 
 
 def run_segmentation_chunks(
-    audio: np.ndarray,
-    ort_session,
-    input_name: Optional[str] = None,
+    audio: np.ndarray, ort_session, input_name: Optional[str] = None,
     chunk_samples: int = PYANNOTE_CHUNK_SAMPLES,
     step_samples: int = PYANNOTE_STEP_SAMPLES,
     batch_size: int = 16,
@@ -132,20 +126,17 @@ def run_segmentation_chunks(
     batch_size>1 时按批送入 (B, 1, chunk_samples), 尾批自然缩容; pyannote 逐帧
     独立, 批推理与逐条推理输出 bitwise 一致 (真机实测 max_abs_diff=0.0).
 
-    Returns:
-        (starts, labels): starts[i] 是 chunk i 的起始样点;
-        labels[i] 是 (chunk_frames, 3) int8 multi-label.
+    Returns: (starts, labels) — starts[i] 是 chunk i 起始样点, labels[i] 是
+    (chunk_frames, 3) int8 multi-label.
     """
     if input_name is None:
         input_name = ort_session.get_inputs()[0].name
-
     starts: list[int] = []
     labels: list[np.ndarray] = []
     batch: list[Tuple[int, np.ndarray]] = []
-    effective_batch = max(1, int(batch_size))
     for item in _iter_audio_chunks(audio, chunk_samples, step_samples):
         batch.append(item)
-        if len(batch) >= effective_batch:
+        if len(batch) >= max(1, int(batch_size)):
             _run_segmentation_batch(ort_session, input_name, batch, starts, labels)
             batch = []
     if batch:
@@ -153,20 +144,9 @@ def run_segmentation_chunks(
     return starts, labels
 
 
-def _run_segmentation_batch(
-    ort_session,
-    input_name: str,
-    batch: list[Tuple[int, np.ndarray]],
-    starts: list[int],
-    labels: list[np.ndarray],
-) -> None:
-    """一批 chunk 合成 (B, 1, chunk_samples) 跑一次 ORT, 按行拆回 (start, label).
-
-    拆分顺序严格按传入 batch 顺序, 保证批推理不改变 chunk 输出顺序.
-    """
-    x = np.stack([chunk for _start, chunk in batch]).reshape(
-        len(batch), 1, -1
-    ).astype(np.float32)
+def _run_segmentation_batch(ort_session, input_name: str, batch, starts, labels) -> None:
+    """一批 chunk 合成 (B, 1, chunk_samples) 跑一次 ORT, 按传入顺序拆回 (start, label)."""
+    x = np.stack([chunk for _start, chunk in batch]).reshape(len(batch), 1, -1).astype(np.float32)
     raw = ort_session.run(None, {input_name: x})[0]
     multi = _powerset_to_multilabel(raw)  # (B, frames, 3)
     for b in range(multi.shape[0]):
@@ -572,8 +552,8 @@ def fast_clustering(
 
 # ==================== ORT session cache ====================
 
-_PYANNOTE_SESSION_CACHE: dict[str, object] = {}
-_TITANET_SESSION_CACHE: dict[str, object] = {}
+_PYANNOTE_SESSION_CACHE: dict[tuple, object] = {}
+_TITANET_SESSION_CACHE: dict[tuple, object] = {}
 
 
 def _default_providers() -> list:
@@ -581,25 +561,43 @@ def _default_providers() -> list:
     return ["CUDAExecutionProvider", "CoreMLExecutionProvider", "CPUExecutionProvider"]
 
 
-def _get_pyannote_session(model_path: str, providers: Optional[list] = None):
-    """加载 / cache pyannote-seg ONNX session (按 model_path key)."""
-    if model_path in _PYANNOTE_SESSION_CACHE:
-        return _PYANNOTE_SESSION_CACHE[model_path]
+def _get_cached_ort_session(cache: dict, model_path: str, providers: Optional[list],
+                            intra_threads: int = 0, inter_threads: int = 0):
+    """按 (model_path, providers, intra, inter) key 加载 / cache ORT session.
+
+    intra/inter = 0 表示不设 SessionOptions (ORT 默认线程行为); >0 时显式设置 —
+    ort_cpu backend 用它表达 pyannote intra=num_threads / TitaNet 单段 intra=1.
+    """
+    key = (model_path, tuple(providers) if providers else tuple(_default_providers()),
+           int(intra_threads), int(inter_threads))
+    if key in cache:
+        return cache[key]
     import onnxruntime as ort
 
-    sess = ort.InferenceSession(model_path, providers=providers or _default_providers())
-    _PYANNOTE_SESSION_CACHE[model_path] = sess
+    opts = None
+    if intra_threads > 0 or inter_threads > 0:
+        opts = ort.SessionOptions()
+        if intra_threads > 0:
+            opts.intra_op_num_threads = intra_threads
+        if inter_threads > 0:
+            opts.inter_op_num_threads = inter_threads
+    sess = ort.InferenceSession(model_path, sess_options=opts, providers=list(key[1]))
+    cache[key] = sess
     return sess
 
 
-def _get_titanet_session(model_path: str, providers: Optional[list] = None):
-    if model_path in _TITANET_SESSION_CACHE:
-        return _TITANET_SESSION_CACHE[model_path]
-    import onnxruntime as ort
+def _get_pyannote_session(model_path: str, providers: Optional[list] = None,
+                          intra_threads: int = 0, inter_threads: int = 0):
+    return _get_cached_ort_session(
+        _PYANNOTE_SESSION_CACHE, model_path, providers, intra_threads, inter_threads
+    )
 
-    sess = ort.InferenceSession(model_path, providers=providers or _default_providers())
-    _TITANET_SESSION_CACHE[model_path] = sess
-    return sess
+
+def _get_titanet_session(model_path: str, providers: Optional[list] = None,
+                         intra_threads: int = 0, inter_threads: int = 0):
+    return _get_cached_ort_session(
+        _TITANET_SESSION_CACHE, model_path, providers, intra_threads, inter_threads
+    )
 
 
 def reset_session_cache() -> None:
@@ -611,25 +609,21 @@ def reset_session_cache() -> None:
 
 
 def run_diarization_ort_cuda(
-    audio_path: str,
-    segmentation_model: str,
-    embedding_model: str,
-    num_speakers: Optional[int] = None,
-    cluster_threshold: float = 0.9,
-    min_duration_on: float = 0.3,
-    min_duration_off: float = 0.5,
-    providers: Optional[list] = None,
-    min_embedding_audio_sec: float = 0.3,
+    audio_path: str, segmentation_model: str, embedding_model: str,
+    num_speakers: Optional[int] = None, cluster_threshold: float = 0.9,
+    min_duration_on: float = 0.3, min_duration_off: float = 0.5,
+    providers: Optional[list] = None, min_embedding_audio_sec: float = 0.3,
     step_samples: int = PYANNOTE_STEP_SAMPLES,
+    pyannote_intra_threads: int = 0, titanet_embed_workers: int = 1,
 ) -> list[dict]:
     """ORT 直 wrap diarize 端到端 (sherpa pipeline 忠实移植).
 
     跟 src.core.qwen3.diarize.run_diarization (sherpa-onnx) 行为 parity, 输出 schema
     一致: [{"start": float, "end": float, "speaker": int}, ...]
-
-    Mac/Linux 通用 — providers 没传时按 CUDA → CoreML → CPU fallback. CUDA 平台
-    走 GPU, mac 上 CoreML/CPU 也能跑 (慢但功能正确), 给 dev 阶段 debug 方便.
-    step_samples 透传分段滑窗步长 (默认 16000 = 1s, 不改 sherpa 默认行为).
+    providers 没传时按 CUDA → CoreML → CPU fallback. step_samples 透传分段滑窗
+    步长 (默认 16000 = 1s, 不改 sherpa 默认行为). pyannote_intra_threads>0 给
+    pyannote session 设 intra_op_num_threads; titanet_embed_workers>1 时 TitaNet
+    切 intra=1/inter=1 单段 session + ThreadPoolExecutor 并发提取 (ort_cpu 路径).
     """
     # 复用 sherpa 的 audio loading 跟 fallback 链 (libsndfile + librosa)
     from src.core.qwen3.diarize import _load_audio_mono_16k
@@ -637,13 +631,17 @@ def run_diarization_ort_cuda(
     audio, _ = _load_audio_mono_16k(audio_path)
     n = int(audio.shape[0])
 
-    seg_sess = _get_pyannote_session(segmentation_model, providers=providers)
-    emb_sess = _get_titanet_session(embedding_model, providers=providers)
+    seg_sess = _get_pyannote_session(
+        segmentation_model, providers=providers, intra_threads=pyannote_intra_threads
+    )
+    titanet_intra = 1 if titanet_embed_workers > 1 else 0
+    emb_sess = _get_titanet_session(
+        embedding_model, providers=providers,
+        intra_threads=titanet_intra, inter_threads=titanet_intra,
+    )
 
     # 1. 批量分段 (每 chunk 独立 argmax — 不跨 chunk 平均)
-    _starts, chunk_labels = run_segmentation_chunks(
-        audio, seg_sess, step_samples=step_samples
-    )
+    _starts, chunk_labels = run_segmentation_chunks(audio, seg_sess, step_samples=step_samples)
     if not chunk_labels:
         return []
 
@@ -657,21 +655,17 @@ def run_diarization_ort_cuda(
         )
 
     # 2. 全局 per-frame 说话人数 (用原始 multi-label)
-    speakers_per_frame = compute_speakers_per_frame(
-        chunk_labels, window_shift=step_samples
-    )
+    speakers_per_frame = compute_speakers_per_frame(chunk_labels, window_shift=step_samples)
     if int(speakers_per_frame.max()) == 0:
         return []
 
-    # 3. per-(chunk, local_speaker) 提取 TitaNet embedding (串行, GPU session 不吃线程池)
-    sample_rate = 16000
-    min_samples = int(min_embedding_audio_sec * sample_rate)
-    pairs, sample_ranges = get_chunk_speaker_sample_indexes(
-        chunk_labels, window_shift=step_samples
-    )
+    # 3. per-(chunk, local_speaker) 提取 TitaNet embedding
+    min_samples = int(min_embedding_audio_sec * 16000)
+    pairs, sample_ranges = get_chunk_speaker_sample_indexes(chunk_labels, window_shift=step_samples)
 
     embeddings, valid_pairs = _extract_titanet_embeddings_ordered(
-        audio, pairs, sample_ranges, emb_sess, min_samples, n
+        audio, pairs, sample_ranges, emb_sess, min_samples, n,
+        max_workers=titanet_embed_workers,
     )
 
     if not embeddings:
@@ -682,21 +676,13 @@ def run_diarization_ort_cuda(
     emb_matrix = np.stack(embeddings).astype(np.float32)
     if num_speakers is not None and num_speakers <= 0:
         num_speakers = None
-    cluster_labels = fast_clustering(
-        emb_matrix,
-        num_clusters=num_speakers,
-        threshold=cluster_threshold,
-    )
+    cluster_labels = fast_clustering(emb_matrix, num_clusters=num_speakers, threshold=cluster_threshold)
     num_clusters = int(cluster_labels.max()) + 1
-    pair_to_cluster = {
-        pair: int(c) for pair, c in zip(valid_pairs, cluster_labels)
-    }
+    pair_to_cluster = {pair: int(c) for pair, c in zip(valid_pairs, cluster_labels)}
 
     # 5. cluster 重标 chunk 帧 → 全局网格 top-k → 段重建
     relabeled = relabel_chunks(chunk_labels, pair_to_cluster, num_clusters)
-    count = compute_speaker_count_grid(
-        relabeled, num_samples=n, window_shift=step_samples
-    )
+    count = compute_speaker_count_grid(relabeled, num_samples=n, window_shift=step_samples)
     final = finalize_labels(count, speakers_per_frame)
     return labels_to_turns(
         final,
@@ -706,31 +692,20 @@ def run_diarization_ort_cuda(
 
 
 def _extract_titanet_embeddings_ordered(
-    audio: np.ndarray,
-    pairs: list[Tuple[int, int]],
-    sample_ranges: list[list[Tuple[int, int]]],
-    emb_sess,
-    min_samples: int,
-    num_audio_samples: int,
-    max_workers: int = 1,
+    audio: np.ndarray, pairs: list[Tuple[int, int]],
+    sample_ranges: list[list[Tuple[int, int]]], emb_sess,
+    min_samples: int, num_audio_samples: int, max_workers: int = 1,
 ) -> Tuple[list[np.ndarray], list[Tuple[int, int]]]:
-    """按原 pairs 顺序提取有效 TitaNet embedding (NaN / 过短段语义不变).
+    """按原 pairs 顺序提取有效 TitaNet embedding (空段/过短/NaN 剔除语义不变).
 
-    max_workers>1 时用 ThreadPoolExecutor 并发跑单段推理 (ORT run 释放 GIL,
-    CPU backend 下 intra_op_num_threads=1 的 session 配多 worker 实测快 3.18x);
-    pool.map 保序, 结果顺序与 pairs 一致, 有效段过滤 (空段 / <min_samples /
-    NaN embedding) 与串行路径完全一致.
-
-    ⚠️ 禁止变长零填充 batching — 变长段 pad 后 TitaNet embedding 漂移
-    (真机实测 cos=0.981), 必须逐段原样推理.
+    max_workers>1 时 ThreadPoolExecutor 并发跑单段推理 (ORT run 释放 GIL; CPU 下
+    intra=1 单段 session 多 worker 实测快 3.18x), pool.map 保序。
+    ⚠️ 禁止变长零填充 batching — 变长段 pad 后 embedding 漂移 (真机 cos=0.981)。
     """
     candidates: list[Tuple[Tuple[int, int], np.ndarray]] = []
     for pair, segs in zip(pairs, sample_ranges):
-        pieces = [
-            audio[a : min(b, num_audio_samples)]
-            for a, b in segs
-            if min(b, num_audio_samples) > a
-        ]
+        pieces = [audio[a : min(b, num_audio_samples)]
+                  for a, b in segs if min(b, num_audio_samples) > a]
         if not pieces:
             continue
         seg_audio = np.concatenate(pieces)
@@ -756,3 +731,29 @@ def _extract_titanet_embeddings_ordered(
         embeddings.append(emb)
         valid_pairs.append(pair)
     return embeddings, valid_pairs
+
+
+def run_diarization_ort_cpu(
+    audio_path: str, segmentation_model: str, embedding_model: str,
+    num_speakers: Optional[int] = None, cluster_threshold: float = 0.9,
+    min_duration_on: float = 0.3, min_duration_off: float = 0.5,
+    num_threads: int = 0, min_embedding_audio_sec: float = 0.3,
+    step_samples: int = PYANNOTE_STEP_SAMPLES,
+) -> list[dict]:
+    """ort_cpu diarize backend — 显式 CPUExecutionProvider (Mac M1 Max 提速主路径).
+
+    pyannote 批推理 (b=16) + intra_op_num_threads=num_threads; TitaNet intra=1/
+    inter=1 单段 session + ThreadPoolExecutor(max_workers=num_threads) 并发提取
+    (真机实测 3.18x 零漂移; 变长零填充 batching 会漂移 cos=0.981, 禁用).
+    num_threads 未传或 <=0 回落 min(os.cpu_count() or 4, 8).
+    """
+    threads = int(num_threads) if num_threads and num_threads > 0 else min(os.cpu_count() or 4, 8)
+    return run_diarization_ort_cuda(
+        audio_path, segmentation_model, embedding_model,
+        num_speakers=num_speakers, cluster_threshold=cluster_threshold,
+        min_duration_on=min_duration_on, min_duration_off=min_duration_off,
+        providers=["CPUExecutionProvider"],
+        min_embedding_audio_sec=min_embedding_audio_sec,
+        step_samples=step_samples,
+        pyannote_intra_threads=threads, titanet_embed_workers=threads,
+    )
