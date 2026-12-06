@@ -2,6 +2,7 @@
 FunASR工作进程 - 支持pickle序列化处理大型结果
 集成设备管理器，支持 MPS 加速
 """
+import gc
 import os
 import sys
 import json
@@ -29,6 +30,7 @@ from funasr import AutoModel
 # 导入设备管理器和全局配置
 from src.core.device_manager import DeviceManager
 from src.core.config import config as global_config
+from src.core.funasr_perf_config import get_current_process_rss_mb, should_worker_reuse
 from src.core.atomic_result_publish import publish_json_result, publish_pickle_result
 from src.core.atomic_result_publish import publish_text_marker
 
@@ -91,15 +93,35 @@ def initialize_model(device: str):
     return model
 
 
+def warmup_model(model) -> bool:
+    """执行 1 秒静音预热以提前编译 MPS/加速设备着色器，异常只告警不阻断就绪。"""
+    start = time.time()
+    try:
+        import numpy as np
+        silence = np.zeros(16000, dtype=np.float32)
+        model.generate(input=silence, batch_size_s=300)
+        release_accelerator_memory(tag=f"Worker-{os.getpid()}-warmup", log_fn=print)
+        print(f"[Worker-{os.getpid()}] 模型预热完成，耗时: {time.time() - start:.2f}s")
+        return True
+    except Exception as exc:
+        print(
+            f"[Worker-{os.getpid()}] FUNASR-WORKER-WARMUP-FAILED: "
+            f"模型预热失败（不阻断就绪）: {exc!r}"
+        )
+        return False
+
+
 def process_task(
     worker_id: int,
     model,
     task_file: str,
     task_dir: str,
-) -> None:
-    """处理单个任务并在结束后退出"""
+    tasks_completed_after: int = 1,
+) -> bool:
+    """处理单个任务，按热池与 RSS 策略返回是否可继续复用。"""
     result = None
     result_data = None
+    will_reuse = False
 
     # 读取任务
     with open(task_file, 'r', encoding='utf-8') as f:
@@ -166,11 +188,27 @@ def process_task(
                     print(f"  - 首个元素键: {list(result[0].keys())}")
 
         # 保存结果
+        max_rss_mb = global_config.funasr.worker_max_rss_mb
+        rss_mb = get_current_process_rss_mb() if max_rss_mb > 0 else None
+        will_reuse, reuse_reason = should_worker_reuse(
+            success=True,
+            tasks_completed=tasks_completed_after,
+            max_tasks=global_config.funasr.worker_max_tasks,
+            max_rss_mb=max_rss_mb,
+            rss_mb=rss_mb,
+        )
+        if reuse_reason == "rss_limit_exceeded":
+            print(
+                f"[Worker-{os.getpid()}] FUNASR-WORKER-RSS-RECYCLE: "
+                f"rss_mb={rss_mb:.1f} >= limit={max_rss_mb}, 任务完成后将退出回收"
+            )
+
         result_data = {
             'task_id': task_id,
             'success': True,
             'result': result,
-            'worker_pid': os.getpid()
+            'worker_pid': os.getpid(),
+            'worker_reusable': will_reuse,
         }
 
         print(f"[Worker-{os.getpid()}] [诊断] 保存结果到: {os.path.basename(result_file)}")
@@ -208,6 +246,7 @@ def process_task(
                 print(f"  - MPS 测试张量创建: 失败 - {mps_e}")
 
         # 保存错误结果
+        will_reuse = False
         error_data = {
             'task_id': task_id,
             'success': False,
@@ -215,7 +254,8 @@ def process_task(
             'traceback': traceback_str,
             'worker_pid': os.getpid(),
             'audio_path': original_audio_path,
-            'file_size': local_audio_path.stat().st_size if local_audio_path.exists() else 0
+            'file_size': local_audio_path.stat().st_size if local_audio_path.exists() else 0,
+            'worker_reusable': False,
         }
 
         if use_pickle:
@@ -230,6 +270,7 @@ def process_task(
         # 显式移除可能仍在引用的重对象，辅助 GC
         result = None
         result_data = None
+        gc.collect()
 
         # 删除任务文件（表示任务已处理）
         try:
@@ -242,6 +283,8 @@ def process_task(
                 local_audio_path.unlink()
         except Exception as cleanup_error:
             print(f"[Worker-{os.getpid()}] [诊断] 删除本地音频副本失败: {cleanup_error}")
+
+    return will_reuse
 
 
 def worker_loop(worker_id: int, task_dir: str):
@@ -271,16 +314,19 @@ def worker_loop(worker_id: int, task_dir: str):
     device = setup_device()
     print(f"[Worker-{worker_id}] [诊断] 设备配置完成: {device}")
 
-    is_mps_device = str(device).lower().startswith("mps")
-    if is_mps_device:
-        print(f"[Worker-{worker_id}] [诊断] MPS 模式下任务完成后将自动退出以触发进程重启")
-    else:
-        print(f"[Worker-{worker_id}] [诊断] CPU 模式任务完成后同样将自动退出以触发进程重启")
+    print(
+        f"[Worker-{worker_id}] [诊断] 复用策略 ({device}): "
+        f"max_tasks={global_config.funasr.worker_max_tasks}, "
+        f"max_rss_mb={global_config.funasr.worker_max_rss_mb}, "
+        f"warmup={global_config.funasr.worker_warmup_enabled}"
+    )
 
     # 初始化模型
     print(f"[Worker-{worker_id}] [诊断] 开始模型初始化...")
     model = initialize_model(device)
     print(f"[Worker-{worker_id}] [诊断] 模型初始化完成")
+    if global_config.funasr.worker_warmup_enabled:
+        warmup_model(model)
 
     # 创建就绪标记文件
     ready_file = os.path.join(task_dir, f"worker_{worker_id}.ready")
@@ -290,6 +336,7 @@ def worker_loop(worker_id: int, task_dir: str):
     
     # 监听任务
     restart_requested = False
+    tasks_completed = 0
     while True:
         try:
             # 检查停止信号
@@ -305,18 +352,23 @@ def worker_loop(worker_id: int, task_dir: str):
             
             # 查找分配给此工作进程的任务
             task_pattern = f"worker_{worker_id}_*.task"
-            task_files = list(Path(task_dir).glob(task_pattern))
+            task_files = sorted(Path(task_dir).glob(task_pattern))
             
             if task_files:
                 # 处理第一个任务
                 task_file = str(task_files[0])
-                process_task(
+                tasks_completed += 1
+                reusable = process_task(
                     worker_id,
                     model,
                     task_file,
                     task_dir,
+                    tasks_completed_after=tasks_completed,
                 )
-                print(f"[Worker-{worker_id}] [诊断] 单个任务处理完成，准备退出以释放资源")
+                if reusable:
+                    print(f"[Worker-{worker_id}] [热池] 已完成 {tasks_completed} 个任务，保持热驻留")
+                    continue
+                print(f"[Worker-{worker_id}] [诊断] 达到回收条件（已完成 {tasks_completed} 个任务），准备退出以释放资源")
                 try:
                     os.remove(ready_file)
                 except:
