@@ -50,6 +50,11 @@ class ASRResult:
     rtf: float               # elapsed / duration
     peak_rss_mb: float       # 进程峰值 RSS (MB)
     rss_delta_mb: float      # ASR 调用引入的 RSS 增量 (MB)
+    # ---- Card A2: MLX 后端可选元数据 (带默认值, 既有位置构造 100% 兼容) ----
+    backend: str = "gguf"           # 产出本结果的 ASR 后端 (gguf / mlx)
+    model_id: Optional[str] = None          # MLX: HF model id; gguf: None
+    model_revision: Optional[str] = None    # MLX: HF snapshots/<rev> 目录名; gguf: None
+    metadata: Optional[dict] = None         # 阶段耗时 / 分批 / finish 等诊断元数据
 
 
 _DEFAULT_BACKEND_ONNX_FN = "qwen3_asr_encoder_backend.onnx"
