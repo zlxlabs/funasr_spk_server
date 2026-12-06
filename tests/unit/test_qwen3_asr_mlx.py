@@ -104,7 +104,10 @@ class TestBuildLeftPaddedPrefillInputs:
         _, pos, _ = build_left_padded_prefill_inputs([5, 2])
         np.testing.assert_array_equal(pos[0, 0], [0, 1, 2, 3, 4])
         np.testing.assert_array_equal(pos[1, 0], [0, 0, 0, 0, 1])  # 3 个 pad + 0..1
-        assert (pos[0] == pos[1]).all() or True  # 3 空间维一致性单查一维即可
+        # 3 个 mRoPE 空间维必须逐槽位一致 (轴序 (B, 3, L)); 比槽 0 vs 槽 1 是比错轴
+        for i in range(pos.shape[0]):
+            np.testing.assert_array_equal(pos[i, 1], pos[i, 0])
+            np.testing.assert_array_equal(pos[i, 2], pos[i, 0])
 
     def test_pad_query_rows_attend_self_only(self):
         """左 pad query 行: 仅 k == q 放行 (0.0), 其余 -1e9 (FP16 防 NaN 不变量)."""
