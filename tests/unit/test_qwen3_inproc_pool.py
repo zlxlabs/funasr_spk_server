@@ -447,3 +447,80 @@ class TestPoolCleanup:
         assert pool._initialized is True
         assert len(pool._txs) == 2
         assert all(tx is not boom and tx is not second for tx in pool._txs)
+
+
+# ==================== Card A2: MLX 配置透传 + 内存遥测 ====================
+
+
+class TestDefaultFactoryMlxPassthrough:
+    def test_default_factory_passes_mlx_fields(self, monkeypatch):
+        """_default_transcriber_factory 必须透传 5 个 MLX 配置字段 (与单例工厂映射一致)."""
+        from src.core import qwen3_inproc_pool as mod
+        from src.core.config import config
+
+        captured = {}
+
+        class _FakeTx:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        # factory 函数内 from src.core.qwen3_transcriber import ..., 故 patch 源模块
+        import src.core.qwen3_transcriber as tx_mod
+
+        monkeypatch.setattr(tx_mod, "Qwen3DiarizeTranscriber", _FakeTx)
+        mod._default_transcriber_factory()
+        assert captured["asr_backend"] == config.qwen3.asr_backend == "gguf"
+        assert captured["mlx_model_id"] == "Qwen/Qwen3-ASR-1.7B"
+        assert captured["mlx_quant_bits"] == 4
+        assert captured["mlx_batch_size"] == 16
+        assert captured["mlx_chunk_sec"] == 30.0
+
+
+class TestMlxMemoryTelemetry:
+    @pytest.mark.asyncio
+    async def test_mlx_backend_logs_memory_telemetry(self, monkeypatch, tmp_path):
+        """asr_backend=mlx 的 tx 每次调度记一条内存遥测 (RSS + get_mlx_memory_stats)."""
+        from src.core import qwen3_inproc_pool as mod
+
+        messages: list[str] = []
+
+        class _SpyLogger:
+            def info(self, msg, *a, **k):
+                messages.append(str(msg))
+
+            def warning(self, *a, **k):
+                pass
+
+        monkeypatch.setattr(mod, "logger", _SpyLogger())
+        import src.core.qwen3.asr_mlx as asr_mlx_mod
+
+        monkeypatch.setattr(
+            asr_mlx_mod, "get_mlx_memory_stats",
+            lambda: {"active_mb": 1.0, "cache_mb": 2.0},
+        )
+        tx = _make_tx_mock()
+        tx.asr_backend = "mlx"
+        pool = mod.Qwen3InProcPool(pool_size=1, transcriber_factory=lambda: tx)
+        await pool.transcribe(audio_path=str(tmp_path / "a.wav"), task_id="t-tel")
+        assert any("mlx 内存遥测" in m for m in messages), messages
+        assert any("metal_active=1.0MB" in m for m in messages)
+
+    @pytest.mark.asyncio
+    async def test_gguf_backend_skips_telemetry(self, monkeypatch, tmp_path):
+        """gguf tx 零遥测开销 (零额外日志)."""
+        from src.core import qwen3_inproc_pool as mod
+
+        messages: list[str] = []
+
+        class _SpyLogger:
+            def info(self, msg, *a, **k):
+                messages.append(str(msg))
+
+            def warning(self, *a, **k):
+                pass
+
+        monkeypatch.setattr(mod, "logger", _SpyLogger())
+        tx = _make_tx_mock()  # 默认无 asr_backend 属性 → getattr 兜底 gguf
+        pool = mod.Qwen3InProcPool(pool_size=1, transcriber_factory=lambda: tx)
+        await pool.transcribe(audio_path=str(tmp_path / "a.wav"), task_id="t")
+        assert not any("内存遥测" in m for m in messages), messages

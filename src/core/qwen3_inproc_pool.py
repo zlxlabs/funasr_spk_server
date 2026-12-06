@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Callable, Optional
 
+import psutil
 from loguru import logger
 
 from src.core.qwen3.audio_prep import (
@@ -95,6 +96,18 @@ class Qwen3InProcPool:
 
         tx = await self._available.get()
         try:
+            # Card A2: MLX 后端每次调度记一条统一内存遥测 (RSS + Metal active/cache),
+            # 供统一内存增长排查; gguf 后端零额外开销.
+            if getattr(tx, "asr_backend", "gguf") == "mlx":
+                from src.core.qwen3.asr_mlx import get_mlx_memory_stats
+
+                stats = get_mlx_memory_stats()
+                rss_mb = psutil.Process().memory_info().rss / (1024 * 1024)
+                logger.info(
+                    f"[{task_id}] mlx 内存遥测: rss={rss_mb:.0f}MB "
+                    f"metal_active={stats.get('active_mb')}MB "
+                    f"metal_cache={stats.get('cache_mb')}MB"
+                )
             # 异步音频格式准备 (与 worker 的同步入口同语义, 不得绕过, 且不阻塞 loop):
             # 非支持格式转临时 .converted.wav 喂模型, 结果 file_name/file_hash 回填原始文件。
             async with async_prepare_qwen3_audio_input(audio_path) as prepared:
@@ -190,6 +203,10 @@ def _default_transcriber_factory():
         word_align_preflight_enabled=q.word_align_preflight_enabled,
         word_align_preflight_free_mib=q.word_align_preflight_free_mib,
         word_align_sidecar_enabled=q.word_align_sidecar_enabled,
+        # Card A2: MLX 批处理后端配置透传 (与 get_qwen3_transcriber 字段映射一致)
+        asr_backend=q.asr_backend,
+        mlx_model_id=q.mlx_model_id, mlx_quant_bits=q.mlx_quant_bits,
+        mlx_batch_size=q.mlx_batch_size, mlx_chunk_sec=q.mlx_chunk_sec,
     )
     tx.embedding_model = q.embedding_model
     return tx
