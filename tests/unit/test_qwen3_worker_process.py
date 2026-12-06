@@ -410,3 +410,76 @@ class TestRewriteFileName:
 
         # SRT dict 的 file_name 应改写
         assert data["result"]["file_name"] == "another.wav"
+
+
+# ==================== m4a 真实文件契约: hash 指向原始字节 + 临时 wav 清理 ====================
+
+
+class TestM4aRealFileContract:
+    """跨发布边界: 真实 .task JSON → .pkl 结果的 file_hash/file_name 契约 (Card A1).
+
+    audio_path 指向真实 m4a 文件: 转码后模型输入是 .converted.wav, 但结果
+    file_hash 必须指向原始上传字节 (缓存 key 依据), file_name 为原始名,
+    退出后无 .converted.wav 残留.
+    """
+
+    def test_m4a_real_file_hashes_original_and_cleans_temp(self, tmp_path, tmp_task_dir):
+        import hashlib
+
+        from src.core import qwen3_worker_process as wp
+
+        original = tmp_path / "upload_podcast.m4a"
+        original.write_bytes(b"PODCAST ORIGINAL BYTES")
+        original_md5 = hashlib.md5(original.read_bytes()).hexdigest()
+
+        task_file = tmp_task_dir / "worker_0_t-m4a-real.task"
+        task_file.write_text(json.dumps({
+            "task_id": "t-m4a-real",
+            "audio_path": str(original),
+            "source_audio_path": str(original),
+            "output_format": "json",
+        }), encoding="utf-8")
+
+        fake = MagicMock()
+
+        async def fake_transcribe(audio_path, task_id, progress_callback=None, output_format="json", options=None):
+            from src.models.schemas import TranscriptionResult, TranscriptionSegment
+            # 模拟 Qwen3DiarizeTranscriber: file_name/hash 取自实际喂入的路径
+            return (
+                TranscriptionResult(
+                    task_id=task_id,
+                    file_name=Path(audio_path).name,
+                    file_hash="converted-file-hash",
+                    duration=1.0,
+                    segments=[TranscriptionSegment(
+                        start_time=0.0, end_time=1.0, text="x", speaker="Speaker1"
+                    )],
+                    speakers=["Speaker1"],
+                    processing_time=0.01,
+                ),
+                {"engine": "qwen3"},
+            )
+
+        fake.transcribe = fake_transcribe
+
+        def fake_convert(inp, output_path=None):
+            Path(output_path).write_bytes(b"WAV DATA")
+            return output_path
+
+        with patch("src.utils.file_utils.convert_to_wav", side_effect=fake_convert):
+            wp.process_task(
+                worker_id=0, transcriber=fake,
+                task_file=str(task_file), task_dir=str(tmp_task_dir),
+            )
+
+        result_file = tmp_task_dir / "worker_0_t-m4a-real.pkl"
+        with open(result_file, "rb") as f:
+            data = pickle.load(f)
+        assert data["success"] is True
+        tres, _raw = data["result"]
+        assert tres.file_hash == original_md5, (
+            f"file_hash 必须指向原始上传字节 {original_md5}, 实际 {tres.file_hash}"
+        )
+        assert tres.file_name == "upload_podcast.m4a"
+        assert not list(tmp_path.glob("*.converted.wav")), "退出后不得残留 .converted.wav"
+        assert not task_file.exists()
