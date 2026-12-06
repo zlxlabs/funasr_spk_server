@@ -576,3 +576,69 @@ def test_run_diarization_ort_cuda_default_step_samples_stays_16000(tmp_path):
     assert captured["spf"] == PYANNOTE_STEP_SAMPLES == 16000
     assert captured["pairs"] == 16000
     assert captured["grid"] == 16000
+
+
+# ==================== TitaNet log-mel 预处理缓存 (Card A1) ====================
+
+
+def test_compute_titanet_log_mel_caches_hann_and_mel_filterbank(monkeypatch):
+    """hann_window / librosa mel filterbank 按参数缓存: 第二次调用不重复构造,
+    输出 bitwise 一致 (Card A1 验收 2: 缓存命中不重复构造)."""
+    import librosa
+    from scipy.signal import windows as scipy_windows
+
+    import src.core.qwen3.diarize_ort as diarize_ort
+
+    diarize_ort.reset_session_cache()
+    audio = (np.random.RandomState(0).randn(16000) * 0.1).astype(np.float32)
+
+    calls = {"mel": 0, "hann": 0}
+    real_mel = librosa.filters.mel
+    real_hann = scipy_windows.hann
+
+    def counting_mel(*args, **kwargs):
+        calls["mel"] += 1
+        return real_mel(*args, **kwargs)
+
+    def counting_hann(*args, **kwargs):
+        calls["hann"] += 1
+        return real_hann(*args, **kwargs)
+
+    monkeypatch.setattr(librosa.filters, "mel", counting_mel)
+    monkeypatch.setattr(scipy_windows, "hann", counting_hann)
+
+    out1 = diarize_ort.compute_titanet_log_mel(audio)
+    first_mel, first_hann = calls["mel"], calls["hann"]
+    assert first_mel >= 1 and first_hann >= 1
+
+    out2 = diarize_ort.compute_titanet_log_mel(audio)
+    assert calls["mel"] == first_mel, "mel filterbank 应命中缓存不再构造"
+    assert calls["hann"] == first_hann, "hann window 应命中缓存不再构造"
+    np.testing.assert_array_equal(out1, out2)  # 缓存不改变输出 (bitwise)
+
+
+def test_compute_titanet_log_mel_filterbank_cache_keyed_by_params(monkeypatch):
+    """不同 (sr, n_fft, n_mels, fmin, fmax) 各建一份 filterbank, 同参数复用不串味."""
+    import librosa
+
+    import src.core.qwen3.diarize_ort as diarize_ort
+
+    diarize_ort.reset_session_cache()
+    audio = (np.random.RandomState(1).randn(8000) * 0.1).astype(np.float32)
+
+    mel_calls = []
+    real_mel = librosa.filters.mel
+
+    def recording_mel(*args, **kwargs):
+        mel_calls.append((kwargs.get("n_mels"), kwargs.get("n_fft")))
+        return real_mel(*args, **kwargs)
+
+    monkeypatch.setattr(librosa.filters, "mel", recording_mel)
+
+    diarize_ort.compute_titanet_log_mel(audio, n_mels=80, n_fft=512)
+    diarize_ort.compute_titanet_log_mel(audio, n_mels=64, n_fft=512)
+    diarize_ort.compute_titanet_log_mel(audio, n_mels=80, n_fft=512)  # 命中缓存
+
+    assert mel_calls == [(80, 512), (64, 512)], (
+        f"同参数不应重复构造 filterbank, 实际构造序列 {mel_calls}"
+    )

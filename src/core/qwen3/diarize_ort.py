@@ -23,20 +23,33 @@ from typing import Iterator, Optional, Tuple
 import numpy as np
 
 # 延迟 import: librosa/scipy 只在 mel 计算时用, 不污染 module import 路径
-def _scipy_hann_window(size: int) -> np.ndarray:
-    from scipy.signal.windows import hann as _hann
 
-    return _hann(size, sym=False).astype(np.float32)
+# hann 窗 / mel filterbank 按参数元组缓存 — TitaNet 热路径逐段调用,
+# 重复构造 scipy/librosa filterbank 纯浪费; 缓存返回同一 ndarray, bitwise 一致
+_HANN_WINDOW_CACHE: dict[tuple, np.ndarray] = {}
+_MEL_FILTERBANK_CACHE: dict[tuple, np.ndarray] = {}
+
+
+def _scipy_hann_window(size: int) -> np.ndarray:
+    key = ("hann", int(size))
+    if key not in _HANN_WINDOW_CACHE:
+        from scipy.signal.windows import hann as _hann
+
+        _HANN_WINDOW_CACHE[key] = _hann(size, sym=False).astype(np.float32)
+    return _HANN_WINDOW_CACHE[key]
 
 
 def _librosa_mel_filterbank(
     sr: int, n_fft: int, n_mels: int, fmin: float, fmax: float
 ) -> np.ndarray:
-    import librosa
+    key = ("mel", int(sr), int(n_fft), int(n_mels), float(fmin), float(fmax))
+    if key not in _MEL_FILTERBANK_CACHE:
+        import librosa
 
-    return librosa.filters.mel(
-        sr=sr, n_fft=n_fft, n_mels=n_mels, fmin=fmin, fmax=fmax
-    ).astype(np.float32)
+        _MEL_FILTERBANK_CACHE[key] = librosa.filters.mel(
+            sr=sr, n_fft=n_fft, n_mels=n_mels, fmin=fmin, fmax=fmax
+        ).astype(np.float32)
+    return _MEL_FILTERBANK_CACHE[key]
 
 # pyannote-segmentation-3.0 模型常量 (固定, 与模型 ONNX metadata 一致)
 PYANNOTE_CHUNK_SAMPLES = 160000  # 10s @ 16k (window_size)
@@ -590,9 +603,11 @@ def _get_titanet_session(model_path: str, providers: Optional[list] = None):
 
 
 def reset_session_cache() -> None:
-    """测试 helper / 进程结束清理用."""
+    """测试 helper / 进程结束清理用 (ORT session + hann/mel 构造缓存一并重置)."""
     _PYANNOTE_SESSION_CACHE.clear()
     _TITANET_SESSION_CACHE.clear()
+    _HANN_WINDOW_CACHE.clear()
+    _MEL_FILTERBANK_CACHE.clear()
 
 
 def run_diarization_ort_cuda(
