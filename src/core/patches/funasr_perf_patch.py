@@ -98,10 +98,13 @@ def _resolve_ct_helpers(
 
 def _load_text_input(load_fn: Callable[..., Any], data_in: Any, kwargs: Dict[str, Any]) -> str:
     """兼容 funasr load_audio_text_image_video 与测试桩的文本加载。"""
+    item = data_in[0]
+    # funasr 1.2.7 load_audio_text_image_video 对单元素列表仅递归回单条输入，
+    # 直接传 data_in[0] 与上游语义 100% 等价且消除调用歧义与多余递归。
     if _accepts_kwarg(load_fn, "data_type"):
-        loaded = load_fn(data_in, data_type=kwargs.get("kwargs", "text"))
+        loaded = load_fn(item, data_type=kwargs.get("kwargs", "text"))
     else:
-        loaded = load_fn(data_in)
+        loaded = load_fn(item)
     if isinstance(loaded, (list, tuple)):
         return loaded[0] if loaded else ""
     return loaded
@@ -444,7 +447,7 @@ def _batched_inference_with_vad(self, input, input_len=None, **cfg):
                     [
                         sorted_data[beg_idx:end_idx][_b][0][0] / 1000.0,
                         sorted_data[beg_idx:end_idx][_b][0][1] / 1000.0,
-                        np.array(speech_j[_b]),
+                        np.asarray(speech_j[_b]),
                     ]
                 ]
                 segments = sv_chunk(vad_segments)

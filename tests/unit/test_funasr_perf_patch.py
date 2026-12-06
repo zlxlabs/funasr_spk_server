@@ -67,7 +67,8 @@ def _ref_split_mini(tokens: list, split_size: int) -> list[list]:
 
 
 def _ref_load_text(data_in, data_type="text"):
-    return list(data_in)
+    # 模拟 funasr 1.2.7 load_audio_text_image_video 文本分支：列表逐条递归，单条原样返回
+    return [_ref_load_text(x, data_type=data_type) for x in data_in] if isinstance(data_in, (list, tuple)) else data_in
 
 
 def _ref_to_device(data, device):
@@ -439,13 +440,16 @@ class TestFastCTTransformerInference:
         monkeypatch.setattr(torch, "squeeze", spy_squeeze)
         model = _FakeCTModel(lambda idx, *_a: 2 if idx == 5 else 1)
         text = "一二三四五六七八九十" * 3  # 30 字, split_size=10 -> 3 批
+        seen_load: list = []  # 观测 _load_text_input 传给 load_fn 的实参
+        _spy_load = lambda item, data_type="text": (seen_load.append(item), _ref_load_text(item, data_type=data_type))[1]
         res, _ = fast_ct_transformer_inference(
-            model, [text], key=["k"], tokenizer=_SimpleTokenizer(), split_size=10, device="cpu", **_CT_HELPER_KWARGS
+            model, [text], key=["k"], tokenizer=_SimpleTokenizer(), split_size=10, device="cpu", **{**_CT_HELPER_KWARGS, "load_fn": _spy_load},
         )
         assert sync_calls["tolist"] == 3
         assert sync_calls["getitem"] == 0
         assert all(model.inference_mode_states)
         assert res[0]["text"].endswith("。")
+        assert seen_load == [text]  # 锁定 load_fn 收到单条 str (data_in[0]) 而非 list
 
 
 class TestBatchedSpeakerEmbeddings:
