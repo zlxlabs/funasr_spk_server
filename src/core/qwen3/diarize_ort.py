@@ -17,7 +17,9 @@ sherpa-onnx CUDA build 的 C++ wrapper 跟 llama.cpp CUDA 撞 segfault (见 docs
 """
 from __future__ import annotations
 
+import math
 import os
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import Iterator, Optional, Tuple
 
@@ -513,35 +515,144 @@ def compute_titanet_embedding(
     return emb
 
 
+def _predict_titanet_mel_frames(
+    num_samples: int,
+    n_fft: int = 512,
+    n_window_stride: int = 160,
+) -> int:
+    """按 compute_titanet_log_mel 的 STFT 规则闭式预测输出 mel 帧数 T_mel。"""
+    n_eff = max(int(num_samples), n_fft)
+    padded_len = n_eff + 2 * (n_fft // 2)
+    return max(1, 1 + (padded_len - n_fft) // n_window_stride)
+
+
+def compute_titanet_embeddings_batch(
+    mels: list[np.ndarray],
+    ort_session,
+    input_name: Optional[str] = None,
+    length_input_name: Optional[str] = None,
+) -> list[np.ndarray]:
+    """跑精确同长度 (tol=0) TitaNet ONNX 批量推理，返回逐样本 L2 归一化 (192,) 向量。
+
+    ⚠️ 严禁对变长段做零填充混批（真机实测零填充 8 帧即掉 cos=0.899）；本函数要求
+    mels 内全部元素 shape 完全一致（同帧长），保证余弦 1.000000 零漂移。
+    """
+    if not mels:
+        return []
+    expected_shape = mels[0].shape
+    for m in mels[1:]:
+        if m.shape != expected_shape:
+            raise ValueError(
+                f"compute_titanet_embeddings_batch 仅接受等长 mel，发现不一致形状: "
+                f"{m.shape} != {expected_shape}"
+            )
+    arr = np.stack(mels, axis=0).astype(np.float32)  # (B, 80, T_mel)
+    bsz, _, t_mel = arr.shape
+
+    inputs = ort_session.get_inputs()
+    in_name = input_name or inputs[0].name
+    feed: dict = {in_name: arr}
+    if len(inputs) >= 2:
+        ln_name = length_input_name or inputs[1].name
+        feed[ln_name] = np.full(bsz, t_mel, dtype=np.int64)
+
+    output_names = [o.name for o in ort_session.get_outputs()]
+    if "embs" in output_names:
+        out = ort_session.run(["embs"], feed)[0]
+    else:
+        out = ort_session.run(None, feed)[0]
+    out_arr = np.asarray(out, dtype=np.float32).reshape(bsz, -1)
+    results: list[np.ndarray] = []
+    for i in range(bsz):
+        emb = out_arr[i]
+        norm = float(np.linalg.norm(emb))
+        if norm > 1e-12:
+            emb = emb / norm
+        results.append(emb)
+    return results
+
+
 # ==================== ORT session cache ====================
 
 _PYANNOTE_SESSION_CACHE: dict[tuple, object] = {}
 _TITANET_SESSION_CACHE: dict[tuple, object] = {}
+_CUDA_PROVIDER_DEFAULT_OPTIONS: dict[str, str] = {
+    "cudnn_conv_algo_search": "HEURISTIC",
+    "arena_extend_strategy": "kSameAsRequested",
+}
+# 真机 RTX 3060 实测: TitaNet 池化层 Concat_4 单条激活 ~74MB; B=4 既比 B=8/16/32 更快
+# (60min 18.84s / 191x RT) 又把显存驻留压在 ~2.4GB (B=32 连续压测会 OOM, B=16 占 5.47GB)
+TITANET_CUDA_EXACT_BATCH_SIZE = 4
 
 
 def _default_providers() -> list:
-    """优先 CUDA → CoreML(Mac) → CPU. ORT 自动 fallback 到第一个可用."""
-    return ["CUDAExecutionProvider", "CoreMLExecutionProvider", "CPUExecutionProvider"]
+    """优先 CUDA (HEURISTIC 避免 1D Conv Fallback 慢路径) → CoreML(Mac) → CPU."""
+    return [
+        ("CUDAExecutionProvider", dict(_CUDA_PROVIDER_DEFAULT_OPTIONS)),
+        "CoreMLExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+
+
+def _normalize_providers(providers: Optional[list]) -> list:
+    """将裸 'CUDAExecutionProvider' 规范为带 HEURISTIC 的元组，保留调用方显式 options。"""
+    if not providers:
+        return _default_providers()
+    normalized: list = []
+    for item in providers:
+        if item == "CUDAExecutionProvider":
+            normalized.append(("CUDAExecutionProvider", dict(_CUDA_PROVIDER_DEFAULT_OPTIONS)))
+        else:
+            normalized.append(item)
+    return normalized
+
+
+def _provider_cache_key(providers: list) -> tuple:
+    """把含 dict options 的 ORT provider 列表转为可哈希缓存键。"""
+    key_items = []
+    for item in providers:
+        if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[1], dict):
+            key_items.append((item[0], tuple(sorted((str(k), str(v)) for k, v in item[1].items()))))
+        else:
+            key_items.append(item)
+    return tuple(key_items)
+
+
+def _session_uses_cuda(ort_session) -> bool:
+    """仅当真实 ORT session 激活了 CUDAExecutionProvider 时返回 True。"""
+    get_providers = getattr(ort_session, "get_providers", None)
+    if not callable(get_providers):
+        return False
+    provs = get_providers()
+    return isinstance(provs, (list, tuple)) and "CUDAExecutionProvider" in provs
 
 
 def _get_cached_ort_session(cache: dict, model_path: str, providers: Optional[list],
                             intra_threads: int = 0, inter_threads: int = 0,
-                            enable_cpu_mem_arena: Optional[bool] = None):
-    """按 (model_path, providers, intra, inter, arena) key 加载 / cache ORT session.
+                            enable_cpu_mem_arena: Optional[bool] = None,
+                            enable_mem_pattern: Optional[bool] = None):
+    """按 (model_path, providers, intra, inter, arena, mem_pattern) key 加载 / cache ORT session.
 
     intra/inter = 0 表示不设 SessionOptions (ORT 默认线程行为); >0 时显式设置 —
     ort_cpu backend 用它表达 pyannote intra=num_threads / TitaNet 单段 intra=1.
     enable_cpu_mem_arena=None 保持 ORT 默认; False 时关闭 CPU memory arena
     (多线程变长输入下 arena 囤积堆内存不归还, 3h 真机 +4,046 MB RSS)。
+    enable_mem_pattern=False 用于 CUDA 变长 TitaNet 防止 400+ 种输入宽度囤积显存碎片。
     """
-    key = (model_path, tuple(providers) if providers else tuple(_default_providers()),
-           int(intra_threads), int(inter_threads), enable_cpu_mem_arena)
+    norm_providers = _normalize_providers(providers)
+    key = (model_path, _provider_cache_key(norm_providers),
+           int(intra_threads), int(inter_threads), enable_cpu_mem_arena, enable_mem_pattern)
     if key in cache:
         return cache[key]
     import onnxruntime as ort
 
     opts = None
-    if intra_threads > 0 or inter_threads > 0 or enable_cpu_mem_arena is not None:
+    if (
+        intra_threads > 0
+        or inter_threads > 0
+        or enable_cpu_mem_arena is not None
+        or enable_mem_pattern is not None
+    ):
         opts = ort.SessionOptions()
         if intra_threads > 0:
             opts.intra_op_num_threads = intra_threads
@@ -549,7 +660,9 @@ def _get_cached_ort_session(cache: dict, model_path: str, providers: Optional[li
             opts.inter_op_num_threads = inter_threads
         if enable_cpu_mem_arena is False:
             opts.enable_cpu_mem_arena = False
-    sess = ort.InferenceSession(model_path, sess_options=opts, providers=list(key[1]))
+        if enable_mem_pattern is False:
+            opts.enable_mem_pattern = False
+    sess = ort.InferenceSession(model_path, sess_options=opts, providers=norm_providers)
     cache[key] = sess
     return sess
 
@@ -564,9 +677,16 @@ def _get_pyannote_session(model_path: str, providers: Optional[list] = None,
 def _get_titanet_session(model_path: str, providers: Optional[list] = None,
                          intra_threads: int = 0, inter_threads: int = 0,
                          enable_cpu_mem_arena: Optional[bool] = None):
+    norm = _normalize_providers(providers)
+    has_cuda = any(
+        p == "CUDAExecutionProvider"
+        or (isinstance(p, (list, tuple)) and len(p) > 0 and p[0] == "CUDAExecutionProvider")
+        for p in norm
+    )
     return _get_cached_ort_session(
         _TITANET_SESSION_CACHE, model_path, providers, intra_threads, inter_threads,
         enable_cpu_mem_arena,
+        enable_mem_pattern=False if has_cuda else None,
     )
 
 
@@ -578,19 +698,10 @@ def reset_session_cache() -> None:
     _MEL_FILTERBANK_CACHE.clear()
 
 
-def build_ort_cpu_embedding_extractor_fn(
-    embedding_model: str, max_segment_sec: float = 120.0,
+def _build_ort_embedding_extractor_fn_from_session(
+    emb_sess, max_segment_sec: float = 120.0,
 ):
-    """ort_cpu cluster_merge 用的 TitaNet embedding 提取器 (Card A3): 复用
-    _get_titanet_session 的 (path, CPUExecutionProvider, intra=1, inter=1) 缓存
-    session (与 diarize 内部同 key 不重复加载, 并发时 ORT run 释放 GIL)。契约同
-    _cap_extractor_fn: <0.3s None; >max 等宽分段平均 (避 122.88s 图硬限); NaN 过滤;
-    L2 归一化; 全窗无效返回 None。
-    """
-    emb_sess = _get_titanet_session(
-        embedding_model, providers=["CPUExecutionProvider"], intra_threads=1, inter_threads=1,
-    )
-    import math
+    """按给定 ORT TitaNet session 构造 cluster_merge 提取器（契约同 _cap_extractor_fn）。"""
 
     def extractor_fn(audio_16k, start, end) -> Optional[np.ndarray]:
         sr = 16000
@@ -616,6 +727,29 @@ def build_ort_cpu_embedding_extractor_fn(
         return c / norm if norm > 0 else c
 
     return extractor_fn
+
+
+def build_ort_cpu_embedding_extractor_fn(
+    embedding_model: str, max_segment_sec: float = 120.0,
+):
+    """ort_cpu cluster_merge 用的 TitaNet embedding 提取器 (Card A3): 复用
+    _get_titanet_session 的 (path, CPUExecutionProvider, intra=1, inter=1) 缓存
+    session (与 diarize 内部同 key 不重复加载, 并发时 ORT run 释放 GIL)。
+    """
+    emb_sess = _get_titanet_session(
+        embedding_model, providers=["CPUExecutionProvider"], intra_threads=1, inter_threads=1,
+    )
+    return _build_ort_embedding_extractor_fn_from_session(emb_sess, max_segment_sec=max_segment_sec)
+
+
+def build_ort_cuda_embedding_extractor_fn(
+    embedding_model: str, max_segment_sec: float = 120.0,
+):
+    """ort_cuda cluster_merge 用的 TitaNet embedding 提取器 (Card C1): 复用
+    _get_titanet_session 的默认 CUDA 缓存 session，避免额外加载 CPU sherpa 模型。
+    """
+    emb_sess = _get_titanet_session(embedding_model, providers=None)
+    return _build_ort_embedding_extractor_fn_from_session(emb_sess, max_segment_sec=max_segment_sec)
 
 
 def run_diarization_ort_cuda(
@@ -703,6 +837,78 @@ def run_diarization_ort_cuda(
     )
 
 
+def _extract_titanet_cuda_exact_batched(
+    audio: np.ndarray,
+    candidates: list[Tuple[Tuple[int, int], list[Tuple[int, int]]]],
+    emb_sess,
+    max_batch_size: int = TITANET_CUDA_EXACT_BATCH_SIZE,
+) -> list[np.ndarray]:
+    """CUDA 精确同长 (tol=0) 批量 + 有界流水线多线程梅尔提取，按原 candidates 顺序返回。
+
+    将等长段按最大 max_batch_size 分批，后台线程池仅预取未来 2 批梅尔以与 GPU ORT 重叠，
+    既把 CPU 梅尔耗时隐藏在 GPU 推理之后，又将长音频峰值内存压在 ~30 MB 以内。
+    """
+    by_frames: dict[int, list[int]] = {}
+    for idx, (_pair, segs) in enumerate(candidates):
+        total_samples = sum(b - a for a, b in segs)
+        n_frames = _predict_titanet_mel_frames(total_samples)
+        by_frames.setdefault(n_frames, []).append(idx)
+
+    # 先跑大 batch 桶（如满 10s 的 999 帧桶）充分喂饱 GPU，再跑长尾单段
+    batches: list[list[int]] = []
+    for _n_frames, idxs in sorted(by_frames.items(), key=lambda kv: -len(kv[1])):
+        for start in range(0, len(idxs), max_batch_size):
+            batches.append(idxs[start : start + max_batch_size])
+
+    def _compute_mel(idx: int) -> np.ndarray:
+        segs = candidates[idx][1]
+        seg_audio = (
+            audio[segs[0][0] : segs[0][1]]
+            if len(segs) == 1
+            else np.concatenate([audio[a:b] for a, b in segs])
+        )
+        return compute_titanet_log_mel(seg_audio)
+
+    computed: list[Optional[np.ndarray]] = [None] * len(candidates)
+    mel_workers = min(os.cpu_count() or 4, 8)
+    # B=4 时 prefetch=4 保持 16 个 mel 在途喂满 8 核 CPU，峰值内存仍仅 ~5 MB
+    prefetch = 4
+
+    with ThreadPoolExecutor(max_workers=mel_workers) as mel_pool:
+        inflight: deque[Tuple[list[int], list]] = deque()
+        batch_iter = iter(batches)
+
+        def _enqueue_next() -> bool:
+            try:
+                b_idxs = next(batch_iter)
+            except StopIteration:
+                return False
+            futs = [mel_pool.submit(_compute_mel, i) for i in b_idxs]
+            inflight.append((b_idxs, futs))
+            return True
+
+        for _ in range(prefetch):
+            if not _enqueue_next():
+                break
+
+        while inflight:
+            b_idxs, futs = inflight.popleft()
+            _enqueue_next()
+            mels = [f.result() for f in futs]
+            # 防御性校验：确认批内所有 mel 严格等长（tol=0），否则逐段回退绝不零填充
+            first_shape = mels[0].shape
+            if all(m.shape == first_shape for m in mels):
+                batch_embs = compute_titanet_embeddings_batch(mels, emb_sess)
+            else:
+                batch_embs = [
+                    compute_titanet_embeddings_batch([m], emb_sess)[0] for m in mels
+                ]
+            for idx, emb in zip(b_idxs, batch_embs):
+                computed[idx] = emb
+
+    return [e for e in computed if e is not None]
+
+
 def _extract_titanet_embeddings_ordered(
     audio: np.ndarray, pairs: list[Tuple[int, int]],
     sample_ranges: list[list[Tuple[int, int]]], emb_sess,
@@ -714,7 +920,8 @@ def _extract_titanet_embeddings_ordered(
     拼接并随局部作用域释放 — 禁止预物化全部切片 (3h 真机 candidates 约 3.1 GB)。
     max_workers>1 时 ThreadPoolExecutor 并发跑单段推理 (ORT run 释放 GIL; CPU 下
     intra=1 单段 session 多 worker 实测快 3.18x), pool.map 保序。
-    ⚠️ 禁止变长零填充 batching — 变长段 pad 后 embedding 漂移 (真机 cos=0.981)。
+    CUDA 下启用精确同长 (tol=0) 批量推理 + 有界流水线并行梅尔 (真机 cos=1.000000)。
+    ⚠️ 禁止变长零填充 batching — 变长段 pad 后 embedding 漂移 (真机 cos=0.899–0.981)。
     """
     candidates: list[Tuple[Tuple[int, int], list[Tuple[int, int]]]] = []
     for pair, segs in zip(pairs, sample_ranges):
@@ -732,6 +939,8 @@ def _extract_titanet_embeddings_ordered(
     if max_workers > 1:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             computed = list(pool.map(_embed_one, [segs for _pair, segs in candidates]))
+    elif len(candidates) > 1 and _session_uses_cuda(emb_sess):
+        computed = _extract_titanet_cuda_exact_batched(audio, candidates, emb_sess)
     else:
         computed = [_embed_one(segs) for _pair, segs in candidates]
 

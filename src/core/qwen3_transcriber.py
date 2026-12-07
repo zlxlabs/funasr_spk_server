@@ -437,18 +437,29 @@ class Qwen3DiarizeTranscriber:
     def _ensure_embedding_extractor_fn(self):
         """惰性构造 embedding extractor fn (per-worker singleton, 首次 3-5s 后续复用).
 
-        Card A3: 有效 diarize backend 为 ort_cpu (env 覆盖或 runtime 推荐) 时改用
-        ORT TitaNet 提取器 (复用 diarize intra=1 session, 可并发); 其余保持 sherpa。
+        Card A3 / C1: 有效 diarize backend 为 ort_cpu / ort_cuda 时分别复用对应 ORT
+        TitaNet 缓存 session (免重复加载 CPU sherpa 模型); 其余保持 sherpa。
         """
         if self._embedding_extractor_fn is None:
             from src.core.runtime import detect_runtime
-            from src.core.qwen3.diarize_ort import build_ort_cpu_embedding_extractor_fn
+            from src.core.qwen3.diarize_ort import (
+                build_ort_cpu_embedding_extractor_fn,
+                build_ort_cuda_embedding_extractor_fn,
+            )
 
-            if detect_runtime().recommend_diarize_backend() == "ort_cpu":
+            diarize_backend = detect_runtime().recommend_diarize_backend()
+            if diarize_backend == "ort_cpu":
                 logger.info(
                     f"首次构造 ort_cpu TitaNet embedding extractor(model={self.embedding_model})"
                 )
                 self._embedding_extractor_fn = build_ort_cpu_embedding_extractor_fn(
+                    self.embedding_model
+                )
+            elif diarize_backend == "ort_cuda":
+                logger.info(
+                    f"首次构造 ort_cuda TitaNet embedding extractor(model={self.embedding_model})"
+                )
+                self._embedding_extractor_fn = build_ort_cuda_embedding_extractor_fn(
                     self.embedding_model
                 )
             else:
