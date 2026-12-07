@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import faulthandler
 import json
 import os
 import pickle
@@ -36,6 +37,27 @@ os.environ["FUNASR_WORKER_MODE"] = "1"
 from src.core.qwen3.audio_prep import apply_prepared_identity, prepare_qwen3_audio_input  # noqa: E402
 from src.core.qwen3_transcriber import get_qwen3_transcriber  # noqa: E402
 from src.core.atomic_result_publish import publish_pickle_result, publish_text_marker  # noqa: E402
+
+
+def enable_faulthandler() -> None:
+    """worker 进程入口启用 faulthandler (Refs #71): libsndfile mpeg 并发 SIGBUS
+    等原生崩溃无法被 try/except 捕获, faulthandler 把崩溃瞬间各线程 Python 栈
+    写到 stderr。stderr 不可用/无 fileno 时跳过并留一行日志。备用流优先
+    sys.__stdout__, 其为 None 时改用 sys.stdout; 两条都不可用或写入抛错时静默,
+    降级日志自身不得导致进程启动崩溃。
+    """
+    try:
+        faulthandler.enable()
+    except (RuntimeError, AttributeError, ValueError, OSError) as exc:
+        # 可观测性初始化 fail-open: 日志能写就写, 写不了也不能再炸 (Refs #71)。
+        stream = sys.__stdout__ if sys.__stdout__ is not None else sys.stdout
+        if stream is None:
+            return
+        try:
+            stream.write(f"[faulthandler] stderr 不可用, 跳过启用: {exc}\n")
+            stream.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
 
 
 def load_qwen3_transcriber():
@@ -197,6 +219,9 @@ def worker_loop(worker_id: int, task_dir: str) -> None:
 
 
 if __name__ == "__main__":
+    # 原生崩溃 (SIGBUS 等) 时打印 Python 栈, 必须在加载模型前开启 (Refs #71)
+    enable_faulthandler()
+
     parser = argparse.ArgumentParser(description="Qwen3-Diarize 工作进程")
     parser.add_argument("--worker-id", type=int, required=True, help="工作进程 ID")
     parser.add_argument("--task-dir", type=str, default="./temp/tasks", help="任务目录")
