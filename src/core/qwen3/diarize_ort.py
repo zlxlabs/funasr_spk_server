@@ -743,10 +743,14 @@ def build_ort_cpu_embedding_extractor_fn(
 
 
 def build_ort_cuda_embedding_extractor_fn(
-    embedding_model: str, max_segment_sec: float = 120.0,
+    embedding_model: str, max_segment_sec: float = 10.0,
 ):
-    """ort_cuda cluster_merge 用的 TitaNet embedding 提取器 (Card C1): 复用
+    """ort_cuda cluster_merge 用的 TitaNet embedding 提取器 (Card C1/C2): 复用
     _get_titanet_session 的默认 CUDA 缓存 session，避免额外加载 CPU sherpa 模型。
+
+    默认 max_segment_sec=10.0 对齐 pyannote 10s 分段窗长：超长段由
+    _build_ort_embedding_extractor_fn_from_session 等宽拆窗后平均（centroid 语义无损），
+    避免 100-200s 巨段触发 TitaNet Concat_4 单张量 ~400MB 显存峰值撑爆 12GB GPU 的 BFCArena。
     """
     emb_sess = _get_titanet_session(embedding_model, providers=None)
     return _build_ort_embedding_extractor_fn_from_session(emb_sess, max_segment_sec=max_segment_sec)

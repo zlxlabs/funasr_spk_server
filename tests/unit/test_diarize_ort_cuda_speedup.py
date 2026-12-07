@@ -242,3 +242,17 @@ class TestOrtCudaClusterMergeExtractor:
             # 全 NaN 段 -> None
             bad = np.full(16000 * 2, np.nan, dtype=np.float32)
             assert fn(bad, 0.0, 2.0) is None
+
+    def test_build_ort_cuda_extractor_default_caps_long_segments_to_10s(self):
+        """默认 max_segment_sec=10.0：35s 长段拆 4 窗 <=10s，避免 TitaNet CUDA 巨张量 OOM。"""
+        rng = np.random.default_rng(7)
+        audio = rng.standard_normal(16000 * 35).astype(np.float32) * 0.1
+        cuda_sess = _make_batch_cuda_titanet_session()
+
+        with patch.object(diarize_ort, "_get_titanet_session", return_value=cuda_sess):
+            fn = diarize_ort.build_ort_cuda_embedding_extractor_fn("/fake/emb.onnx")
+            emb = fn(audio, 0.0, 35.0)
+            assert emb is not None and emb.shape == (192,)
+            # 35s / 10s -> ceil = 4 等宽窗 (~8.75s <= 10s, 每窗 <= 999 帧)
+            assert len(cuda_sess.seen_calls) == 4
+            assert all(shape[2] <= 1000 for shape, _lens in cuda_sess.seen_calls)

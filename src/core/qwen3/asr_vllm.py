@@ -3,8 +3,8 @@
 设计原则:
 - 与 ~/vllm/.venv (`vllm serve Qwen/Qwen3-ASR-1.7B`) 物理进程隔离，彻底避免
   vLLM (PyTorch 2.10/cuDNN) 与主服务 (onnxruntime-gpu) 同进程动态库冲突与显存争抢。
-- 复用 asr_mlx.py 的低能量音频切分 (`split_audio_low_energy_chunks`) 与自动语种规范化
-  (`_normalize_forced_language`)，通过 httpx.AsyncClient 并发把整段音频的全部 30s 切片
+- 复用 asr_mlx.py 的低能量音频切分 (`split_audio_low_energy_chunks`) 与跨块文本拼接
+  (`_join_chunk_texts`)，通过 httpx.AsyncClient 并发把整段音频的全部 30s 切片
   压入 vLLM 连续批处理队列，严格保序拼回 ASRResult(backend="vllm")。
 - 支持两种 OpenAI 兼容端点:
   - "chat" (`/v1/chat/completions`, 默认): 支持 system context 传热词/专有名词 (`terms`)
@@ -26,7 +26,7 @@ import psutil
 from loguru import logger
 
 from src.core.qwen3.asr import ASRChunkItem, ASRResult
-from src.core.qwen3.asr_mlx import split_audio_low_energy_chunks
+from src.core.qwen3.asr_mlx import _join_chunk_texts, split_audio_low_energy_chunks
 from src.core.qwen3.audio_io import load_audio_mono_16k
 
 VLLM_REQUEST_FAILED = "QWEN3-VLLM-REQUEST-FAILED"
@@ -51,7 +51,19 @@ _VLLM_SUPPORTED_ISO_LANGUAGES = {
     "cy": "welsh",
 }
 _LANG_NAME_TO_ISO = {name: code for code, name in _VLLM_SUPPORTED_ISO_LANGUAGES.items()}
-_LANG_NAME_TO_ISO["cantonese"] = "zh"
+_LANG_NAME_TO_ISO.update(
+    {
+        "cantonese": "zh",
+        "mandarin": "zh",
+        "yue": "zh",
+        "cmn": "zh",
+        "fil": "tl",
+        "nb": "no",
+        "nn": "no",
+        "iw": "he",
+        "in": "id",
+    }
+)
 
 
 def encode_pcm16_wav_bytes(audio: np.ndarray, sr: int = 16000) -> bytes:
@@ -93,21 +105,25 @@ def _normalize_vllm_language(language: Optional[str]) -> Optional[str]:
 def _normalize_iso_language(language: Optional[str]) -> Optional[str]:
     """将配置/请求语种归一化为 vLLM /v1/audio/transcriptions 接受的 ISO 码（auto→None）。
 
-    完整覆盖 vLLM Qwen3-ASR 58 语种；若传入不支持的语种名则显式告警并回退自动检测，
-    避免服务端因未知 language 字段报 400。
+    完整覆盖 vLLM Qwen3-ASR 58 语种与 BCP-47 地区/文字标签（如 zh-CN / en_US / pt-BR / yue-HK）；
+    传入不受支持的显式语种时直接 fail-loud 抛 ValueError，绝不静默回退自动检测。
     """
     forced = _normalize_vllm_language(language)
     if forced is None:
         return None
-    low = forced.lower()
+    low = forced.lower().replace("_", "-")
     if low in _VLLM_SUPPORTED_ISO_LANGUAGES:
         return low
     if low in _LANG_NAME_TO_ISO:
         return _LANG_NAME_TO_ISO[low]
-    logger.warning(
-        f"[qwen3-vllm] 不支持的 transcriptions 语种 {language!r}，回退自动语种检测"
+    primary = low.split("-", 1)[0]
+    if primary in _VLLM_SUPPORTED_ISO_LANGUAGES:
+        return primary
+    if primary in _LANG_NAME_TO_ISO:
+        return _LANG_NAME_TO_ISO[primary]
+    raise ValueError(
+        f"{VLLM_REQUEST_FAILED}: 不支持的 vLLM transcriptions 语种 {language!r}"
     )
-    return None
 
 
 def build_vllm_chat_payload(
@@ -375,7 +391,7 @@ def run_asr_vllm(
         dur = float(len(wav)) / float(sr)
         chunk_items.append(ASRChunkItem(index=idx, start=offset_sec, end=offset_sec + dur, text=text))
 
-    full_text = "".join(item.text for item in chunk_items)
+    full_text = _join_chunk_texts([item.text for item in chunk_items])
     elapsed = time.perf_counter() - t0
     rtf = elapsed / duration_sec if duration_sec > 0 else 0.0
     rss_after_mb = proc.memory_info().rss / (1024 * 1024)

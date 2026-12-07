@@ -139,14 +139,51 @@ def test_vllm_transcriptions_endpoint_and_language_mapping(tmp_path):
     assert b'name="language"' in seen_bodies[1]
     assert b"\r\n\r\nzh\r\n" in seen_bodies[1]
 
-    # 扩展语种表 (例如 Dutch -> nl) 与未知语种安全回退自动检测
+    # 扩展语种表 (Dutch -> nl) 与 BCP-47 地区码 (zh-CN / en_US / pt-BR / yue-HK) 规范化
     r_nl = run_asr_vllm(str(wav_path), engine, language="Dutch")
     assert r_nl.text == "Hello world."
     assert b"\r\n\r\nnl\r\n" in seen_bodies[2]
 
-    r_unknown = run_asr_vllm(str(wav_path), engine, language="Klingon")
-    assert r_unknown.text == "Hello world."
-    assert b'name="language"' not in seen_bodies[3]
+    for idx, (lang_in, expected_iso) in enumerate(
+        [("zh-CN", b"zh"), ("en_US", b"en"), ("pt-BR", b"pt"), ("yue-HK", b"zh")],
+        start=3,
+    ):
+        r_reg = run_asr_vllm(str(wav_path), engine, language=lang_in)
+        assert r_reg.text == "Hello world."
+        assert b"\r\n\r\n" + expected_iso + b"\r\n" in seen_bodies[idx]
+
+    # 显式传入不支持的语种必须 fail-loud，绝不静默回退自动检测
+    with pytest.raises(ValueError, match="QWEN3-VLLM-REQUEST-FAILED"):
+        run_asr_vllm(str(wav_path), engine, language="Klingon")
+
+
+def test_vllm_chunk_text_boundary_preserves_english_spacing_and_cjk_join(tmp_path):
+    """跨 chunk 拼接：英文边界补空格防粘连，中文边界保持紧密拼接。"""
+    import soundfile as sf
+    from src.core.qwen3.asr_vllm import VllmAsrEngine, run_asr_vllm
+
+    wav_path = tmp_path / "en_45s.wav"
+    sf.write(str(wav_path), np.zeros(16000 * 45, dtype=np.float32), 16000)
+
+    idx = 0
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal idx
+        text = f"chunk{idx}word"
+        idx += 1
+        return httpx.Response(200, json={"text": text})
+
+    engine = VllmAsrEngine(
+        base_url="http://127.0.0.1:8000",
+        model_id="Qwen/Qwen3-ASR-1.7B",
+        max_concurrency=1,
+        chunk_sec=30.0,
+        endpoint="transcriptions",
+        transport=httpx.MockTransport(handler),
+    )
+    res = run_asr_vllm(str(wav_path), engine, language="en")
+    assert len(res.chunks) >= 2
+    assert res.text == " ".join(f"chunk{i}word" for i in range(len(res.chunks)))
 
 
 def test_vllm_malformed_200_response_fails_loud_while_valid_empty_text_succeeds(tmp_path):
