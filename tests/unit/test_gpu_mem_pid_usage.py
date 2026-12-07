@@ -130,7 +130,8 @@ async def test_public_transcribe_preflight_uses_client_public_pid(monkeypatch, t
         chunks=[ASRChunkItem(text="你好", start=0.0, end=2.0, index=0)],
         duration=2.0, elapsed=0.1, rtf=0.05, peak_rss_mb=100.0, rss_delta_mb=1.0,
     )
-    with patch("src.core.qwen3_transcriber.build_engine", return_value=object()), \
+    with patch("src.core.qwen3_transcriber.decode_audio_16k", return_value=SimpleNamespace(samples=[])), \
+         patch("src.core.qwen3_transcriber.build_engine", return_value=object()), \
          patch("src.core.qwen3_transcriber.run_asr", return_value=asr_result), \
          patch(
              "src.core.qwen3_transcriber.calculate_file_hash",
