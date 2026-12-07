@@ -65,44 +65,48 @@ class TestCudaProviderHeuristicAndCache:
         import onnxruntime
 
         diarize_ort.reset_session_cache()
-        created: list[list] = []
+        created: list[dict] = []
 
         def fake_session(model_path, sess_options=None, providers=None):
-            created.append(list(providers or []))
+            created.append({"providers": list(providers or []), "opts": sess_options})
             return MagicMock()
 
         monkeypatch.setattr(onnxruntime, "InferenceSession", fake_session)
 
-        # 1. 默认 providers → CUDAExecutionProvider 附带 HEURISTIC
+        expected_cuda = (
+            "CUDAExecutionProvider",
+            {
+                "cudnn_conv_algo_search": "HEURISTIC",
+                "arena_extend_strategy": "kSameAsRequested",
+            },
+        )
+
+        # 1. 默认 providers → CUDAExecutionProvider 附带 HEURISTIC + kSameAsRequested + 关 mem_pattern
         s1 = diarize_ort._get_titanet_session("/fake/emb.onnx")
         s2 = diarize_ort._get_titanet_session("/fake/emb.onnx")
         assert s1 is s2, "相同参数必须命中缓存"
         assert len(created) == 1
-        assert created[0][0] == (
-            "CUDAExecutionProvider",
-            {"cudnn_conv_algo_search": "HEURISTIC"},
-        )
+        assert created[0]["providers"][0] == expected_cuda
+        assert created[0]["opts"] is not None and created[0]["opts"].enable_mem_pattern is False
 
-        # 2. 显式传入裸 "CUDAExecutionProvider" 同样归一化为 HEURISTIC
+        # 2. 显式传入裸 "CUDAExecutionProvider" 同样归一化
         s3 = diarize_ort._get_titanet_session(
             "/fake/emb2.onnx", providers=["CUDAExecutionProvider", "CPUExecutionProvider"]
         )
         assert s3 is not None
-        assert created[1][0] == (
-            "CUDAExecutionProvider",
-            {"cudnn_conv_algo_search": "HEURISTIC"},
-        )
+        assert created[1]["providers"][0] == expected_cuda
+        assert created[1]["opts"] is not None and created[1]["opts"].enable_mem_pattern is False
 
         # 3. 调用方显式传自定义 CUDA options 时原样保留, 不覆盖
         custom = ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "EXHAUSTIVE", "device_id": 1})
         diarize_ort._get_titanet_session("/fake/emb3.onnx", providers=[custom, "CPUExecutionProvider"])
-        assert created[2][0] == custom
+        assert created[2]["providers"][0] == custom
 
         # 4. 纯 CPU provider 不受影响
         diarize_ort._get_titanet_session(
             "/fake/emb4.onnx", providers=["CPUExecutionProvider"], intra_threads=1, inter_threads=1
         )
-        assert created[3] == ["CPUExecutionProvider"]
+        assert created[3]["providers"] == ["CPUExecutionProvider"]
         diarize_ort.reset_session_cache()
 
 
@@ -165,10 +169,10 @@ class TestExactLengthCudaTitaNetBatching:
         for eb, es in zip(embs_batched, embs_serial):
             np.testing.assert_allclose(eb, es, atol=1e-6)
 
-        # 确认确实发生批处理 (40 个同长拆成 32 + 8, 3 个 5s 合并为 1 批, 2 个独长各 1 批 = 5 次调用)
+        # 确认确实发生批处理 (40 个 10s 同长按 B=4 拆成 10 批, 3 个 5s 合并为 1 批, 2 个独长各 1 批 = 13 次调用)
         batch_sizes = sorted(shape[0] for shape, _ in cuda_sess.seen_calls)
-        assert max(batch_sizes) == 32
-        assert batch_sizes == [1, 1, 3, 8, 32]
+        assert max(batch_sizes) == diarize_ort.TITANET_CUDA_EXACT_BATCH_SIZE == 4
+        assert batch_sizes == [1, 1, 3] + [4] * 10
 
     def test_cuda_exact_length_batching_filters_nan_embeddings(self):
         rng = np.random.default_rng(11)

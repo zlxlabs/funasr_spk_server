@@ -576,8 +576,13 @@ def compute_titanet_embeddings_batch(
 
 _PYANNOTE_SESSION_CACHE: dict[tuple, object] = {}
 _TITANET_SESSION_CACHE: dict[tuple, object] = {}
-_CUDA_PROVIDER_DEFAULT_OPTIONS: dict[str, str] = {"cudnn_conv_algo_search": "HEURISTIC"}
-TITANET_CUDA_EXACT_BATCH_SIZE = 32
+_CUDA_PROVIDER_DEFAULT_OPTIONS: dict[str, str] = {
+    "cudnn_conv_algo_search": "HEURISTIC",
+    "arena_extend_strategy": "kSameAsRequested",
+}
+# 真机 RTX 3060 实测: TitaNet 池化层 Concat_4 单条激活 ~74MB; B=4 既比 B=8/16/32 更快
+# (60min 18.84s / 191x RT) 又把显存驻留压在 ~2.4GB (B=32 连续压测会 OOM, B=16 占 5.47GB)
+TITANET_CUDA_EXACT_BATCH_SIZE = 4
 
 
 def _default_providers() -> list:
@@ -624,23 +629,30 @@ def _session_uses_cuda(ort_session) -> bool:
 
 def _get_cached_ort_session(cache: dict, model_path: str, providers: Optional[list],
                             intra_threads: int = 0, inter_threads: int = 0,
-                            enable_cpu_mem_arena: Optional[bool] = None):
-    """按 (model_path, providers, intra, inter, arena) key 加载 / cache ORT session.
+                            enable_cpu_mem_arena: Optional[bool] = None,
+                            enable_mem_pattern: Optional[bool] = None):
+    """按 (model_path, providers, intra, inter, arena, mem_pattern) key 加载 / cache ORT session.
 
     intra/inter = 0 表示不设 SessionOptions (ORT 默认线程行为); >0 时显式设置 —
     ort_cpu backend 用它表达 pyannote intra=num_threads / TitaNet 单段 intra=1.
     enable_cpu_mem_arena=None 保持 ORT 默认; False 时关闭 CPU memory arena
     (多线程变长输入下 arena 囤积堆内存不归还, 3h 真机 +4,046 MB RSS)。
+    enable_mem_pattern=False 用于 CUDA 变长 TitaNet 防止 400+ 种输入宽度囤积显存碎片。
     """
     norm_providers = _normalize_providers(providers)
     key = (model_path, _provider_cache_key(norm_providers),
-           int(intra_threads), int(inter_threads), enable_cpu_mem_arena)
+           int(intra_threads), int(inter_threads), enable_cpu_mem_arena, enable_mem_pattern)
     if key in cache:
         return cache[key]
     import onnxruntime as ort
 
     opts = None
-    if intra_threads > 0 or inter_threads > 0 or enable_cpu_mem_arena is not None:
+    if (
+        intra_threads > 0
+        or inter_threads > 0
+        or enable_cpu_mem_arena is not None
+        or enable_mem_pattern is not None
+    ):
         opts = ort.SessionOptions()
         if intra_threads > 0:
             opts.intra_op_num_threads = intra_threads
@@ -648,6 +660,8 @@ def _get_cached_ort_session(cache: dict, model_path: str, providers: Optional[li
             opts.inter_op_num_threads = inter_threads
         if enable_cpu_mem_arena is False:
             opts.enable_cpu_mem_arena = False
+        if enable_mem_pattern is False:
+            opts.enable_mem_pattern = False
     sess = ort.InferenceSession(model_path, sess_options=opts, providers=norm_providers)
     cache[key] = sess
     return sess
@@ -663,9 +677,16 @@ def _get_pyannote_session(model_path: str, providers: Optional[list] = None,
 def _get_titanet_session(model_path: str, providers: Optional[list] = None,
                          intra_threads: int = 0, inter_threads: int = 0,
                          enable_cpu_mem_arena: Optional[bool] = None):
+    norm = _normalize_providers(providers)
+    has_cuda = any(
+        p == "CUDAExecutionProvider"
+        or (isinstance(p, (list, tuple)) and len(p) > 0 and p[0] == "CUDAExecutionProvider")
+        for p in norm
+    )
     return _get_cached_ort_session(
         _TITANET_SESSION_CACHE, model_path, providers, intra_threads, inter_threads,
         enable_cpu_mem_arena,
+        enable_mem_pattern=False if has_cuda else None,
     )
 
 
@@ -850,7 +871,8 @@ def _extract_titanet_cuda_exact_batched(
 
     computed: list[Optional[np.ndarray]] = [None] * len(candidates)
     mel_workers = min(os.cpu_count() or 4, 8)
-    prefetch = 2
+    # B=4 时 prefetch=4 保持 16 个 mel 在途喂满 8 核 CPU，峰值内存仍仅 ~5 MB
+    prefetch = 4
 
     with ThreadPoolExecutor(max_workers=mel_workers) as mel_pool:
         inflight: deque[Tuple[list[int], list]] = deque()
