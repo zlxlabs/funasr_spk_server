@@ -179,6 +179,13 @@ def get_qwen3_pool_transcriber() -> Any:
             "(MLX 统一内存单实例, Card A2)"
         )
         _qwen3_pool_singleton = Qwen3InProcPool(pool_size=1)
+    elif getattr(config.qwen3, "asr_backend", "gguf") == "vllm":
+        from src.core.qwen3_inproc_pool import Qwen3InProcPool
+        logger.info(
+            f"[qwen3-pool] asr_backend=vllm → Qwen3InProcPool(pool_size={pool_size}) "
+            "(vLLM HTTP 侧车异步批解码, Card C2)"
+        )
+        _qwen3_pool_singleton = Qwen3InProcPool(pool_size=pool_size)
     else:
         logger.info(
             f"[qwen3-pool] runtime={runtime.name} → Qwen3PoolTranscriber multi-process pool "
