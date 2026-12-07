@@ -5,6 +5,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
 import pytest
 
 from src.core.qwen3.asr import ASRResult, _run_asr_loaded_audio, build_qwen_context
@@ -71,10 +72,11 @@ async def test_qwen_transcriber_context_matrix(
         captured["context"] = kwargs["context"]
         return _asr_result()
 
-    def fake_word_align(_path, _chunks, segments, _language, _task_id):
+    def fake_word_align(_path, _chunks, segments, _language, _task_id, _audio=None):
         return segments, {"enabled": True, "total_words": 0}
 
     with patch("src.core.qwen3_transcriber.run_asr", side_effect=fake_run_asr), \
+         patch("src.core.qwen3_transcriber.decode_audio_16k", return_value=SimpleNamespace(samples=np.zeros(16000, dtype=np.float32))), \
          patch("src.core.qwen3_transcriber.build_engine", return_value=object()), \
          patch("src.core.qwen3_transcriber.calculate_file_hash", new=AsyncMock(return_value="h")), \
          patch("src.core.qwen3_transcriber.run_diarization_dispatched", return_value=[

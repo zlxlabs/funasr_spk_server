@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import threading
 import time
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from loguru import logger
@@ -36,6 +36,14 @@ def _asr_ok() -> ASRResult:
         rtf=0.1,
         peak_rss_mb=1.0,
         rss_delta_mb=0.1,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _stub_decode(monkeypatch):
+    monkeypatch.setattr(
+        "src.core.qwen3_transcriber.decode_audio_16k",
+        lambda _path: MagicMock(samples=[]),
     )
 
 

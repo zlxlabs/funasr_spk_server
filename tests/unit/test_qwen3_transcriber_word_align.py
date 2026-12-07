@@ -57,6 +57,7 @@ def _make_transcriber(**overrides):
 
 
 _COMMON_PATCHES = lambda: [
+    patch("src.core.qwen3_transcriber.decode_audio_16k", return_value=MagicMock(samples=[])),
     patch("src.core.qwen3_transcriber.run_asr", return_value=_asr_with_chunks()),
     patch("src.core.qwen3_transcriber.run_diarization_dispatched", return_value=_turns()),
     patch("src.core.qwen3_transcriber.build_engine", return_value=object()),

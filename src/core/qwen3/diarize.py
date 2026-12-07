@@ -83,6 +83,7 @@ def run_diarization(
     provider: str = "cpu",
     min_duration_on: float = 0.3,
     min_duration_off: float = 0.5,
+    audio: Optional[np.ndarray] = None,
 ) -> list[dict]:
     """对音频跑 sherpa-onnx-offline-speaker-diarization.
 
@@ -110,7 +111,8 @@ def run_diarization(
         min_duration_off=min_duration_off,
     )
 
-    audio, _sr = _load_audio_mono_16k(audio_path)
+    if audio is None:
+        audio, _sr = _load_audio_mono_16k(audio_path)
     logger.debug(
         f"sherpa diarize start: audio_len={len(audio)/TARGET_SAMPLE_RATE:.2f}s "
         f"num_speakers={num_speakers} threshold={cluster_threshold} "
@@ -136,6 +138,7 @@ def run_diarization_dispatched(
     min_duration_off: float = 0.5,
     backend: Optional[str] = None,
     step_samples: Optional[int] = None,
+    audio: Optional[np.ndarray] = None,
 ) -> list[dict]:
     """根据 runtime / env / 显式 backend 参数选 sherpa 或 ort_cuda 跑 diarize.
 
@@ -154,6 +157,7 @@ def run_diarization_dispatched(
 
     # Card A3: None 时不带 kwarg (backend 函数各自默认), 保证测试桩兼容
     step_kw = {"step_samples": step_samples} if step_samples is not None else {}
+    audio_kw = {"audio": audio} if audio is not None else {}
 
     if backend == "ort_cuda":
         from src.core.qwen3.diarize_ort import run_diarization_ort_cuda
@@ -167,6 +171,7 @@ def run_diarization_dispatched(
             min_duration_on=min_duration_on,
             min_duration_off=min_duration_off,
             **step_kw,
+            **audio_kw,
         )
 
     if backend == "ort_cpu":
@@ -182,6 +187,7 @@ def run_diarization_dispatched(
             min_duration_off=min_duration_off,
             num_threads=num_threads,
             **step_kw,
+            **audio_kw,
         )
 
     if backend == "sherpa" and step_samples is not None and step_samples != 16000:
@@ -198,4 +204,5 @@ def run_diarization_dispatched(
         provider=provider,
         min_duration_on=min_duration_on,
         min_duration_off=min_duration_off,
+        **audio_kw,
     )

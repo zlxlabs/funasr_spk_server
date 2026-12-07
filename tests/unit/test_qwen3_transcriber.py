@@ -13,8 +13,19 @@ from typing import List
 from unittest.mock import patch, AsyncMock
 
 import pytest
+import numpy as np
 
 from src.core.qwen3.asr import ASRResult, WordItem
+from src.core.qwen3.audio_io import DecodedAudio
+
+
+@pytest.fixture(autouse=True)
+def _stub_decode(monkeypatch):
+    import src.core.qwen3_transcriber as tx_mod
+    monkeypatch.setattr(
+        tx_mod, "decode_audio_16k",
+        lambda path: DecodedAudio(samples=np.zeros(16000, dtype=np.float32), source_path=path),
+    )
 
 
 # ==================== 测试桩 ====================

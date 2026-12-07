@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from loguru import logger
@@ -43,6 +43,7 @@ def _install_outer_stubs(monkeypatch, transcriber) -> None:
     import src.core.qwen3_transcriber as module
 
     monkeypatch.setattr(module, "build_engine", lambda _path: object())
+    monkeypatch.setattr(module, "decode_audio_16k", lambda _path: MagicMock(samples=[]))
     monkeypatch.setattr(module, "run_asr", lambda *args, **kwargs: _asr_result())
     monkeypatch.setattr(
         module,
@@ -70,7 +71,7 @@ async def test_transcribe_runs_cluster_merge_off_loop_and_keeps_loop_scheduling(
     observed_thread_ids = []
     loop_ticks_during_merge = 0
 
-    def slow_cluster_merge(turns, _audio_path, _cfg, *, extractor_fn=None):
+    def slow_cluster_merge(turns, _audio_path, _cfg, *, extractor_fn=None, audio_16k=None):
         observed_thread_ids.append(threading.get_ident())
         merge_started.set()
         try:
