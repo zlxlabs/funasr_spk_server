@@ -1,0 +1,226 @@
+"""Qwen3 vLLM HTTP 侧车批解码后端单测 (Card C2).
+
+覆盖核心行为契约:
+1. PCM16 WAV 编码头与采样数准确, `<asr_text>` 语种前缀清洗干净。
+2. VllmAsrEngine 并发调度多 chunk (受 max_concurrency 限流), 严格保序返回,
+   自动透传 terms/context 到 system 消息, 支持 auto 语种与 transcriptions 端点。
+3. 瞬态 5xx/连接抖动重试一次; 持续失败 fail-loud 抛 QWEN3-VLLM-REQUEST-FAILED。
+4. Config 校验: asr_backend=vllm 非法 URL/空模型名 fail-fast; env 覆盖生效。
+5. 缓存配方隔离: build_qwen3_run_recipe 对 vllm 生成 vllm-<hash>, 不与 gguf/mlx 混命中。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import wave
+import io
+from unittest.mock import patch
+
+import httpx
+import numpy as np
+import pytest
+
+
+def test_encode_pcm16_wav_bytes_and_strip_asr_tags():
+    from src.core.qwen3.asr_vllm import encode_pcm16_wav_bytes, strip_qwen3_asr_tags
+
+    audio = np.array([-1.5, -0.5, 0.0, 0.5, 1.5], dtype=np.float32)
+    raw = encode_pcm16_wav_bytes(audio, sr=16000)
+    with wave.open(io.BytesIO(raw), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 16000
+        assert wf.getnframes() == 5
+
+    assert strip_qwen3_asr_tags("language Chinese<asr_text>你好，世界。") == "你好，世界。"
+    assert strip_qwen3_asr_tags("language English<asr_text>Hello NeurIPS 2026.") == "Hello NeurIPS 2026."
+    assert strip_qwen3_asr_tags("  普通文本无标签  ") == "普通文本无标签"
+    assert strip_qwen3_asr_tags("") == ""
+
+
+def test_vllm_chat_engine_concurrent_ordered_with_context_and_concurrency_cap(tmp_path):
+    """并发发多 chunk 到 mock /v1/chat/completions: 保序、透传 context、限流不超并发上限."""
+    import soundfile as sf
+    from src.core.qwen3.asr_vllm import VllmAsrEngine, run_asr_vllm
+
+    # 写 65s 音频 + chunk_sec=30s → 切成 3~4 段
+    sr = 16000
+    audio = np.zeros(sr * 65, dtype=np.float32)
+    wav_path = tmp_path / "long_65s.wav"
+    sf.write(str(wav_path), audio, sr)
+
+    in_flight = 0
+    peak_in_flight = 0
+    seen_payloads: list[dict] = []
+    call_idx = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, peak_in_flight, call_idx
+        assert request.url.path == "/v1/chat/completions"
+        assert request.headers.get("authorization") == "Bearer secret-k"
+        payload = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(payload)
+        my_idx = call_idx
+        call_idx += 1
+
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            # 故意让靠前请求更慢, 验证返回顺序严格按输入 chunk 排序而非完成先后
+            await asyncio.sleep(0.03 if my_idx == 0 else 0.005)
+        finally:
+            in_flight -= 1
+
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": f"language Chinese<asr_text>第{my_idx}段文本"}}
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    engine = VllmAsrEngine(
+        base_url="http://127.0.0.1:8000",
+        model_id="Qwen/Qwen3-ASR-1.7B",
+        api_key="secret-k",
+        max_concurrency=2,
+        chunk_sec=30.0,
+        timeout_sec=10.0,
+        endpoint="chat",
+        transport=transport,
+    )
+
+    res = run_asr_vllm(
+        str(wav_path), engine, language="auto", temperature=0.0, context="专有名词: 人工智能"
+    )
+    assert res.backend == "vllm"
+    assert len(res.chunks) >= 3
+    assert peak_in_flight <= 2
+    assert [c.text for c in res.chunks] == [f"第{i}段文本" for i in range(len(res.chunks))]
+    assert res.text == "".join(f"第{i}段文本" for i in range(len(res.chunks)))
+    # 验证 context 进入 system message 且 audio_url 为 data:audio/wav;base64
+    first_msgs = seen_payloads[0]["messages"]
+    assert first_msgs[0] == {"role": "system", "content": "专有名词: 人工智能"}
+    user_parts = first_msgs[1]["content"]
+    assert user_parts[0]["type"] == "audio_url"
+    assert user_parts[0]["audio_url"]["url"].startswith("data:audio/wav;base64,")
+
+
+def test_vllm_transcriptions_endpoint_and_language_mapping(tmp_path):
+    """endpoint='transcriptions' 走 /v1/audio/transcriptions; language=auto 不传, Chinese→zh."""
+    import soundfile as sf
+    from src.core.qwen3.asr_vllm import VllmAsrEngine, run_asr_vllm
+
+    wav_path = tmp_path / "short_5s.wav"
+    sf.write(str(wav_path), np.zeros(16000 * 5, dtype=np.float32), 16000)
+
+    seen_bodies: list[bytes] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/audio/transcriptions"
+        seen_bodies.append(request.content)
+        return httpx.Response(200, json={"text": "Hello world."})
+
+    engine = VllmAsrEngine(
+        base_url="http://127.0.0.1:8000/",
+        model_id="Qwen/Qwen3-ASR-1.7B",
+        endpoint="transcriptions",
+        transport=httpx.MockTransport(handler),
+    )
+
+    r_auto = run_asr_vllm(str(wav_path), engine, language="auto")
+    assert r_auto.text == "Hello world."
+    assert b'name="language"' not in seen_bodies[0]
+
+    r_zh = run_asr_vllm(str(wav_path), engine, language="Chinese")
+    assert r_zh.text == "Hello world."
+    assert b'name="language"' in seen_bodies[1]
+    assert b"\r\n\r\nzh\r\n" in seen_bodies[1]
+
+
+def test_vllm_transient_503_retries_once_and_persistent_500_fails_loud(tmp_path):
+    import soundfile as sf
+    from src.core.qwen3.asr_vllm import VLLM_REQUEST_FAILED, VllmAsrEngine, run_asr_vllm
+
+    wav_path = tmp_path / "s.wav"
+    sf.write(str(wav_path), np.zeros(16000 * 2, dtype=np.float32), 16000)
+
+    # 1. 首次 503，重试成功
+    attempts = 0
+
+    async def flaky(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, text="busy")
+        return httpx.Response(200, json={"choices": [{"message": {"content": "恢复成功"}}]})
+
+    eng_ok = VllmAsrEngine(
+        base_url="http://127.0.0.1:8000",
+        model_id="Qwen/Qwen3-ASR-1.7B",
+        endpoint="chat",
+        transport=httpx.MockTransport(flaky),
+    )
+    assert run_asr_vllm(str(wav_path), eng_ok, language="auto").text == "恢复成功"
+    assert attempts == 2
+
+    # 2. 持续 500 必须 fail-loud 抛错，绝不静默返回空串
+    async def always_500(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="internal error")
+
+    eng_bad = VllmAsrEngine(
+        base_url="http://127.0.0.1:8000",
+        model_id="Qwen/Qwen3-ASR-1.7B",
+        endpoint="chat",
+        transport=httpx.MockTransport(always_500),
+    )
+    with pytest.raises(RuntimeError, match=VLLM_REQUEST_FAILED):
+        run_asr_vllm(str(wav_path), eng_bad, language="auto")
+
+
+def test_vllm_config_env_override_validation_and_cache_recipe(monkeypatch):
+    from src.core.config import Config
+    from src.core.database import build_qwen3_run_recipe
+    from src.core.qwen3.vllm_config import VLLM_CONFIG_INVALID, validate_qwen3_vllm_runtime
+
+    monkeypatch.setenv("FUNASR_DEFAULT_ENGINE", "qwen3")
+    monkeypatch.setenv("FUNASR_QWEN3_ASR_BACKEND", "vllm")
+    monkeypatch.setenv("FUNASR_QWEN3_VLLM_BASE_URL", "http://127.0.0.1:8012")
+    monkeypatch.setenv("FUNASR_QWEN3_VLLM_MODEL_ID", "Qwen/Qwen3-ASR-1.7B")
+    monkeypatch.setenv("FUNASR_QWEN3_VLLM_MAX_CONCURRENCY", "16")
+    monkeypatch.setenv("FUNASR_QWEN3_VLLM_CHUNK_SEC", "25.0")
+    monkeypatch.setenv("FUNASR_QWEN3_VLLM_ENDPOINT", "transcriptions")
+
+    cfg = Config.load_from_file(strict=False)
+    assert cfg.qwen3.asr_backend == "vllm"
+    assert cfg.qwen3.vllm_base_url == "http://127.0.0.1:8012"
+    assert cfg.qwen3.vllm_max_concurrency == 16
+    assert cfg.qwen3.vllm_chunk_sec == 25.0
+    assert cfg.qwen3.vllm_endpoint == "transcriptions"
+
+    errs: list[str] = []
+    validate_qwen3_vllm_runtime(cfg, errs)
+    assert errs == []
+
+    # 非法 base_url 必须 fail-fast
+    cfg.qwen3.vllm_base_url = "ftp://bad"
+    validate_qwen3_vllm_runtime(cfg, errs)
+    assert any(VLLM_CONFIG_INVALID in e for e in errs)
+
+    # 缓存配方隔离: vllm 返回 vllm-<12hex>, 与 gguf/mlx 互异
+    r_vllm = build_qwen3_run_recipe(
+        asr_backend="vllm",
+        diarize=True,
+        diarize_backend="ort_cuda",
+        step_sec=2.0,
+        vllm_model_id="Qwen/Qwen3-ASR-1.7B",
+        vllm_chunk_sec=30.0,
+        vllm_endpoint="chat",
+    )
+    r_gguf = build_qwen3_run_recipe(
+        asr_backend="gguf", diarize=True, diarize_backend="ort_cuda", step_sec=2.0
+    )
+    assert r_vllm is not None and r_vllm.startswith("vllm-")
+    assert r_vllm != r_gguf

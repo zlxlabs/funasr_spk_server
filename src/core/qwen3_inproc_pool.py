@@ -203,11 +203,15 @@ def _default_transcriber_factory():
         word_align_preflight_enabled=q.word_align_preflight_enabled,
         word_align_preflight_free_mib=q.word_align_preflight_free_mib,
         word_align_sidecar_enabled=q.word_align_sidecar_enabled,
-        # Card A2: MLX 批处理后端配置透传 (与 get_qwen3_transcriber 字段映射一致)
+        # Card A2/C2: MLX / vLLM 批处理后端配置透传 (与 get_qwen3_transcriber 字段映射一致)
         asr_backend=q.asr_backend,
         mlx_model_id=q.mlx_model_id, mlx_quant_bits=q.mlx_quant_bits,
         mlx_batch_size=q.mlx_batch_size, mlx_chunk_sec=q.mlx_chunk_sec,
         diarize_step_sec=q.diarize_step_sec,
+        vllm_base_url=q.vllm_base_url, vllm_model_id=q.vllm_model_id,
+        vllm_api_key=q.vllm_api_key, vllm_max_concurrency=q.vllm_max_concurrency,
+        vllm_chunk_sec=q.vllm_chunk_sec, vllm_timeout_sec=q.vllm_timeout_sec,
+        vllm_endpoint=q.vllm_endpoint,
     )
     tx.embedding_model = q.embedding_model
     return tx

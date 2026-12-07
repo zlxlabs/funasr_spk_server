@@ -16,6 +16,12 @@ from typing import Any, Dict, List, Literal
 
 from pydantic import BaseModel, Field
 
+from src.core.qwen3.vllm_config import (
+    Qwen3VllmConfigMixin,
+    apply_qwen3_vllm_env_overrides,
+    validate_qwen3_vllm_runtime,
+)
+
 # 卡面锁定的错误/日志标记字面量 (失败可见性 grep 锚点)
 MLX_UNSUPPORTED_RUNTIME = "QWEN3-MLX-UNSUPPORTED-RUNTIME"
 MLX_DEPENDENCY_MISSING = "QWEN3-MLX-DEPENDENCY-MISSING"
@@ -35,15 +41,17 @@ _MLX_ENV_FIELDS = (
 _MLX_REQUIRED_MODULES = ("mlx", "mlx_qwen3_asr")
 
 
-class Qwen3MlxConfigMixin(BaseModel):
-    """Qwen3Config 的 MLX 后端字段混入 (Card A2).
+class Qwen3MlxConfigMixin(Qwen3VllmConfigMixin):
+    """Qwen3Config 的 MLX / vLLM 批解码后端字段混入 (Card A2 / C2).
 
-    asr_backend: "gguf" (vendor llama.cpp, 默认/兼容路径) | "mlx" (MLX Q4 真批处理).
+    asr_backend: "gguf" (vendor llama.cpp, 默认/兼容路径)
+               | "mlx" (Apple Silicon MLX Q4 真批处理)
+               | "vllm" (CUDA vLLM HTTP 侧车连续批解码).
     mlx_quant_bits: 0=不量化, 4/8=Q4/Q8 (mlx.nn.quantize group_size=64).
     mlx_batch_size: 左填充真批处理 batch (>=1); mlx_chunk_sec: 低能量切分单段上限 (>0).
     """
 
-    asr_backend: Literal["gguf", "mlx"] = "gguf"
+    asr_backend: Literal["gguf", "mlx", "vllm"] = "gguf"
     mlx_model_id: str = "Qwen/Qwen3-ASR-1.7B"
     mlx_quant_bits: Literal[0, 4, 8] = 4
     mlx_batch_size: int = Field(default=16, ge=1)
@@ -97,25 +105,27 @@ class MlxThreadExecutor:
 
 
 def apply_qwen3_mlx_env_overrides(qwen3_dict: Dict[str, Any], override_fn) -> None:
-    """把 5 个 MLX 字段的 env 覆盖注入 qwen3 配置 dict.
+    """把 MLX / vLLM 字段的 env 覆盖注入 qwen3 配置 dict.
 
     override_fn 是 ``Config._override_if_set`` (签名 (dict, key, env, converter=None)),
     由 config.py 传入 — 保持优先级链 defaults < config.json < profile < env 不变.
     """
     for key, env_name, converter in _MLX_ENV_FIELDS:
         override_fn(qwen3_dict, key, env_name, converter)
+    apply_qwen3_vllm_env_overrides(qwen3_dict, override_fn)
 
 
 def validate_qwen3_mlx_runtime(config, runtime, errors: List[str]) -> None:
-    """启动校验: default_engine=qwen3 且 asr_backend=mlx 时 fail-fast.
+    """启动校验: default_engine=qwen3 时校验 mlx / vllm 后端前提 (fail-fast).
 
-    - runtime.name != "mac_ane" → MLX 后端仅支持 Apple Silicon, 追加
-      QWEN3-MLX-UNSUPPORTED-RUNTIME 错误;
-    - 缺 mlx / mlx_qwen3_asr 依赖 → 追加 QWEN3-MLX-DEPENDENCY-MISSING 错误.
-
-    asr_backend="gguf" 或 default_engine != "qwen3" 时完全 no-op.
+    - asr_backend=mlx: 非 mac_ane → QWEN3-MLX-UNSUPPORTED-RUNTIME; 缺依赖 → QWEN3-MLX-DEPENDENCY-MISSING.
+    - asr_backend=vllm: 非法 URL / 空模型 ID → QWEN3-VLLM-CONFIG-INVALID.
+    - asr_backend=gguf 或 default_engine != "qwen3" 时完全 no-op.
     """
     if config.transcription.default_engine != "qwen3":
+        return
+    if config.qwen3.asr_backend == "vllm":
+        validate_qwen3_vllm_runtime(config, errors)
         return
     if config.qwen3.asr_backend != "mlx":
         return

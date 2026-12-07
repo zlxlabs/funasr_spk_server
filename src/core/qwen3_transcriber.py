@@ -24,6 +24,7 @@ from loguru import logger
 
 from src.core.qwen3.asr import build_engine, build_qwen_context, run_asr
 from src.core.qwen3.asr_mlx import build_mlx_engine, run_asr_mlx
+from src.core.qwen3.asr_vllm import build_vllm_engine, run_asr_vllm
 from src.core.qwen3.cluster_merge import apply_cluster_centroid_merge
 from src.core.qwen3.diarize import (
     _load_audio_mono_16k,
@@ -373,9 +374,12 @@ class Qwen3DiarizeTranscriber:
         word_align_preflight_enabled: bool = True,
         word_align_preflight_free_mib: int = 4608,
         word_align_sidecar_enabled: bool = True,
-        # Card A2: MLX 批处理 ASR 后端选项 (默认 gguf 零行为变化); A3: diarize 步长秒
+        # Card A2: MLX 批处理 ASR 后端选项 (默认 gguf 零行为变化); A3: diarize 步长秒; C2: vLLM HTTP 侧车
         asr_backend="gguf", mlx_model_id="Qwen/Qwen3-ASR-1.7B", mlx_quant_bits=4,
         mlx_batch_size=16, mlx_chunk_sec=30.0, diarize_step_sec=1.0,
+        vllm_base_url="http://127.0.0.1:8000", vllm_model_id="Qwen/Qwen3-ASR-1.7B",
+        vllm_api_key="", vllm_max_concurrency=32, vllm_chunk_sec=30.0,
+        vllm_timeout_sec=120.0, vllm_endpoint="chat",
     ):
         self.asr_model_dir = asr_model_dir
         self.segmentation_model = segmentation_model
@@ -420,6 +424,10 @@ class Qwen3DiarizeTranscriber:
         self.mlx_model_id, self.mlx_quant_bits = mlx_model_id, mlx_quant_bits
         self.mlx_batch_size, self.mlx_chunk_sec = mlx_batch_size, mlx_chunk_sec
         self.diarize_step_sec = diarize_step_sec
+        self.vllm_base_url, self.vllm_model_id = vllm_base_url, vllm_model_id
+        self.vllm_api_key, self.vllm_max_concurrency = vllm_api_key, vllm_max_concurrency
+        self.vllm_chunk_sec, self.vllm_timeout_sec = vllm_chunk_sec, vllm_timeout_sec
+        self.vllm_endpoint = vllm_endpoint
         # Card A3: mlx 后端所有 ASR 调用钉在同一专职线程 (Metal stream 线程亲和)
         self._mlx_exec = MlxThreadExecutor() if asr_backend == "mlx" else None
 
@@ -743,6 +751,21 @@ class Qwen3DiarizeTranscriber:
                     batch_size=self.mlx_batch_size,
                     chunk_sec=self.mlx_chunk_sec,
                 )
+            elif self.asr_backend == "vllm":
+                logger.info(
+                    f"首次构造 vLLM HTTP ASR 引擎(base_url={self.vllm_base_url}, "
+                    f"model_id={self.vllm_model_id}, concurrency={self.vllm_max_concurrency}, "
+                    f"endpoint={self.vllm_endpoint})"
+                )
+                self._asr_engine = build_vllm_engine(
+                    base_url=self.vllm_base_url,
+                    model_id=self.vllm_model_id,
+                    api_key=self.vllm_api_key,
+                    max_concurrency=self.vllm_max_concurrency,
+                    chunk_sec=self.vllm_chunk_sec,
+                    timeout_sec=self.vllm_timeout_sec,
+                    endpoint=self.vllm_endpoint,
+                )
             else:
                 logger.info(f"首次构造 Qwen3-ASR 引擎(asr_model_dir={self.asr_model_dir})")
                 self._asr_engine = build_engine(self.asr_model_dir)
@@ -752,6 +775,11 @@ class Qwen3DiarizeTranscriber:
         """按 asr_backend 分发单次 ASR (线程池内跑; gguf 直调模块级 run_asr 保 patch 兼容)."""
         if self.asr_backend == "mlx":
             return run_asr_mlx(
+                audio_path, engine,
+                language=self.language, temperature=self.temperature, context=context,
+            )
+        if self.asr_backend == "vllm":
+            return run_asr_vllm(
                 audio_path, engine,
                 language=self.language, temperature=self.temperature, context=context,
             )
@@ -1203,6 +1231,10 @@ def get_qwen3_transcriber() -> Qwen3DiarizeTranscriber:
         mlx_model_id=q.mlx_model_id, mlx_quant_bits=q.mlx_quant_bits,
         mlx_batch_size=q.mlx_batch_size, mlx_chunk_sec=q.mlx_chunk_sec,
         diarize_step_sec=q.diarize_step_sec,
+        vllm_base_url=q.vllm_base_url, vllm_model_id=q.vllm_model_id,
+        vllm_api_key=q.vllm_api_key, vllm_max_concurrency=q.vllm_max_concurrency,
+        vllm_chunk_sec=q.vllm_chunk_sec, vllm_timeout_sec=q.vllm_timeout_sec,
+        vllm_endpoint=q.vllm_endpoint,
     )
     # transcriber 需要 embedding_model 字段 (build_embedding_extractor_fn 鸭子类型读)
     _qwen3_singleton.embedding_model = q.embedding_model

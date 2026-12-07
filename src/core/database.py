@@ -39,6 +39,9 @@ def build_qwen3_run_recipe(
     mlx_revision: Optional[str] = None,
     mlx_quant_bits: Optional[int] = None,
     mlx_chunk_sec: Optional[float] = None,
+    vllm_model_id: Optional[str] = None,
+    vllm_chunk_sec: Optional[float] = None,
+    vllm_endpoint: Optional[str] = None,
 ) -> Optional[str]:
     """生成 qwen3 缓存的运行配方 ID (纯函数, 确定性) — Card A1 目标 3 / Card A2 扩展.
 
@@ -73,6 +76,18 @@ def build_qwen3_run_recipe(
             summary += f" diarize_backend={diarize_backend or 'auto'} step={step_sec:g}"
         digest = hashlib.sha256(summary.encode("utf-8")).hexdigest()[:12]
         return f"mlx-{digest}"
+    if asr_backend == "vllm":
+        def _fmt_v(value):
+            return f"{value:g}" if isinstance(value, (int, float)) else str(value)
+
+        summary = (
+            f"asr=vllm model={vllm_model_id} chunk={_fmt_v(vllm_chunk_sec)} "
+            f"endpoint={vllm_endpoint or 'chat'}"
+        )
+        if diarize:
+            summary += f" diarize_backend={diarize_backend or 'auto'} step={step_sec:g}"
+        digest = hashlib.sha256(summary.encode("utf-8")).hexdigest()[:12]
+        return f"vllm-{digest}"
     if diarize:
         summary = (
             f"asr={asr_backend} diarize_backend={diarize_backend or 'auto'} "
@@ -116,6 +131,16 @@ def _qwen3_effective_run_recipe(options) -> Optional[str]:
             mlx_revision=resolve_cached_mlx_revision(q.mlx_model_id),
             mlx_quant_bits=q.mlx_quant_bits,
             mlx_chunk_sec=q.mlx_chunk_sec,
+        )
+    if getattr(q, "asr_backend", "gguf") == "vllm":
+        return build_qwen3_run_recipe(
+            asr_backend="vllm",
+            diarize=options.diarize,
+            diarize_backend=_env_diarize_backend_override(),
+            step_sec=step_sec,
+            vllm_model_id=getattr(q, "vllm_model_id", "Qwen/Qwen3-ASR-1.7B"),
+            vllm_chunk_sec=getattr(q, "vllm_chunk_sec", 30.0),
+            vllm_endpoint=getattr(q, "vllm_endpoint", "chat"),
         )
     return build_qwen3_run_recipe(
         asr_backend="gguf",
