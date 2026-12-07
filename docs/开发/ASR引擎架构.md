@@ -90,3 +90,31 @@ Qwen3 diarize 有 **两个 backend 实现**，通过 `src/core/qwen3/diarize.py:
 
 `src/core/qwen3_worker_process.py` 对 sherpa-supported 格式（`{.wav, .flac, .ogg, .mp3, .opus}`）**跳过** ffmpeg `convert_to_wav`，仅 m4a/aac/mp4/mov/webm 走转码（sherpa libsndfile/librosa fallback 读不了）。**不要为了"统一"把所有格式都 ffmpeg 转 wav** — 调研（`docs/开发/archive/spk-over-detect-归因调研结果.md`）证明 ffmpeg→wav 即使保持 16kHz mono 也会改变 audio 字节，通过 pyannote+TitaNet embedding 放大，触发 sherpa diarize FastClustering over-detect（60min-2spk 真实场景 → 4 spk）。
 
+## 2026-12 加速演进（MLX / vLLM / ORT-CUDA / FunASR 批化）
+
+在不破坏原有 `gguf` / `funasr` 兼容契约的前提下，双引擎均已完成百倍速量级演进：
+
+1. **Qwen3 三 ASR 后端路由**（`config.qwen3.asr_backend`，默认 `gguf` 保持兼容）：
+   - **`mlx`**（`src/core/qwen3/asr_mlx.py` + `mlx_config.py`，Apple Silicon）：低能量 30s 切分 + 左填充动态真批解码（`mlx_batch_size=16`，支持 Q4/Q8/FP16）+ 专用单线程 `MlxThreadExecutor` 保障 Metal stream 亲和；配合 `ort_cpu` 多线程 TitaNet（`enable_cpu_mem_arena=False` 防堆内存囤积）与 `diarize_step_sec=2.0`。
+   - **`vllm`**（`src/core/qwen3/asr_vllm.py` + `vllm_config.py` + `scripts/start_vllm_asr.sh`，Linux CUDA）：通过独立进程 `vllm serve` HTTP 侧车物理隔离 PyTorch/cuDNN 与主进程 `onnxruntime-gpu`；`httpx.AsyncClient` 并发调度 30s 低能量切片并严格保序拼回（复用 `_join_chunk_texts` 防英文跨块粘连），支持 `/v1/chat/completions`（透传 `terms`）与 `/v1/audio/transcriptions`（完整 58 语种 + BCP-47 地区码规范化，不支持语种 fail-loud）。
+   - **缓存配方隔离**：`database.build_qwen3_run_recipe` 对 `mlx` / `vllm` / 非 1.0 `diarize_step_sec` 自动生成独立 recipe hash（`vllm` 配方纳入规范化 `vllm_base_url`），避免与 `gguf` 混命中。
+2. **`ort_cuda` 说话人区分加速与 12GB 显存硬化**（`src/core/qwen3/diarize_ort.py`）：
+   - CUDA EP 统一启用 `cudnn_conv_algo_search=HEURISTIC` + `arena_extend_strategy=kSameAsRequested`，TitaNet 关闭 `enable_mem_pattern`；
+   - 精确同长（`tol=0`，`TITANET_CUDA_EXACT_BATCH_SIZE=4`）批量推理 + 8 线程有界预取梅尔提取（禁止零填充混批——padding 8 帧余弦即降至 0.899，精确同长保证 `cos=1.000000`）；
+   - `cluster_merge` 复用 `ort_cuda` TitaNet session 且默认 `max_segment_sec=10.0`（对齐 pyannote 10s 窗，超长段等宽拆窗平均，根治 100-200s 长段在 12GB 共存卡上触发 `Concat_4` ~400MB 峰值 OOM）。
+3. **FunASR 热池与批化加速**（`src/core/funasr_perf_config.py` + `src/core/patches/funasr_perf_patch.py`）：
+   - 有界任务复用（`worker_max_tasks`）+ 跨平台 RSS 看门狗（`worker_max_rss_mb`）+ 静音预热（`worker_warmup_enabled`）；
+   - 推理三联加速：`batch_size_s=1200` / `batch_size_threshold_s=120`、标点 `punc_split_size=100`、cam++ 说话人嵌入 `spk_batch_size=256`。
+
+### 60 分钟真实中文播客端到端实测对照
+
+| 平台 | 引擎与配置 | 模式 | 优化前 | 优化后 | 实时倍率 |
+|---|---|---|---|---|---|
+| Mac Studio M1 Max | `qwen3` (`mlx` Q8 B=16) | 纯转写 | ~450s | **18.7s** | **192× RT** |
+| Mac Studio M1 Max | `qwen3` (`mlx` + `ort_cpu` step=2s) | 带说话人（生产） | ~450s | **41.6s** | **86.5× RT** |
+| Mac Studio M1 Max | `funasr` (b=1200/t=120 + patches) | 带说话人 | 122.0s | **42.3s** | **85.1× RT** |
+| RTX 3060 12GB | `funasr` (b=1200/t=120 + patches) | 带说话人 | 69.9s | **24.9s** | **144.5× RT** |
+| RTX 3060 12GB | `qwen3` (`vllm` BF16 c=32) | 纯转写 | ~165s | **30.8s** | **117.1× RT** |
+| RTX 3060 12GB | `ort_cuda` 独立 diarize (step=2s) | 纯说话人区分 | 105.4s | **18.8s** | **191.0× RT** |
+| RTX 3060 12GB | `qwen3` (`vllm` + `ort_cuda` step=2s) | 全流程带说话人 | ~170s | **73.9s**（核心并行 **46.7s**） | **48.7× / 77.2× RT** |
+
