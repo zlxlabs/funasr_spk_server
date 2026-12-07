@@ -328,6 +328,93 @@ class TestVendorLoadAudioNumpyLock:
         assert vendor_audio._DECODE_LOCK is audio_io._DECODE_LOCK
 
 
+def _entry_calls_faulthandler(rel_path: str) -> bool:
+    """AST 检查入口文件的 __main__ 守卫块内是否直接调用了 enable_faulthandler()."""
+    tree = ast.parse((_REPO_ROOT / rel_path).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.If):
+            continue
+        t = node.test
+        is_main_guard = (
+            isinstance(t, ast.Compare)
+            and isinstance(t.left, ast.Name)
+            and t.left.id == "__name__"
+            and any(getattr(c, "value", None) == "__main__" for c in t.comparators)
+        )
+        if is_main_guard and any(
+            isinstance(sub, ast.Call)
+            and getattr(sub.func, "id", None) == "enable_faulthandler"
+            for sub in ast.walk(node)
+        ):
+            return True
+    return False
+
+
+class TestFaulthandlerEntry:
+    """服务与 worker 进程入口启用 faulthandler (Refs #71: 原生崩溃打 Python 栈)."""
+
+    @staticmethod
+    def _toggle(disable_first: bool):
+        """快照/恢复 faulthandler 状态; disable_first 时先关再开由调用方控制."""
+        was = faulthandler.is_enabled()
+        if disable_first and was:
+            faulthandler.disable()
+        return was
+
+    def test_run_server_enable_faulthandler_enables(self) -> None:
+        """run_server.enable_faulthandler() 打开后 is_enabled() 为真."""
+        import run_server
+
+        was = self._toggle(disable_first=True)
+        try:
+            run_server.enable_faulthandler()
+            assert faulthandler.is_enabled()
+        finally:
+            if not was:
+                faulthandler.disable()
+
+    def test_worker_process_enable_faulthandler_enables(self) -> None:
+        """qwen3_worker_process.enable_faulthandler() 打开后 is_enabled() 为真."""
+        import src.core.qwen3_worker_process as worker
+
+        was = self._toggle(disable_first=True)
+        try:
+            worker.enable_faulthandler()
+            assert faulthandler.is_enabled()
+        finally:
+            if not was:
+                faulthandler.disable()
+
+    def test_broken_stderr_skips_without_raising(self, monkeypatch) -> None:
+        """stderr 无 fileno 时安全跳过, 不抛异常也不误报已启用."""
+        import run_server
+
+        class _BrokenStderr:
+            def write(self, *args):
+                raise OSError("closed")
+
+        real_stderr = sys.stderr
+        monkeypatch.setattr(sys, "stderr", _BrokenStderr())
+        was = faulthandler.is_enabled()
+        if was:
+            faulthandler.disable()
+        try:
+            run_server.enable_faulthandler()  # 不应抛
+            assert not faulthandler.is_enabled(), "坏 stderr 时误报已启用"
+        finally:
+            sys.stderr = real_stderr  # 先还原 stderr, 再恢复 faulthandler 状态
+            if was:
+                faulthandler.enable()
+
+    def test_run_server_main_guard_invokes_faulthandler(self) -> None:
+        """run_server 的 __main__ 守卫内调用 enable_faulthandler() (入口接线锁定)."""
+        assert _entry_calls_faulthandler("run_server.py")
+
+    def test_worker_main_guard_invokes_faulthandler(self) -> None:
+        """qwen3_worker_process 的 __main__ 守卫内调用 enable_faulthandler()."""
+        assert _entry_calls_faulthandler("src/core/qwen3_worker_process.py")
+
+
 class TestDecodedAudioContract:
     def test_decode_audio_16k_returns_decoded_audio(self, tmp_path) -> None:
         """decode_audio_16k 返回 DecodedAudio: 16k / 单声道 / float32 / source_path."""
