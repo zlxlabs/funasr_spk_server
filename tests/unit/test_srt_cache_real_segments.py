@@ -64,7 +64,8 @@ class TestQwen3SrtCarriesSegments:
     async def test_srt_dict_contains_real_segments(self, qwen3_transcriber, tmp_path):
         audio = tmp_path / "x.wav"
         audio.write_bytes(b"\x00")
-        with patch("src.core.qwen3_transcriber.run_asr", return_value=_fake_asr_result()), \
+        with patch("src.core.qwen3_transcriber.decode_audio_16k", return_value=MagicMock(samples=[])), \
+             patch("src.core.qwen3_transcriber.run_asr", return_value=_fake_asr_result()), \
              patch("src.core.qwen3_transcriber.run_diarization_dispatched", return_value=_fake_turns()), \
              patch("src.core.qwen3_transcriber.build_engine", return_value=object()), \
              patch("src.core.qwen3_transcriber.calculate_file_hash", new=AsyncMock(return_value="h")):

@@ -698,10 +698,7 @@ def run_asr_mlx(
     *,
     audio: Optional[np.ndarray] = None,
 ) -> ASRResult:
-    """MLX 批处理 ASR; audio 未注入时从 audio_file 加载 16kHz mono。
-
-    temperature 仅为接口兼容保留 (固定贪心); 批内坏槽按既有规则单槽重试。
-    """
+    """MLX 批处理 ASR; audio 未注入时自行加载，temperature 仅为接口兼容保留。"""
     proc = psutil.Process()
     rss_before = proc.memory_info().rss
     t0 = time.time()

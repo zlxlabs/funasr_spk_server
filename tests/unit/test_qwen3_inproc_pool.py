@@ -568,8 +568,9 @@ class TestMlxEndToEndChain:
         fake_engine = types.SimpleNamespace(model_id="Qwen/Qwen3-ASR-1.7B")
 
         def fake_run_asr_mlx(audio_file, engine, language="Chinese",
-                             temperature=0.4, context=None):
+                             temperature=0.4, context=None, audio=None):
             assert engine is fake_engine, "ASR 必须拿到 build_mlx_engine 产物"
+            assert audio is not None and len(audio) > 0, "顶层单次解码数组必须注入 MLX ASR"
             return ASRResult(
                 text="你好你好我是说话人一我是说话人二", items=[],
                 chunks=[

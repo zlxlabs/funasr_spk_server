@@ -633,13 +633,9 @@ def _get_cached_ort_session(cache: dict, model_path: str, providers: Optional[li
                             intra_threads: int = 0, inter_threads: int = 0,
                             enable_cpu_mem_arena: Optional[bool] = None,
                             enable_mem_pattern: Optional[bool] = None):
-    """按 (model_path, providers, intra, inter, arena, mem_pattern) key 加载 / cache ORT session.
+    """按模型、provider、线程与内存选项加载并缓存 ORT session。
 
-    intra/inter = 0 表示不设 SessionOptions (ORT 默认线程行为); >0 时显式设置 —
-    ort_cpu backend 用它表达 pyannote intra=num_threads / TitaNet 单段 intra=1.
-    enable_cpu_mem_arena=None 保持 ORT 默认; False 时关闭 CPU memory arena
-    (多线程变长输入下 arena 囤积堆内存不归还, 3h 真机 +4,046 MB RSS)。
-    enable_mem_pattern=False 用于 CUDA 变长 TitaNet 防止 400+ 种输入宽度囤积显存碎片。
+    线程数为 0 保持 ORT 默认；arena/mem_pattern=None 不显式覆盖默认。
     """
     norm_providers = _normalize_providers(providers)
     key = (model_path, _provider_cache_key(norm_providers),
