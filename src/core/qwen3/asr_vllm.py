@@ -32,21 +32,26 @@ from src.core.qwen3.audio_io import load_audio_mono_16k
 VLLM_REQUEST_FAILED = "QWEN3-VLLM-REQUEST-FAILED"
 _ASR_TEXT_TAG = "<asr_text>"
 
-# 常见完整语种名 → ISO-639-1 映射 (供 /v1/audio/transcriptions language 字段使用)
-_LANG_NAME_TO_ISO = {
-    "chinese": "zh",
-    "english": "en",
-    "japanese": "ja",
-    "korean": "ko",
-    "french": "fr",
-    "german": "de",
-    "spanish": "es",
-    "russian": "ru",
-    "cantonese": "yue",
-    "portuguese": "pt",
-    "italian": "it",
-    "arabic": "ar",
+# 与 vLLM Qwen3ASRForConditionalGeneration.supported_languages 对齐的完整 58 语种映射
+_VLLM_SUPPORTED_ISO_LANGUAGES = {
+    "af": "afrikaans", "ar": "arabic", "hy": "armenian", "az": "azerbaijani",
+    "be": "belarusian", "bs": "bosnian", "bg": "bulgarian", "ca": "catalan",
+    "zh": "chinese", "hr": "croatian", "cs": "czech", "da": "danish",
+    "nl": "dutch", "en": "english", "et": "estonian", "fi": "finnish",
+    "fr": "french", "gl": "galician", "de": "german", "el": "greek",
+    "he": "hebrew", "hi": "hindi", "hu": "hungarian", "is": "icelandic",
+    "id": "indonesian", "it": "italian", "ja": "japanese", "kn": "kannada",
+    "kk": "kazakh", "ko": "korean", "lv": "latvian", "lt": "lithuanian",
+    "mk": "macedonian", "ms": "malay", "mr": "marathi", "mi": "maori",
+    "ne": "nepali", "no": "norwegian", "fa": "persian", "pl": "polish",
+    "pt": "portuguese", "ro": "romanian", "ru": "russian", "sr": "serbian",
+    "sk": "slovak", "sl": "slovenian", "es": "spanish", "sw": "swahili",
+    "sv": "swedish", "tl": "tagalog", "ta": "tamil", "th": "thai",
+    "tr": "turkish", "uk": "ukrainian", "ur": "urdu", "vi": "vietnamese",
+    "cy": "welsh",
 }
+_LANG_NAME_TO_ISO = {name: code for code, name in _VLLM_SUPPORTED_ISO_LANGUAGES.items()}
+_LANG_NAME_TO_ISO["cantonese"] = "zh"
 
 
 def encode_pcm16_wav_bytes(audio: np.ndarray, sr: int = 16000) -> bytes:
@@ -86,12 +91,23 @@ def _normalize_vllm_language(language: Optional[str]) -> Optional[str]:
 
 
 def _normalize_iso_language(language: Optional[str]) -> Optional[str]:
-    """将配置/请求语种归一化为 vLLM /v1/audio/transcriptions 接受的 ISO 码（auto→None）。"""
+    """将配置/请求语种归一化为 vLLM /v1/audio/transcriptions 接受的 ISO 码（auto→None）。
+
+    完整覆盖 vLLM Qwen3-ASR 58 语种；若传入不支持的语种名则显式告警并回退自动检测，
+    避免服务端因未知 language 字段报 400。
+    """
     forced = _normalize_vllm_language(language)
     if forced is None:
         return None
     low = forced.lower()
-    return _LANG_NAME_TO_ISO.get(low, low)
+    if low in _VLLM_SUPPORTED_ISO_LANGUAGES:
+        return low
+    if low in _LANG_NAME_TO_ISO:
+        return _LANG_NAME_TO_ISO[low]
+    logger.warning(
+        f"[qwen3-vllm] 不支持的 transcriptions 语种 {language!r}，回退自动语种检测"
+    )
+    return None
 
 
 def build_vllm_chat_payload(
@@ -203,13 +219,29 @@ class VllmAsrEngine:
                         )
 
                 if resp.status_code == 200:
-                    body = resp.json()
+                    try:
+                        body = resp.json()
+                    except ValueError as exc:
+                        last_err = f"invalid JSON body: {exc}"
+                        break
+                    if not isinstance(body, dict):
+                        last_err = f"malformed JSON root type: {type(body).__name__}"
+                        break
                     if self.endpoint == "transcriptions":
-                        raw_text = str(body.get("text") or "")
+                        raw_text = body.get("text")
+                        if not isinstance(raw_text, str):
+                            last_err = f"malformed transcriptions response (missing string 'text'): {str(body)[:200]}"
+                            break
                     else:
-                        choices = body.get("choices") or []
-                        msg = choices[0].get("message", {}) if choices else {}
-                        raw_text = str(msg.get("content") or "")
+                        choices = body.get("choices")
+                        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                            last_err = f"malformed chat response (missing choices[0]): {str(body)[:200]}"
+                            break
+                        msg = choices[0].get("message")
+                        raw_text = msg.get("content") if isinstance(msg, dict) else None
+                        if not isinstance(raw_text, str):
+                            last_err = f"malformed chat response (missing string message.content): {str(body)[:200]}"
+                            break
                     return strip_qwen3_asr_tags(raw_text)
 
                 last_err = f"HTTP {resp.status_code}: {resp.text[:240]}"

@@ -39,6 +39,7 @@ def build_qwen3_run_recipe(
     mlx_revision: Optional[str] = None,
     mlx_quant_bits: Optional[int] = None,
     mlx_chunk_sec: Optional[float] = None,
+    vllm_base_url: Optional[str] = None,
     vllm_model_id: Optional[str] = None,
     vllm_chunk_sec: Optional[float] = None,
     vllm_endpoint: Optional[str] = None,
@@ -80,8 +81,9 @@ def build_qwen3_run_recipe(
         def _fmt_v(value):
             return f"{value:g}" if isinstance(value, (int, float)) else str(value)
 
+        norm_url = (vllm_base_url or "").strip().rstrip("/")
         summary = (
-            f"asr=vllm model={vllm_model_id} chunk={_fmt_v(vllm_chunk_sec)} "
+            f"asr=vllm url={norm_url} model={vllm_model_id} chunk={_fmt_v(vllm_chunk_sec)} "
             f"endpoint={vllm_endpoint or 'chat'}"
         )
         if diarize:
@@ -138,6 +140,7 @@ def _qwen3_effective_run_recipe(options) -> Optional[str]:
             diarize=options.diarize,
             diarize_backend=_env_diarize_backend_override(),
             step_sec=step_sec,
+            vllm_base_url=getattr(q, "vllm_base_url", "http://127.0.0.1:8000"),
             vllm_model_id=getattr(q, "vllm_model_id", "Qwen/Qwen3-ASR-1.7B"),
             vllm_chunk_sec=getattr(q, "vllm_chunk_sec", 30.0),
             vllm_endpoint=getattr(q, "vllm_endpoint", "chat"),

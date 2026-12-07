@@ -139,6 +139,53 @@ def test_vllm_transcriptions_endpoint_and_language_mapping(tmp_path):
     assert b'name="language"' in seen_bodies[1]
     assert b"\r\n\r\nzh\r\n" in seen_bodies[1]
 
+    # 扩展语种表 (例如 Dutch -> nl) 与未知语种安全回退自动检测
+    r_nl = run_asr_vllm(str(wav_path), engine, language="Dutch")
+    assert r_nl.text == "Hello world."
+    assert b"\r\n\r\nnl\r\n" in seen_bodies[2]
+
+    r_unknown = run_asr_vllm(str(wav_path), engine, language="Klingon")
+    assert r_unknown.text == "Hello world."
+    assert b'name="language"' not in seen_bodies[3]
+
+
+def test_vllm_malformed_200_response_fails_loud_while_valid_empty_text_succeeds(tmp_path):
+    """HTTP 200 但响应结构异常必须 fail-loud; 真实静音空串 {"text": ""} 正常返回空串."""
+    import soundfile as sf
+    from src.core.qwen3.asr_vllm import VLLM_REQUEST_FAILED, VllmAsrEngine, run_asr_vllm
+
+    wav_path = tmp_path / "m.wav"
+    sf.write(str(wav_path), np.zeros(16000 * 2, dtype=np.float32), 16000)
+
+    # 1. chat 返回 200 但 choices 为空 → 必须 fail-loud
+    eng_bad_chat = VllmAsrEngine(
+        base_url="http://127.0.0.1:8000",
+        model_id="Qwen/Qwen3-ASR-1.7B",
+        endpoint="chat",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"choices": []})),
+    )
+    with pytest.raises(RuntimeError, match=VLLM_REQUEST_FAILED):
+        run_asr_vllm(str(wav_path), eng_bad_chat, language="auto")
+
+    # 2. transcriptions 返回 200 但缺 text 字段 → 必须 fail-loud
+    eng_bad_tx = VllmAsrEngine(
+        base_url="http://127.0.0.1:8000",
+        model_id="Qwen/Qwen3-ASR-1.7B",
+        endpoint="transcriptions",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"error": "bad"})),
+    )
+    with pytest.raises(RuntimeError, match=VLLM_REQUEST_FAILED):
+        run_asr_vllm(str(wav_path), eng_bad_tx, language="auto")
+
+    # 3. transcriptions 返回合法空串 (静音) → 正常返回 ""
+    eng_silence = VllmAsrEngine(
+        base_url="http://127.0.0.1:8000",
+        model_id="Qwen/Qwen3-ASR-1.7B",
+        endpoint="transcriptions",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"text": ""})),
+    )
+    assert run_asr_vllm(str(wav_path), eng_silence, language="auto").text == ""
+
 
 def test_vllm_transient_503_retries_once_and_persistent_500_fails_loud(tmp_path):
     import soundfile as sf
@@ -209,12 +256,23 @@ def test_vllm_config_env_override_validation_and_cache_recipe(monkeypatch):
     validate_qwen3_vllm_runtime(cfg, errs)
     assert any(VLLM_CONFIG_INVALID in e for e in errs)
 
-    # 缓存配方隔离: vllm 返回 vllm-<12hex>, 与 gguf/mlx 互异
+    # 缓存配方隔离: vllm 返回 vllm-<12hex>, 与 gguf/mlx 互异, 且更换 base_url 必变配方
     r_vllm = build_qwen3_run_recipe(
         asr_backend="vllm",
         diarize=True,
         diarize_backend="ort_cuda",
         step_sec=2.0,
+        vllm_base_url="http://127.0.0.1:8000",
+        vllm_model_id="Qwen/Qwen3-ASR-1.7B",
+        vllm_chunk_sec=30.0,
+        vllm_endpoint="chat",
+    )
+    r_vllm_other_url = build_qwen3_run_recipe(
+        asr_backend="vllm",
+        diarize=True,
+        diarize_backend="ort_cuda",
+        step_sec=2.0,
+        vllm_base_url="http://127.0.0.1:8018",
         vllm_model_id="Qwen/Qwen3-ASR-1.7B",
         vllm_chunk_sec=30.0,
         vllm_endpoint="chat",
@@ -224,3 +282,4 @@ def test_vllm_config_env_override_validation_and_cache_recipe(monkeypatch):
     )
     assert r_vllm is not None and r_vllm.startswith("vllm-")
     assert r_vllm != r_gguf
+    assert r_vllm != r_vllm_other_url
