@@ -6,10 +6,20 @@ import os
 import math
 import shutil
 import subprocess
+import threading
 import numpy as np
 import soundfile as sf
 from pathlib import Path
 from . import logger
+
+# Refs #71: libsndfile 1.2.0 内置 mpeg 解码器初始化非线程安全, 多线程并发
+# sf.info/sf.read 会 SIGBUS。主工程进程内直接复用 src.core.qwen3.audio_io 的
+# 进程级 _DECODE_LOCK (vendor 的 mp3 解码正是 SIGBUS 现场); vendor 包独立运行
+# (无 src 包) 时, 按卡面要求退化为本模块私有锁, 保持可独立导入。
+try:
+    from src.core.qwen3.audio_io import _DECODE_LOCK
+except ImportError:
+    _DECODE_LOCK = threading.Lock()
 
 
 def numpy_resample_poly(x, up, down, window_size=10):
@@ -64,16 +74,22 @@ def resample_audio(audio, sr, target_sr):
 
 
 def load_audio_numpy(audio_path, sample_rate=24000, start_second=None, duration=None):
-    """使用 soundfile + numpy 重采样读取音频"""
-    info = sf.info(audio_path)
-    sr = info.samplerate
-    
-    # 获取偏移量
-    start_frame = int(start_second * sr) if start_second is not None else 0
-    frames = int(duration * sr) if duration is not None else -1
-    
-    audio, sr = sf.read(audio_path, start=start_frame, frames=frames, dtype='float32')
-    
+    """使用 soundfile + numpy 重采样读取音频.
+
+    libsndfile 调用段 (sf.info + sf.read) 在进程级 _DECODE_LOCK 内串行执行
+    (Refs #71, mpeg 解码器初始化非线程安全); 转单声道与 resample_audio 是
+    纯 numpy 计算, 在锁外执行, 不阻塞其他线程解码。
+    """
+    with _DECODE_LOCK:
+        info = sf.info(audio_path)
+        sr = info.samplerate
+
+        # 获取偏移量
+        start_frame = int(start_second * sr) if start_second is not None else 0
+        frames = int(duration * sr) if duration is not None else -1
+
+        audio, sr = sf.read(audio_path, start=start_frame, frames=frames, dtype='float32')
+
     # 转单声道
     if audio.ndim > 1:
         audio = audio.mean(axis=1)

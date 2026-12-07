@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import ast
 import faulthandler
+import importlib
+import importlib.machinery
 import sys
 import threading
 import time
+import types
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
@@ -34,6 +37,29 @@ from src.core.qwen3.audio_io import (
 )
 
 _REPO_ROOT = Path(__file__).parent.parent.parent
+
+
+def _import_vendor_audio():
+    """导入 vendor audio.py, 但绕过其重型包 __init__ (llama 原生库初始化).
+
+    inference/__init__ 顶层执行 llama ctypes init, 单测环境无 bin/libggml.so
+    会直接炸; 注册一个带 logger 属性的包模块替代 __init__ 执行 (真实 __init__
+    的 logger 同样来自 `from .. import logger`), audio.py 本体仍真实加载。
+    用 importlib.import_module 而非 `import x.y.z as v` 语句: 后者的 IMPORT_FROM
+    属性链要求中间包属性已绑定, 而 stub 令 inference 提前入 sys.modules 后,
+    qwen_asr_gguf 永不执行、vendor 上无该属性, 会误报 ImportError。
+    """
+    pkg_name = "src.core.vendor.qwen_asr_gguf.inference"
+    if pkg_name not in sys.modules:
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(_REPO_ROOT / "src/core/vendor/qwen_asr_gguf/inference")]
+        pkg.__spec__ = importlib.machinery.ModuleSpec(pkg_name, None, is_package=True)
+        pkg.__spec__.submodule_search_locations = pkg.__path__
+        from src.core.vendor import logger as vendor_logger
+
+        pkg.logger = vendor_logger
+        sys.modules[pkg_name] = pkg
+    return importlib.import_module("src.core.vendor.qwen_asr_gguf.inference.audio")
 
 
 def _write_wav(tmp_path, sr=TARGET_SAMPLE_RATE, seconds=0.02, channels=1) -> Path:
@@ -196,6 +222,110 @@ class TestDecodeLockConcurrency:
         assert probe.get("lock_free_at_mean") is True, (
             "mean 混音未观察到锁外状态 (探针未触发, 或混音被移入锁内)"
         )
+
+
+class TestVendorLoadAudioNumpyLock:
+    """vendor load_audio_numpy 的 sf.info/sf.read 共用 audio_io._DECODE_LOCK."""
+
+    def test_vendor_shares_audio_io_decode_lock(self) -> None:
+        """vendor 模块的解码锁必须就是 audio_io._DECODE_LOCK (同一进程一把锁)."""
+        vendor_audio = _import_vendor_audio()
+
+        assert vendor_audio._DECODE_LOCK is audio_io._DECODE_LOCK
+
+    def test_vendor_load_audio_numpy_serializes_libsndfile(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        """多线程 vendor load_audio_numpy: sf.info+sf.read 段最大在途并发恒为 1."""
+        vendor_audio = _import_vendor_audio()
+
+        probe = _ConcurrencyProbe(hold=0.08)
+        real_info, real_read = audio_io.sf.info, audio_io.sf.read
+
+        def probing_info(*args, **kwargs):
+            probe.enter()
+            return real_info(*args, **kwargs)
+
+        def probing_read(*args, **kwargs):
+            probe.enter()
+            return real_read(*args, **kwargs)
+
+        monkeypatch.setattr(audio_io.sf, "info", probing_info)
+        monkeypatch.setattr(audio_io.sf, "read", probing_read)
+        path = _write_wav(tmp_path)
+        _, errors = _run_concurrently(lambda: vendor_audio.load_audio_numpy(str(path)))
+
+        assert not any(errors), errors
+        assert probe.max_inflight == 1, (
+            f"vendor libsndfile 段被并发进入 {probe.max_inflight} 次 — 共用锁未覆盖"
+        )
+
+    def test_vendor_and_audio_io_share_one_gate(self, monkeypatch, tmp_path) -> None:
+        """跨模块互斥: audio_io 解码持锁期间, vendor 的 sf.info 必须被挡在锁外."""
+        vendor_audio = _import_vendor_audio()
+
+        release = threading.Event()
+        audio_io_entered = threading.Event()
+        vendor_info_entered = threading.Event()
+        real_read, real_info = audio_io.sf.read, audio_io.sf.info
+
+        def blocking_read(*args, **kwargs):
+            audio_io_entered.set()
+            release.wait(timeout=10)
+            return real_read(*args, **kwargs)
+
+        def probing_info(*args, **kwargs):
+            vendor_info_entered.set()
+            return real_info(*args, **kwargs)
+
+        monkeypatch.setattr(audio_io.sf, "read", blocking_read)
+        monkeypatch.setattr(audio_io.sf, "info", probing_info)
+        path = _write_wav(tmp_path)
+
+        io_done, vendor_done = {}, {}
+        t_io = threading.Thread(
+            target=lambda: io_done.update(
+                result=load_audio_mono_16k(str(path))
+            ),
+            daemon=True,
+        )
+        t_io.start()
+        assert audio_io_entered.wait(10), "audio_io 线程未进入 sf.read"
+
+        t_vendor = threading.Thread(
+            target=lambda: vendor_done.update(
+                audio=vendor_audio.load_audio_numpy(str(path))
+            ),
+            daemon=True,
+        )
+        t_vendor.start()
+        time.sleep(0.2)  # 若未共用锁, vendor 早已进入 sf.info; 共用锁则仍被挡住
+        assert not vendor_info_entered.is_set(), (
+            "audio_io 持锁期间 vendor 进入了 sf.info — 两模块未共用 _DECODE_LOCK"
+        )
+
+        release.set()
+        t_io.join(10)
+        t_vendor.join(10)
+        assert vendor_info_entered.is_set(), "锁释放后 vendor 未继续执行"
+        assert "audio" in vendor_done and "result" in io_done
+
+    def test_vendor_falls_back_to_module_lock_without_audio_io(self, monkeypatch) -> None:
+        """vendor 独立运行 (无 src 包): import audio_io 失败时退化为模块内锁."""
+        vendor_audio = _import_vendor_audio()
+
+        saved = sys.modules["src.core.qwen3.audio_io"]
+        sys.modules["src.core.qwen3.audio_io"] = None  # None → from-import 抛 ImportError
+        try:
+            importlib.reload(vendor_audio)
+            assert isinstance(vendor_audio._DECODE_LOCK, type(threading.Lock())), (
+                "降级路径未创建模块内锁"
+            )
+            assert vendor_audio._DECODE_LOCK is not audio_io._DECODE_LOCK
+        finally:
+            sys.modules["src.core.qwen3.audio_io"] = saved
+            importlib.reload(vendor_audio)  # 恢复共享锁状态, 不污染后续测试
+        assert vendor_audio._DECODE_LOCK is audio_io._DECODE_LOCK
 
 
 class TestDecodedAudioContract:
