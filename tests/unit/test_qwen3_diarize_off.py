@@ -40,6 +40,14 @@ def _fake_asr_result_no_chunks(duration: float = 10.0) -> ASRResult:
     )
 
 
+@pytest.fixture(autouse=True)
+def _stub_decode(monkeypatch):
+    monkeypatch.setattr(
+        "src.core.qwen3_transcriber.decode_audio_16k",
+        lambda _path: MagicMock(samples=[]),
+    )
+
+
 @pytest.fixture
 def transcriber():
     from src.core.qwen3_transcriber import Qwen3DiarizeTranscriber

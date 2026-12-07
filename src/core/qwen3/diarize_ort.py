@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import Iterator, Optional, Tuple
@@ -32,6 +33,7 @@ from src.core.qwen3.diarize_clustering import fast_clustering
 # scipy/librosa filterbank 纯浪费; 缓存返回同一 ndarray, bitwise 一致
 _HANN_WINDOW_CACHE: dict[tuple, np.ndarray] = {}
 _MEL_FILTERBANK_CACHE: dict[tuple, np.ndarray] = {}
+_ORT_SESSION_CACHE_LOCK = threading.Lock()
 
 
 def _scipy_hann_window(size: int) -> np.ndarray:
@@ -642,29 +644,28 @@ def _get_cached_ort_session(cache: dict, model_path: str, providers: Optional[li
     norm_providers = _normalize_providers(providers)
     key = (model_path, _provider_cache_key(norm_providers),
            int(intra_threads), int(inter_threads), enable_cpu_mem_arena, enable_mem_pattern)
-    if key in cache:
-        return cache[key]
-    import onnxruntime as ort
-
-    opts = None
-    if (
-        intra_threads > 0
-        or inter_threads > 0
-        or enable_cpu_mem_arena is not None
-        or enable_mem_pattern is not None
-    ):
-        opts = ort.SessionOptions()
-        if intra_threads > 0:
-            opts.intra_op_num_threads = intra_threads
-        if inter_threads > 0:
-            opts.inter_op_num_threads = inter_threads
-        if enable_cpu_mem_arena is False:
-            opts.enable_cpu_mem_arena = False
-        if enable_mem_pattern is False:
-            opts.enable_mem_pattern = False
-    sess = ort.InferenceSession(model_path, sess_options=opts, providers=norm_providers)
-    cache[key] = sess
-    return sess
+    # 首次并发构建也持锁，避免 pool_size>=2 重复加载同一 ONNX session。
+    with _ORT_SESSION_CACHE_LOCK:
+        if key in cache:
+            return cache[key]
+        import onnxruntime as ort
+        opts = None
+        if (
+            intra_threads > 0 or inter_threads > 0
+            or enable_cpu_mem_arena is not None or enable_mem_pattern is not None
+        ):
+            opts = ort.SessionOptions()
+            if intra_threads > 0:
+                opts.intra_op_num_threads = intra_threads
+            if inter_threads > 0:
+                opts.inter_op_num_threads = inter_threads
+            if enable_cpu_mem_arena is False:
+                opts.enable_cpu_mem_arena = False
+            if enable_mem_pattern is False:
+                opts.enable_mem_pattern = False
+        sess = ort.InferenceSession(model_path, sess_options=opts, providers=norm_providers)
+        cache[key] = sess
+        return sess
 
 
 def _get_pyannote_session(model_path: str, providers: Optional[list] = None,
@@ -726,6 +727,7 @@ def _build_ort_embedding_extractor_fn_from_session(
         norm = float(np.linalg.norm(c))
         return c / norm if norm > 0 else c
 
+    extractor_fn._qwen3_ort_extractor = True
     return extractor_fn
 
 
@@ -738,6 +740,7 @@ def build_ort_cpu_embedding_extractor_fn(
     """
     emb_sess = _get_titanet_session(
         embedding_model, providers=["CPUExecutionProvider"], intra_threads=1, inter_threads=1,
+        enable_cpu_mem_arena=False,
     )
     return _build_ort_embedding_extractor_fn_from_session(emb_sess, max_segment_sec=max_segment_sec)
 
@@ -763,6 +766,7 @@ def run_diarization_ort_cuda(
     providers: Optional[list] = None, min_embedding_audio_sec: float = 0.3,
     step_samples: int = PYANNOTE_STEP_SAMPLES,
     pyannote_intra_threads: int = 0, titanet_embed_workers: int = 1,
+    audio: Optional[np.ndarray] = None,
 ) -> list[dict]:
     """ORT 直 wrap diarize 端到端 (sherpa pipeline 忠实移植).
 
@@ -773,10 +777,9 @@ def run_diarization_ort_cuda(
     pyannote session 设 intra_op_num_threads; titanet_embed_workers>1 时 TitaNet
     切 intra=1/inter=1 单段 session + ThreadPoolExecutor 并发提取 (ort_cpu 路径).
     """
-    # 复用 sherpa 的 audio loading 跟 fallback 链 (libsndfile + librosa)
-    from src.core.qwen3.diarize import _load_audio_mono_16k
-
-    audio, _ = _load_audio_mono_16k(audio_path)
+    if audio is None:
+        from src.core.qwen3.diarize import _load_audio_mono_16k
+        audio, _ = _load_audio_mono_16k(audio_path)
     n = int(audio.shape[0])
 
     seg_sess = _get_pyannote_session(
@@ -964,7 +967,7 @@ def run_diarization_ort_cpu(
     num_speakers: Optional[int] = None, cluster_threshold: float = 0.9,
     min_duration_on: float = 0.3, min_duration_off: float = 0.5,
     num_threads: int = 0, min_embedding_audio_sec: float = 0.3,
-    step_samples: int = PYANNOTE_STEP_SAMPLES,
+    step_samples: int = PYANNOTE_STEP_SAMPLES, audio: Optional[np.ndarray] = None,
 ) -> list[dict]:
     """ort_cpu diarize backend — 显式 CPUExecutionProvider (Mac M1 Max 提速主路径).
 
@@ -980,6 +983,6 @@ def run_diarization_ort_cpu(
         min_duration_on=min_duration_on, min_duration_off=min_duration_off,
         providers=["CPUExecutionProvider"],
         min_embedding_audio_sec=min_embedding_audio_sec,
-        step_samples=step_samples,
+        step_samples=step_samples, audio=audio,
         pyannote_intra_threads=threads, titanet_embed_workers=threads,
     )

@@ -350,12 +350,16 @@ def run_asr_vllm(
     language: Optional[str] = None,
     temperature: float = 0.0,
     context: str = "",
+    audio: Optional[np.ndarray] = None,
 ) -> ASRResult:
     """在同步 worker 线程内运行 vLLM 并发批解码并返回标准 ASRResult。"""
     t0 = time.perf_counter()
     proc = psutil.Process()
     rss_before_mb = proc.memory_info().rss / (1024 * 1024)
-    audio, sr = load_audio_mono_16k(audio_path)
+    if audio is None:
+        audio, sr = load_audio_mono_16k(audio_path)
+    else:
+        sr = 16000
     duration_sec = float(len(audio)) / float(sr) if sr > 0 else 0.0
     if len(audio) == 0:
         rss_after_mb = proc.memory_info().rss / (1024 * 1024)

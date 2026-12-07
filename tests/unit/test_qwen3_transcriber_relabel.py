@@ -8,7 +8,7 @@ Speaker ID 跨平台不稳定. transcribe 在输出前应该 relabel, 让 Speake
 from __future__ import annotations
 
 from typing import List
-from unittest.mock import patch, AsyncMock
+from unittest.mock import patch, AsyncMock, MagicMock
 
 import pytest
 
@@ -25,6 +25,14 @@ def _fake_asr_result_long(text: str, duration: float) -> ASRResult:
         rtf=0.0125,
         peak_rss_mb=0.0,
         rss_delta_mb=0.0,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _stub_decode(monkeypatch):
+    monkeypatch.setattr(
+        "src.core.qwen3_transcriber.decode_audio_16k",
+        lambda _path: MagicMock(samples=[]),
     )
 
 

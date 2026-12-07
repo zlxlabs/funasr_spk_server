@@ -21,10 +21,12 @@ import time
 from typing import Any, Callable, Optional, Tuple, Union
 
 from loguru import logger
+import numpy as np
 
 from src.core.qwen3.asr import build_engine, build_qwen_context, run_asr
 from src.core.qwen3.asr_mlx import build_mlx_engine, run_asr_mlx
 from src.core.qwen3.asr_vllm import build_vllm_engine, run_asr_vllm
+from src.core.qwen3.audio_io import decode_audio_16k
 from src.core.qwen3.cluster_merge import apply_cluster_centroid_merge
 from src.core.qwen3.diarize import (
     _load_audio_mono_16k,
@@ -144,6 +146,7 @@ def apply_cluster_centroid_merge_to_turns(
     *,
     extractor_fn=None,
     max_workers: Optional[int] = None,
+    audio_16k: Optional[np.ndarray] = None,
 ) -> tuple[list, list]:
     """加载 audio + 调 apply_cluster_centroid_merge (enabled=False 零开销直接返回).
 
@@ -157,17 +160,18 @@ def apply_cluster_centroid_merge_to_turns(
     """
     if not getattr(cfg_like, "cluster_merge_enabled", True):
         return list(turns), []
-    audio_16k, _sr = _load_audio_mono_16k(audio_path)
     if extractor_fn is None:
         extractor_fn = build_embedding_extractor_fn(cfg_like)
     if max_workers is None:
-        # Card A3: ort_cpu 并发提取 (num_threads 个 worker); 其余 backend 串行不变
         from src.core.runtime import detect_runtime
-
         max_workers = (
             max(1, int(getattr(cfg_like, "num_threads", 1)))
             if detect_runtime().recommend_diarize_backend() == "ort_cpu" else 1
         )
+    if max_workers > 1 and not getattr(extractor_fn, "_qwen3_ort_extractor", False):
+        raise ValueError("cluster_merge max_workers>1 仅允许 ORT extractor")
+    if audio_16k is None:
+        audio_16k, _sr = _load_audio_mono_16k(audio_path)
     # turns 是 List[dict], speaker 字段是 int (sherpa 输出), apply_cluster_centroid_merge
     # 内部用 str(speaker), 我们最后转回 int.
     out, log = apply_cluster_centroid_merge(
@@ -538,7 +542,10 @@ class Qwen3DiarizeTranscriber:
                 f"(已 dispose session; nvidia-smi 不可用, 显存回收量未测)"
             )
 
-    def _word_align_segments(self, audio_path, asr_chunks, merged_segments, effective_lang, task_id):
+    def _word_align_segments(
+        self, audio_path, asr_chunks, merged_segments, effective_lang, task_id,
+        audio_16k: Optional[np.ndarray] = None,
+    ):
         """词级时间戳挂段 + CUDA→CPU fallback + OOM poison. 同步, executor 跑.
         流程: 已 poison → CPU; 否则 primary (可能 CUDA); CUDA 资源错误 → poison +
         dispose + CPU 重试; CPU 也失败/非资源错误 → 段不带词不挂 (A/2A-CQ).
@@ -551,6 +558,8 @@ class Qwen3DiarizeTranscriber:
         _audio_cache: dict = {}
 
         def _audio():
+            if audio_16k is not None:
+                return audio_16k
             if "a" not in _audio_cache:
                 _audio_cache["a"], _ = _load_audio_mono_16k(audio_path)
             return _audio_cache["a"]
@@ -771,16 +780,16 @@ class Qwen3DiarizeTranscriber:
                 self._asr_engine = build_engine(self.asr_model_dir)
         return self._asr_engine
 
-    def _run_asr_for_backend(self, audio_path, engine, context):
-        """按 asr_backend 分发单次 ASR (线程池内跑; gguf 直调模块级 run_asr 保 patch 兼容)."""
+    def _run_asr_for_backend(self, audio_path, engine, context, *, audio=None):
+        """按 asr_backend 分发单次 ASR; GGUF 保留 vendor 自加载语义。"""
         if self.asr_backend == "mlx":
             return run_asr_mlx(
-                audio_path, engine,
+                audio_path, engine, audio=audio,
                 language=self.language, temperature=self.temperature, context=context,
             )
         if self.asr_backend == "vllm":
             return run_asr_vllm(
-                audio_path, engine,
+                audio_path, engine, audio=audio,
                 language=self.language, temperature=self.temperature, context=context,
             )
         return run_asr(
@@ -867,6 +876,14 @@ class Qwen3DiarizeTranscriber:
         await self._report_progress(progress_callback, 10, task_id)
 
         do_diarize = options.diarize
+        do_word_align = options.word_align and output_format == "json"
+        decoded = None
+        if self.asr_backend != "gguf" or do_diarize or do_word_align:
+            decoded = await loop.run_in_executor(None, decode_audio_16k, audio_path)
+        asr_kwargs = (
+            {"audio": decoded.samples}
+            if self.asr_backend != "gguf" and decoded is not None else {}
+        )
 
         if do_diarize:
             # ASR + Diarize 并行(PoC 实测真并行节省 ~50% wall time)
@@ -876,8 +893,11 @@ class Qwen3DiarizeTranscriber:
                 {"step_samples": max(1, int(round(self.diarize_step_sec * 16000)))}
                 if self.diarize_step_sec != 1.0 else {}
             )
+            if decoded is not None:
+                diarize_kwargs["audio"] = decoded.samples
             asr_future = loop.run_in_executor(
-                self._asr_executor(), self._run_asr_for_backend, audio_path, engine, context,
+                self._asr_executor(),
+                lambda: self._run_asr_for_backend(audio_path, engine, context, **asr_kwargs),
             )
             diarize_future = loop.run_in_executor(
                 None,
@@ -920,7 +940,8 @@ class Qwen3DiarizeTranscriber:
                     f"[{task_id}] diarize=false: config num_speakers={self.num_speakers} 闲置不生效"
                 )
             asr_result = await loop.run_in_executor(
-                self._asr_executor(), self._run_asr_for_backend, audio_path, engine, context,
+                self._asr_executor(),
+                lambda: self._run_asr_for_backend(audio_path, engine, context, **asr_kwargs),
             )
             turns = []
         await self._report_progress(progress_callback, 80, task_id)
@@ -944,7 +965,8 @@ class Qwen3DiarizeTranscriber:
                     filtered_turns, cluster_log = await loop.run_in_executor(
                         None,
                         lambda: apply_cluster_centroid_merge_to_turns(
-                            filtered_turns, audio_path, self, extractor_fn=extractor_fn
+                            filtered_turns, audio_path, self, extractor_fn=extractor_fn,
+                            audio_16k=decoded.samples if decoded is not None else None,
                         ),
                     )
                     merge_events = [e for e in cluster_log if e.get("action", "").startswith("main_merged") or e.get("action") == "minor_to_main"]
@@ -1027,16 +1049,17 @@ class Qwen3DiarizeTranscriber:
         # 词级时间戳 (word_align, MMS CTC-FA): 干净段上增量挂词不换边界, 挂在
         # silence_align 后/relabel 前; 读 options.word_align (请求>config, 决策 1A),
         # JSON-only (SRT 无词); 失败/OOM 均不阻塞转录 (封装在 _word_align_segments).
-        do_word_align = options.word_align
         word_align_stats: dict = {"enabled": False}
-        if do_word_align and output_format == "json":
+        if do_word_align:
             await self._report_progress(progress_callback, 85, task_id)
             effective_lang = language or self.word_align_language
             merged_segments, word_align_stats = await loop.run_in_executor(
                 None,
                 self._word_align_segments,
                 audio_path, asr_result.chunks, merged_segments, effective_lang, task_id,
+                decoded.samples if decoded is not None else None,
             )
+        decoded = None  # 大数组不驻留到后续切段与结果序列化
 
         # nospk 分层切段 (D5+T1, 仅 diarize=False): 超长 chunk 段切成字幕可用粒度.
         # 挂在 word_align 之后 — JSON 路径段上已挂 words 可词隙精确切;

@@ -33,6 +33,7 @@ from src.core.config import Config, Qwen3Config
 from src.core.database import _qwen3_effective_run_recipe, build_qwen3_run_recipe
 from src.core.qwen3.asr import ASRResult
 from src.core.qwen3.asr_mlx import build_mlx_engine, reset_loaded_mlx_revisions
+from src.core.qwen3.audio_io import DecodedAudio
 from src.core.qwen3.cluster_merge import apply_cluster_centroid_merge, build_centroids
 from src.core.qwen3.diarize import run_diarization_dispatched
 from src.core.qwen3.mlx_config import (
@@ -59,6 +60,10 @@ def _isolate_global_config(monkeypatch):
     for key in list(__import__("os").environ.keys()):
         if key in ("FUNASR_QWEN3_DIARIZE_BACKEND", "FUNASR_QWEN3_DIARIZE_STEP_SEC"):
             monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(
+        qwen3_transcriber_mod, "decode_audio_16k",
+        lambda path: DecodedAudio(samples=np.zeros(16000, dtype=np.float32), source_path=path),
+    )
     yield
     reset_qwen3_transcriber_singleton()
 
@@ -171,7 +176,7 @@ def _run_transcribe_capture_diarize(tx: Qwen3DiarizeTranscriber, monkeypatch) ->
         captured["diarize_kwargs"] = kwargs
         return []
 
-    def fake_asr(audio_path, engine, context):
+    def fake_asr(audio_path, engine, context, **_kwargs):
         captured["asr_thread"] = threading.get_ident()
         return _fake_asr_result(backend=tx.asr_backend)
 
@@ -717,10 +722,13 @@ class TestOrtCpuEmbeddingExtractorFn:
     def _install_fake_session(self, monkeypatch):
         captured: dict = {}
 
-        def fake_get_session(model_path, providers=None, intra_threads=0, inter_threads=0):
+        def fake_get_session(
+            model_path, providers=None, intra_threads=0, inter_threads=0,
+            enable_cpu_mem_arena=None,
+        ):
             captured.update(
                 model=model_path, providers=providers,
-                intra=intra_threads, inter=inter_threads,
+                intra=intra_threads, inter=inter_threads, arena=enable_cpu_mem_arena,
             )
             return "FAKE-SESSION"
 
@@ -746,6 +754,7 @@ class TestOrtCpuEmbeddingExtractorFn:
         assert captured["intra"] == 1 and captured["inter"] == 1, (
             "必须复用 diarize 内部 intra=1/inter=1 单段 session key (进程内共享)"
         )
+        assert captured["arena"] is False
 
     def test_short_segment_filtered(self, monkeypatch):
         self._install_fake_session(monkeypatch)
@@ -883,8 +892,11 @@ class TestMergeToTurnsMaxWorkersAutoDetect:
         )
         turns = [{"speaker": 0, "start": 0.0, "end": 1.0}]
         kwargs = {} if explicit is None else {"max_workers": explicit}
+        extractor = lambda *a: None
+        if recommend.startswith("ort_"):
+            extractor._qwen3_ort_extractor = True
         apply_cluster_centroid_merge_to_turns(
-            turns, "/tmp/a.wav", cfg_like, extractor_fn=lambda *a: None, **kwargs
+            turns, "/tmp/a.wav", cfg_like, extractor_fn=extractor, **kwargs
         )
         return captured["max_workers"]
 

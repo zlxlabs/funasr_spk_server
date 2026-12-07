@@ -8,7 +8,7 @@
 """
 from __future__ import annotations
 
-from unittest.mock import patch, AsyncMock
+from unittest.mock import patch, AsyncMock, MagicMock
 
 import pytest
 
@@ -46,6 +46,7 @@ def _make_tx(**kw):
 
 def _patches(regions):
     return [
+        patch("src.core.qwen3_transcriber.decode_audio_16k", return_value=MagicMock(samples=[])),
         patch("src.core.qwen3_transcriber.run_asr", return_value=_fake_asr_40s_chunk()),
         patch("src.core.qwen3_transcriber.run_diarization_dispatched"),
         patch("src.core.qwen3_transcriber.build_engine", return_value=object()),

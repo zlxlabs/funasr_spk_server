@@ -55,6 +55,14 @@ def _sidecar_client(words=None):
     return client
 
 
+@pytest.fixture(autouse=True)
+def _stub_decode(monkeypatch):
+    monkeypatch.setattr(
+        "src.core.qwen3_transcriber.decode_audio_16k",
+        lambda _path: MagicMock(samples=[]),
+    )
+
+
 @pytest.mark.asyncio
 async def test_preflight_counts_free_vram_after_excluding_live_sidecar_usage(tmp_path):
     """sidecar 已占用的显存应从全卡占用中扣除，热复用仍可过预检。"""

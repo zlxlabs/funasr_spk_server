@@ -695,20 +695,22 @@ def run_asr_mlx(
     language: Optional[str] = "Chinese",
     temperature: float = 0.4,
     context: Optional[str] = None,
+    *,
+    audio: Optional[np.ndarray] = None,
 ) -> ASRResult:
-    """MLX 批处理端到端 ASR: 加载 → 低能量切分 → 串行编码 → 左填充批解码 → 解析.
+    """MLX 批处理 ASR; audio 未注入时从 audio_file 加载 16kHz mono。
 
-    temperature 仅为接口兼容保留 (固定贪心 argmax); B>1 批内单槽 repetition/
-    length/空输出/non-finite → 打 QWEN3-MLX-BATCH-CHUNK-FALLBACK 并仅对该
-    chunk B=1 重试; B=1 non-finite 直接上抛。
+    temperature 仅为接口兼容保留 (固定贪心); 批内坏槽按既有规则单槽重试。
     """
     proc = psutil.Process()
     rss_before = proc.memory_info().rss
     t0 = time.time()
-    audio, sr = load_audio_mono_16k(audio_file)
+    if audio is None:
+        audio, sr = load_audio_mono_16k(audio_file)
+    else:
+        sr = 16000
     t_load = time.time() - t0
     duration = float(audio.shape[0]) / sr if sr else 0.0
-
     t1 = time.time()
     chunks = split_audio_low_energy_chunks(audio, sr=sr, max_chunk_sec=engine.chunk_sec)
     t_split = time.time() - t1

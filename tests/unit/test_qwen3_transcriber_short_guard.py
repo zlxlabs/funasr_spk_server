@@ -8,6 +8,8 @@ PR2 — qwen3_transcriber 集成 short-segment guard 的 helper.
 """
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
 from src.core.config import Qwen3Config
 from src.core.qwen3.merge import Segment
 
@@ -96,6 +98,7 @@ class TestTranscribePipelineAppliesGuard:
             pass
 
         monkeypatch.setattr(qwen3_tx_mod, "build_engine", lambda model_dir: _StubEngine())
+        monkeypatch.setattr(qwen3_tx_mod, "decode_audio_16k", lambda _path: MagicMock(samples=[]))
 
         def _stub_run_asr(*args, **kwargs):
             return _StubASRResult()
