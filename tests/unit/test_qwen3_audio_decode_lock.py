@@ -350,6 +350,54 @@ def _entry_calls_faulthandler(rel_path: str) -> bool:
     return False
 
 
+class _NoFilenoStderr:
+    """无 fileno: faulthandler.enable() 无法登记 stderr."""
+
+    def write(self, *_args, **_kwargs):
+        return 0
+
+
+class _RaisingStdout:
+    """write/flush 抛 OSError, 模拟备用流已关闭."""
+
+    def write(self, *_args, **_kwargs):
+        raise OSError("stdout closed")
+
+    def flush(self):
+        raise OSError("stdout closed")
+
+
+def _call_enable_with_dead_stdout(enable, stdout_mode: str) -> None:
+    """stderr 无 fileno, 同时把 stdout 与 __stdout__ 置为 None 或抛 OSError 的流.
+
+    两个入口分别写 __stdout__ 或 stdout; 必须同时打坏, 否则旧实现会借另一条流
+    把异常藏掉, 测不出降级日志二次崩溃。
+    """
+    real_stdout, real_stderr, real_orig = sys.stdout, sys.stderr, sys.__stdout__
+    was = faulthandler.is_enabled()
+    if was:
+        faulthandler.disable()
+    sys.stderr = _NoFilenoStderr()
+    if stdout_mode == "none":
+        sys.stdout = None
+        sys.__stdout__ = None
+    elif stdout_mode == "oserror":
+        broken = _RaisingStdout()
+        sys.stdout = broken
+        sys.__stdout__ = broken
+    else:
+        raise AssertionError(f"unknown stdout_mode: {stdout_mode}")
+    try:
+        enable()  # 降级路径不得抛
+        assert not faulthandler.is_enabled(), "坏 stderr 时误报已启用"
+    finally:
+        sys.stdout = real_stdout
+        sys.stderr = real_stderr
+        sys.__stdout__ = real_orig
+        if was:
+            faulthandler.enable()
+
+
 class TestFaulthandlerEntry:
     """服务与 worker 进程入口启用 faulthandler (Refs #71: 原生崩溃打 Python 栈)."""
 
@@ -406,6 +454,22 @@ class TestFaulthandlerEntry:
             if was:
                 faulthandler.enable()
 
+    @pytest.mark.parametrize("entry", ["run_server", "worker"])
+    @pytest.mark.parametrize("stdout_mode", ["none", "oserror"])
+    def test_fallback_log_survives_dead_stdout(
+        self, entry: str, stdout_mode: str
+    ) -> None:
+        """stderr 不可用且 stdout/__stdout__ 为 None 或 write 抛 OSError 时, 降级日志不二次崩溃."""
+        if entry == "run_server":
+            import run_server
+
+            enable = run_server.enable_faulthandler
+        else:
+            import src.core.qwen3_worker_process as worker
+
+            enable = worker.enable_faulthandler
+        _call_enable_with_dead_stdout(enable, stdout_mode)
+
     def test_run_server_main_guard_invokes_faulthandler(self) -> None:
         """run_server 的 __main__ 守卫内调用 enable_faulthandler() (入口接线锁定)."""
         assert _entry_calls_faulthandler("run_server.py")
@@ -427,7 +491,7 @@ class TestDecodedAudioContract:
         assert decoded.samples.dtype == np.float32
 
     def test_decoded_audio_is_immutable_with_defaults(self) -> None:
-        """frozen dataclass: 默认值 (16000, "") 且禁止原地改写."""
+        """frozen dataclass: 默认值 (16000, "") 且字段引用不可重绑."""
         d = DecodedAudio(samples=np.zeros(4, dtype=np.float32))
         assert d.sample_rate == 16000
         assert d.source_path == ""

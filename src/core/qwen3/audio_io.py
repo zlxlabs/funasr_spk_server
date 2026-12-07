@@ -31,7 +31,7 @@ class DecodedAudio:
     """单条音频的解码产物 (16kHz 单声道 float32)。
 
     samples: 单声道波形; sample_rate: 实际采样率 (16k 路径恒为 16000);
-    source_path: 解码来源路径 (日志/诊断用)。frozen 保证解码结果不被下游原地改写。
+    source_path: 解码来源路径 (日志/诊断用)。frozen 保证字段引用不可重绑。
     """
 
     samples: np.ndarray

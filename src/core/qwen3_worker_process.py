@@ -42,12 +42,22 @@ from src.core.atomic_result_publish import publish_pickle_result, publish_text_m
 def enable_faulthandler() -> None:
     """worker 进程入口启用 faulthandler (Refs #71): libsndfile mpeg 并发 SIGBUS
     等原生崩溃无法被 try/except 捕获, faulthandler 把崩溃瞬间各线程 Python 栈
-    写到 stderr。stderr 不可用/无 fileno 时跳过并留一行日志, 不影响启动。
+    写到 stderr。stderr 不可用/无 fileno 时跳过并留一行日志。备用流优先
+    sys.__stdout__, 其为 None 时改用 sys.stdout; 两条都不可用或写入抛错时静默,
+    降级日志自身不得导致进程启动崩溃。
     """
     try:
         faulthandler.enable()
     except (RuntimeError, AttributeError, ValueError, OSError) as exc:
-        print(f"[faulthandler] stderr 不可用, 跳过启用: {exc}")
+        # 可观测性初始化 fail-open: 日志能写就写, 写不了也不能再炸 (Refs #71)。
+        stream = sys.__stdout__ if sys.__stdout__ is not None else sys.stdout
+        if stream is None:
+            return
+        try:
+            stream.write(f"[faulthandler] stderr 不可用, 跳过启用: {exc}\n")
+            stream.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
 
 
 def load_qwen3_transcriber():

@@ -14,12 +14,21 @@ def enable_faulthandler() -> None:
     stderr, 保留现场。
 
     stderr 不可用/无 fileno (重定向、管道关闭、嵌入环境) 时安全跳过并留一行
-    日志, 不影响启动与测试。
+    日志。备用流优先 sys.__stdout__, 其为 None 时改用 sys.stdout; 两条都不可用
+    或写入抛错时静默, 降级日志自身不得导致进程启动崩溃。
     """
     try:
         faulthandler.enable()
     except (RuntimeError, AttributeError, ValueError, OSError) as exc:
-        print(f"[faulthandler] stderr 不可用, 跳过启用: {exc}", file=sys.__stdout__)
+        # 可观测性初始化 fail-open: 日志能写就写, 写不了也不能再炸 (Refs #71)。
+        stream = sys.__stdout__ if sys.__stdout__ is not None else sys.stdout
+        if stream is None:
+            return
+        try:
+            stream.write(f"[faulthandler] stderr 不可用, 跳过启用: {exc}\n")
+            stream.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
 
 # 加载 .env 文件中的环境变量
 load_dotenv()
