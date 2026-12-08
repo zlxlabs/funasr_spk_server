@@ -84,27 +84,84 @@ SAMPLES = {
 }
 
 
+def _speaker_label(value) -> str | None:
+    """None 和空白 speaker 都是无效归属，不能转成字符串后参与计数。"""
+    if value is None:
+        return None
+    label = str(value)
+    return label if label.strip() else None
+
+
+def _union_duration(intervals: list[tuple[float, float]]) -> float:
+    """返回区间并集时长；重叠或重复区间只计一次。"""
+    merged: list[list[float]] = []
+    for start, end in sorted(intervals):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return sum(end - start for start, end in merged)
+
+
 def _describe_window(segments: list[dict], name: str, window: tuple[float, float]) -> dict:
-    """累计各说话人与窗口的真实重叠时长，最大者为主说话人。"""
+    """按窗口内区间并集评分，只有严格唯一的第一名才可判定。
+
+    同一 speaker 的交集先求并集再计时；不同 speaker 的全局覆盖也取并集。
+    顶两名差值 <= 1e-9 是精确并列，不设额外 margin 或覆盖率通过阈值。
+    任一正时长相交段的 speaker 无效时，整个窗口不可判定。
+    """
     lo, hi = window
-    overlaps: dict[str, float] = {}
+    intervals_by_speaker: dict[str, list[tuple[float, float]]] = {}
+    valid_intervals: list[tuple[float, float]] = []
+    invalid_speaker = False
     for row in segments:
-        overlap = max(0.0, min(hi, float(row["end"])) - max(lo, float(row["start"])))
-        if overlap > 0:
-            speaker = str(row["speaker"])
-            overlaps[speaker] = overlaps.get(speaker, 0.0) + overlap
-    duration = sum(overlaps.values())
-    ranked = sorted(overlaps.items(), key=lambda item: (-item[1], item[0]))
+        start = max(lo, float(row["start"]))
+        end = min(hi, float(row["end"]))
+        if end <= start:
+            continue
+        speaker = _speaker_label(row["speaker"])
+        if speaker is None:
+            invalid_speaker = True
+            continue
+        interval = (start, end)
+        intervals_by_speaker.setdefault(speaker, []).append(interval)
+        valid_intervals.append(interval)
+
+    supports = {
+        speaker: _union_duration(intervals)
+        for speaker, intervals in intervals_by_speaker.items()
+    }
+    ranked = sorted(supports.items(), key=lambda item: (-item[1], item[0]))
+    top_support = ranked[0][1] if ranked else 0.0
+    second_support = ranked[1][1] if len(ranked) > 1 else 0.0
+    margin = top_support - second_support
+    tie = len(ranked) > 1 and margin <= 1e-9
+    tied_speakers = (
+        [speaker for speaker, support in ranked if top_support - support <= 1e-9]
+        if tie else []
+    )
+    dominant = ranked[0][0] if ranked and not tie and not invalid_speaker else None
+    covered_union = _union_duration(valid_intervals)
+    total_support = sum(supports.values())
+    window_sec = hi - lo
     return {
         "name": name,
         "window": list(window),
-        "dominant_speaker": ranked[0][0] if ranked else None,
+        "dominant_speaker": dominant,
+        "invalid_speaker": invalid_speaker,
+        "tie": tie,
+        "tied_speakers": tied_speakers,
+        "speaker_support_sec": supports,
         "speaker_overlap_shares": {
-            speaker: value / duration if duration else 0.0
-            for speaker, value in ranked
+            speaker: support / total_support if total_support else 0.0
+            for speaker, support in ranked
         },
-        "covered_sec": round(duration, 6),
-        "window_sec": round(hi - lo, 6),
+        "top_support_sec": top_support,
+        "second_support_sec": second_support,
+        "support_margin_sec": margin,
+        "covered_union_sec": covered_union,
+        "coverage_ratio": covered_union / window_sec,
+        "window_sec": window_sec,
     }
 
 
@@ -168,16 +225,24 @@ def score_intro_sample(
             and described["dominant_speaker"] == target_speaker
         )
 
-    speakers = sorted({str(row["speaker"]) for row in segments})
+    opening_checks["windows_have_valid_speakers"] = all(
+        not item["invalid_speaker"]
+        for item in (*intros.values(), *anchors.values(), *constraints.values())
+    )
+
+    labels = [_speaker_label(row["speaker"]) for row in segments]
+    speakers = sorted({label for label in labels if label is not None})
+    all_speakers_valid = all(label is not None for label in labels)
     exact_count = len(speakers) == sample["speaker_count"]
     opening_pass = all(opening_checks.values())
     return {
         "sample": sample_key,
-        "pass": opening_pass and exact_count,
+        "pass": opening_pass and exact_count and all_speakers_valid,
         "opening_pass": opening_pass,
         "checks": {
             **opening_checks,
             "full_audio_exactly_four_speakers": exact_count,
+            "full_audio_all_speakers_valid": all_speakers_valid,
         },
         "intros": intros,
         "name_anchors": anchors,
@@ -186,6 +251,7 @@ def score_intro_sample(
         "full_audio": {
             "speaker_count": len(speakers),
             "speakers": speakers,
+            "invalid_speaker_segment_count": labels.count(None),
             "segment_count": len(segments),
             "elapsed_sec": round(elapsed_sec, 3) if elapsed_sec is not None else None,
         },
@@ -202,18 +268,37 @@ def _file_sha256(path: Path) -> str:
 
 
 def _ensure_sample_audio(sample: dict, directory: Path) -> Path:
-    """下载缺失样本并强制校验哈希；平台换文件时给出稳定错误标识。"""
+    """缓存正确正式文件；下载在 .part 验哈希后原子替换，超时不重试。"""
     directory.mkdir(parents=True, exist_ok=True)
     audio_path = directory / sample["filename"]
-    if not audio_path.exists():
-        print(f"下载 {sample['filename']}: {sample['audio_url']}", flush=True)
-        urllib.request.urlretrieve(sample["audio_url"], audio_path)
-    actual = _file_sha256(audio_path)
-    if actual != sample["sha256"]:
+    if audio_path.exists():
+        actual = _file_sha256(audio_path)
+        if actual == sample["sha256"]:
+            return audio_path
         raise RuntimeError(
             "INTRO-REGRESSION-SHA-MISMATCH "
-            f"file={sample['filename']} expected={sample['sha256']} actual={actual}"
+            f"file={sample['filename']} expected={sample['sha256']} actual={actual}；"
+            "已有正式文件哈希不符，请删除该文件后重跑"
         )
+
+    part_path = directory / f"{sample['filename']}.part"
+    print(f"下载 {sample['filename']}: {sample['audio_url']}", flush=True)
+    try:
+        # 60 秒超时直接上抛；异常只负责清理临时文件，不重试、不写正式文件。
+        with urllib.request.urlopen(sample["audio_url"], timeout=60) as response:
+            with part_path.open("wb") as stream:
+                for block in iter(lambda: response.read(1024 * 1024), b""):
+                    stream.write(block)
+        actual = _file_sha256(part_path)
+        if actual != sample["sha256"]:
+            raise RuntimeError(
+                "INTRO-REGRESSION-SHA-MISMATCH "
+                f"file={sample['filename']} expected={sample['sha256']} actual={actual}"
+            )
+    except Exception:
+        part_path.unlink(missing_ok=True)
+        raise
+    os.replace(part_path, audio_path)
     return audio_path
 
 
