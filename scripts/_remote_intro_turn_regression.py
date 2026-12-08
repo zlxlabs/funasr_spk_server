@@ -115,8 +115,8 @@ def score_intro_sample(
 ) -> dict:
     """对管线最终 ``[{start, end, speaker, ...}]`` 段列表做确定性评分。
 
-    opening_pass 要求自我介绍与姓名锚点各自四人两两不同，且样本附加约束全部
-    满足；pass 额外要求全片最终说话人数等于该播客实际人数。
+    opening_pass 要求自我介绍与姓名锚点各自四人两两不同、同人的两类窗口归属
+    一致，且样本附加约束全部满足；pass 额外要求全片最终说话人数等于实际人数。
     """
     sample = SAMPLES[sample_key]
     intros = {
@@ -140,6 +140,23 @@ def score_intro_sample(
             and len(set(anchor_speakers)) == len(anchor_speakers)
         ),
     }
+    intro_anchor_speaker_matches = {}
+    for name in intros:
+        intro_speaker = intros[name]["dominant_speaker"]
+        anchor_speaker = anchors[name]["dominant_speaker"]
+        intro_anchor_speaker_matches[name] = {
+            "intro_speaker": intro_speaker,
+            "name_anchor_speaker": anchor_speaker,
+            "same_speaker": (
+                intro_speaker is not None
+                and anchor_speaker is not None
+                and intro_speaker == anchor_speaker
+            ),
+        }
+    opening_checks["intro_anchor_same_speaker"] = all(
+        item["same_speaker"] for item in intro_anchor_speaker_matches.values()
+    )
+
     constraints = {}
     for constraint in sample["constraints"]:
         name = constraint["name"]
@@ -164,6 +181,7 @@ def score_intro_sample(
         },
         "intros": intros,
         "name_anchors": anchors,
+        "intro_anchor_speaker_matches": intro_anchor_speaker_matches,
         "constraints": constraints,
         "full_audio": {
             "speaker_count": len(speakers),
