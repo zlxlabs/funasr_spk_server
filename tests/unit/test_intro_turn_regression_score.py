@@ -79,6 +79,46 @@ def test_laogong_cheer_must_share_juzai_speaker() -> None:
     assert result["pass"] is False
 
 
+def test_intro_and_name_anchor_must_match_for_each_person() -> None:
+    sample = SAMPLES["laogong_ep60"]
+    segments = _valid_segments(
+        "laogong_ep60",
+        {"菊仔": "S1", "田鱼": "S2", "秋秋": "S3", "希拉里": "S4"},
+    )
+    # 两组窗口各自仍为四人互异，但秋秋/希拉里的介绍与姓名锚点交叉错配。
+    for name, anchor_speaker in (("秋秋", "S4"), ("希拉里", "S3")):
+        intro_start, intro_end = sample["intros"][name]
+        anchor_start, anchor_end = sample["name_anchors"][name]
+        intro = next(
+            row for row in segments
+            if row["start"] == intro_start and row["end"] == intro_end
+        )
+        intro_speaker = intro["speaker"]
+        segments.remove(intro)
+        segments.extend([
+            {"start": intro_start, "end": anchor_start, "speaker": intro_speaker},
+            {"start": anchor_start, "end": anchor_end, "speaker": anchor_speaker},
+            {"start": anchor_end, "end": intro_end, "speaker": intro_speaker},
+        ])
+    # 让既有「开场大家好」约束跟随希拉里的姓名锚点，隔离本次要验证的检查项。
+    greeting = next(row for row in segments if row["start"] == 29.559 and row["end"] == 30.219)
+    greeting["speaker"] = "S3"
+
+    result = score_intro_sample("laogong_ep60", segments)
+
+    assert result["checks"]["intro_dominant_speakers_pairwise_distinct"] is True
+    assert result["checks"]["name_anchor_speakers_pairwise_distinct"] is True
+    assert result["checks"]["hillary_greeting_same_as_name"] is True
+    assert result["opening_pass"] is False
+    assert result["checks"]["intro_anchor_same_speaker"] is False
+    assert result["intro_anchor_speaker_matches"]["秋秋"] == {
+        "intro_speaker": "S3",
+        "name_anchor_speaker": "S4",
+        "same_speaker": False,
+    }
+    assert result["intro_anchor_speaker_matches"]["希拉里"]["same_speaker"] is False
+
+
 def test_window_dominant_speaker_uses_largest_overlap_not_first_segment() -> None:
     segments = _valid_segments("next_token_013")
     segments = [
