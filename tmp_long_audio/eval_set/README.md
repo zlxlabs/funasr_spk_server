@@ -13,6 +13,33 @@ PR4 长音频 speaker 识别评测用。统一时长 ≤ 60min，覆盖 1/2/4/6 
 | `audio_4spk.m4a` (symlink) | `tmp_long_audio/multi_speaker_test/podcast_4spk.m4a` | 43.8min | 43.8min (不截) | 4 | 女性话题 4 人圆桌 (田雨、希拉里 等)，结尾含英文歌 |
 | `audio_6spk_60min.m4a` | `media.xyzcdn.net/...ltsmlLxssBYRflRWppKucHUVk6I8.m4a` 前 60min | 113.8min | 60.0min | 6 | 小宇宙播客 6 人对话 |
 
+## 开场轮流自我介绍回归样本（音频不入仓）
+
+以下两段公开播客用于回归「开场快速轮流自我介绍时，说话人是否被错误合并」。
+仓内只固定公开 URL、哈希和词级时间窗；运行脚本时才下载音频，sha256 不一致会立即报错，
+避免平台更换文件后旧时间窗静默失效。
+
+| 样本 | 公开页面 | sha256 | 时长 | 实际人数 |
+|---|---|---|---:|---:|
+| `next_token_013` | https://www.xiaoyuzhoufm.com/episode/6b15ae988b841ef58e578cb6 | `2e5ab53750b35d3371073cd464c40684341b8f27da8a7b1fbca9b00d0bd2bd13` | 6627.1s | 4 |
+| `laogong_ep60` | https://www.xiaoyuzhoufm.com/episode/6b17aaf31cf81347ed87e10a | `51cf318d95cd13c015c18f91eac871ca1efd9e8e69b2c2c13165cb912ad31953` | 3533.3s | 4 |
+
+期望判定：
+
+- `next_token_013`：杨帆、向乔木、归藏、橘子的自我介绍与姓名锚点分别归属四个不同说话人。
+- `laogong_ep60`：菊仔、田鱼、秋秋、希拉里分别可区分；「我是我老公的啦啦队」须与菊仔同人，
+  希拉里开场「大家好」须与其姓名锚点同人。
+- 两样本的全片最终说话人数均须为 4。精确时间窗和音频直链见脚本常量 `SAMPLES`。
+
+在 CUDA 开发机按脚本 docstring 注入运行库后执行：
+
+```bash
+export FUNASR_PROFILE=cuda_prod
+venv/bin/python scripts/_remote_intro_turn_regression.py
+```
+
+脚本跑生产 Qwen3 管线并输出逐样本评分；当前主干两样本均预期失败（已知缺陷 #51）。
+
 ## 评测 pipeline 阶段（每个样本三阶段输出）
 
 ```
