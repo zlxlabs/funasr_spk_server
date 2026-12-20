@@ -309,6 +309,7 @@ def process_task(
 
 def worker_loop(worker_id: int, task_dir: str):
     """工作进程主循环"""
+    parent_pid = os.getppid()
     print(f"[Worker-{worker_id}] ========== 启动 (PID: {os.getpid()}) ==========")
 
     # ========== 诊断日志：环境信息 ==========
@@ -348,6 +349,15 @@ def worker_loop(worker_id: int, task_dir: str):
     if global_config.funasr.worker_warmup_enabled:
         warmup_model(model)
 
+    # 父进程可能在模型初始化期间退出；不发布 stale ready，避免主进程误认为 worker 存活。
+    current_parent_pid = os.getppid()
+    if current_parent_pid != parent_pid:
+        print(
+            f"[Worker-{worker_id}] FUNASR-WORKER-PARENT-GONE: "
+            f"父进程已消失 (ppid {parent_pid} → {current_parent_pid})"
+        )
+        return
+
     # 创建就绪标记文件
     ready_file = os.path.join(task_dir, f"worker_{worker_id}.ready")
     publish_text_marker(ready_file, str(os.getpid()))
@@ -359,6 +369,16 @@ def worker_loop(worker_id: int, task_dir: str):
     tasks_completed = 0
     while True:
         try:
+            # 每轮都检查父进程；只在父 PID 变化时退出，避免孤儿模型长期占用内存。
+            current_parent_pid = os.getppid()
+            if current_parent_pid != parent_pid:
+                print(
+                    f"[Worker-{worker_id}] FUNASR-WORKER-PARENT-GONE: "
+                    f"父进程已消失 (ppid {parent_pid} → {current_parent_pid})"
+                )
+                Path(ready_file).unlink(missing_ok=True)
+                break
+
             # 检查停止信号
             stop_file = os.path.join(task_dir, f"worker_{worker_id}.stop")
             if os.path.exists(stop_file):

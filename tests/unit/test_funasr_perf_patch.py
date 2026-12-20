@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import importlib
 import json
 import os
 import re
@@ -27,6 +28,25 @@ from src.core.patches.funasr_perf_patch import (
 
 
 PUNC_LIST = ["<unk>", "_", "。", "，", "？", "、"]
+
+
+def _stub_runtime_auto_model(monkeypatch, fallback_module):
+    """将补丁实际导入的 auto_model 模块补齐，兼容真实/缺失 FunASR 环境。"""
+    runtime_module = importlib.import_module("funasr.auto.auto_model")
+    defaults = {
+        "postprocess": lambda *args: [],
+        "distribute_spk": lambda *args: None,
+        "timestamp_sentence": lambda *args, **kwargs: [],
+        "timestamp_sentence_en": lambda *args, **kwargs: [],
+        "slice_padding_audio_samples": lambda speech, _length, batch: ([], None),
+        "sv_chunk": lambda segments: [],
+    }
+    for name, default in defaults.items():
+        value = getattr(fallback_module, name, default)
+        monkeypatch.setattr(runtime_module, name, value, raising=False)
+    auto_package = importlib.import_module("funasr.auto")
+    monkeypatch.setattr(auto_package, "auto_model", runtime_module, raising=False)
+    return runtime_module
 
 
 class _SimpleTokenizer:
@@ -697,6 +717,157 @@ class TestPatchLifecycleAndFailureVisibility:
         assert out[0]["timestamp"] == [[0, 100], [1000, 1100]]
         assert out[0]["sentence_info"][0]["spk"] == 0
         assert "spk_embedding" not in out[0]
+
+
+
+def test_empty_asr_batch_fails_loudly_without_returning_empty_success(monkeypatch):
+    """VAD 有段但某 ASR 批为空时必须阻止整文件空成功。"""
+    import src.core.patches.funasr_perf_patch as patch
+
+    am_mod = types.ModuleType("funasr.auto.auto_model")
+    am_mod.deep_update = lambda dst, src: dst.update(src)
+    am_mod.merge_vad = lambda value, _length: value
+    am_mod.prepare_data_iterator = lambda _input, **_kw: ([], ["audio"])
+    am_mod.load_audio_text_image_video = lambda _input, **_kw: np.zeros(16000, dtype=np.float32)
+    am_mod.slice_padding_audio_samples = lambda speech, _length, batch: (
+        [speech[int(seg[0][0] * 16): int(seg[0][1] * 16)] for seg in batch],
+        None,
+    )
+    am_mod.sv_chunk = lambda segments: [[segments[0][0], segments[0][1], segments[0][2]]]
+    auto_pkg = types.ModuleType("funasr.auto")
+    funasr_pkg = types.ModuleType("funasr")
+    auto_pkg.auto_model = am_mod
+    funasr_pkg.auto = auto_pkg
+    monkeypatch.setitem(sys.modules, "funasr", funasr_pkg)
+    monkeypatch.setitem(sys.modules, "funasr.auto", auto_pkg)
+    monkeypatch.setitem(sys.modules, "funasr.auto.auto_model", am_mod)
+
+    class FakeModel:
+        def __init__(self, *, empty_call=None, result_count=None, vad_segments=None):
+            self.vad_model = object()
+            self.model = object()
+            self.spk_model = object()
+            self.punc_model = None
+            self.kwargs = {"batch_size_s": 1, "device": "mps", "disable_pbar": True}
+            self.vad_kwargs = {}
+            self.punc_kwargs = {}
+            self.calls = 0
+            self.empty_call = empty_call
+            self.result_count = result_count
+            self.vad_segments = vad_segments
+
+        def inference(self, data_in, model=None, **_kwargs):
+            if model is self.vad_model:
+                return [{"key": "utt", "value": self.vad_segments or [[0, 100], [200, 300], [400, 500]]}]
+            if model is self.model:
+                self.calls += 1
+                if self.empty_call == self.calls:
+                    return []
+                count = self.result_count if self.result_count is not None else len(data_in)
+                return [{"text": "ok", "timestamp": []} for _ in range(count)]
+            raise AssertionError("speaker inference must not run after an invalid ASR batch")
+
+    am_mod.postprocess = lambda *args: []
+    am_mod.distribute_spk = lambda *args: None
+    am_mod.timestamp_sentence = lambda *args, **kwargs: []
+    am_mod.timestamp_sentence_en = am_mod.timestamp_sentence
+    _stub_runtime_auto_model(monkeypatch, am_mod)
+    with pytest.raises(RuntimeError, match="FUNASR-EMPTY-ASR-BATCH"):
+        patch._batched_inference_with_vad(
+            FakeModel(empty_call=2), "audio", batch_size_threshold_s=0
+        )
+
+
+def test_partial_asr_batch_fails_loudly_without_returning_empty_success(monkeypatch):
+    """单个 ASR 批少返回一段时，不能继续走整段空成功路径。"""
+    import src.core.patches.funasr_perf_patch as patch
+
+    am_mod = types.ModuleType("funasr.auto.auto_model")
+    am_mod.deep_update = lambda dst, src: dst.update(src)
+    am_mod.merge_vad = lambda value, _length: value
+    am_mod.prepare_data_iterator = lambda _input, **_kw: ([], ["audio"])
+    am_mod.load_audio_text_image_video = lambda _input, **_kw: np.zeros(16000, dtype=np.float32)
+    am_mod.slice_padding_audio_samples = lambda speech, _length, batch: (
+        [speech[int(seg[0][0] * 16): int(seg[0][1] * 16)] for seg in batch],
+        None,
+    )
+    am_mod.sv_chunk = lambda segments: [[segments[0][0], segments[0][1], segments[0][2]]]
+    auto_pkg = types.ModuleType("funasr.auto")
+    funasr_pkg = types.ModuleType("funasr")
+    auto_pkg.auto_model = am_mod
+    funasr_pkg.auto = auto_pkg
+    monkeypatch.setitem(sys.modules, "funasr", funasr_pkg)
+    monkeypatch.setitem(sys.modules, "funasr.auto", auto_pkg)
+    monkeypatch.setitem(sys.modules, "funasr.auto.auto_model", am_mod)
+
+    class PartialModel:
+        vad_model = object()
+        model = object()
+        spk_model = object()
+        punc_model = None
+        kwargs = {"batch_size_s": 1, "device": "mps", "disable_pbar": True}
+        vad_kwargs = {}
+        punc_kwargs = {}
+
+        def inference(self, data_in, model=None, **_kwargs):
+            if model is self.vad_model:
+                return [{"key": "utt", "value": [[0, 100], [200, 300], [400, 500]]}]
+            if model is self.model:
+                return [{"text": "ok", "timestamp": []}, {"text": "ok", "timestamp": []}]
+            raise AssertionError("speaker inference must not run after a partial ASR batch")
+
+    am_mod.postprocess = lambda *args: []
+    am_mod.distribute_spk = lambda *args: None
+    am_mod.timestamp_sentence = lambda *args, **kwargs: []
+    am_mod.timestamp_sentence_en = am_mod.timestamp_sentence
+    _stub_runtime_auto_model(monkeypatch, am_mod)
+    with pytest.raises(RuntimeError, match="FUNASR-(EMPTY-ASR-BATCH|ASR-BATCH-MISMATCH)"):
+        patch._batched_inference_with_vad(
+            PartialModel(), "audio", batch_size_threshold_s=1000
+        )
+
+
+def test_zero_vad_segments_remain_a_legal_empty_result(monkeypatch):
+    """VAD 本身返回 0 段时，合法空结果不应被空批守卫误判。"""
+    import src.core.patches.funasr_perf_patch as patch
+
+    am_mod = types.ModuleType("funasr.auto.auto_model")
+    am_mod.deep_update = lambda dst, src: dst.update(src)
+    am_mod.merge_vad = lambda value, _length: value
+    am_mod.prepare_data_iterator = lambda _input, **_kw: ([], ["audio"])
+    am_mod.load_audio_text_image_video = lambda _input, **_kw: np.zeros(16000, dtype=np.float32)
+    auto_pkg = types.ModuleType("funasr.auto")
+    funasr_pkg = types.ModuleType("funasr")
+    auto_pkg.auto_model = am_mod
+    funasr_pkg.auto = auto_pkg
+    monkeypatch.setitem(sys.modules, "funasr", funasr_pkg)
+    monkeypatch.setitem(sys.modules, "funasr.auto", auto_pkg)
+    monkeypatch.setitem(sys.modules, "funasr.auto.auto_model", am_mod)
+
+    class NoSpeechModel:
+        vad_model = object()
+        model = object()
+        spk_model = object()
+        punc_model = None
+        kwargs = {"batch_size_s": 1, "device": "mps", "disable_pbar": True}
+        vad_kwargs = {}
+        punc_kwargs = {}
+
+        def inference(self, _data, model=None, **_kwargs):
+            if model is self.vad_model:
+                return [{"key": "utt", "value": []}]
+            raise AssertionError("ASR must not run when VAD returns no segments")
+
+    am_mod.slice_padding_audio_samples = lambda speech, _length, batch: ([], None)
+    am_mod.sv_chunk = lambda segments: []
+    am_mod.postprocess = lambda *args: []
+    am_mod.distribute_spk = lambda *args: None
+    am_mod.timestamp_sentence = lambda *args, **kwargs: []
+    am_mod.timestamp_sentence_en = am_mod.timestamp_sentence
+    _stub_runtime_auto_model(monkeypatch, am_mod)
+    assert patch._batched_inference_with_vad(NoSpeechModel(), "audio") == [
+        {"key": "utt", "text": "", "timestamp": []}
+    ]
 
 
 class TestWorkerAndLockPassthrough:

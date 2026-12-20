@@ -187,13 +187,24 @@ class FunASRTranscriber:
         terms = list(options.terms) if options else []
         if terms:
             try:
+                hotword_content = "\n".join(terms) + "\n"
+                hotword_content.encode("utf-8")
+            except UnicodeEncodeError as e:
+                logger.error(
+                    "FUNASR-HOTWORD-TERMS-INVALID task_id={} reason=UTF-8",
+                    task_id,
+                )
+                raise ValueError(
+                    "terms 编码无效：热词必须是可编码为 UTF-8 的文本"
+                ) from e
+            try:
                 fd, hotword_path = tempfile.mkstemp(
                     prefix=f"funasr-hotword-{task_id}-",
                     suffix=".txt",
                 )
                 os.close(fd)
                 Path(hotword_path).write_text(
-                    "\n".join(terms) + "\n",
+                    hotword_content,
                     encoding="utf-8",
                 )
             except Exception:
@@ -303,28 +314,35 @@ class FunASRTranscriber:
                     )
             except Exception as model_error:
                 error_msg = str(model_error)
-                
                 # 详细记录不同类型的错误
                 if "VAD algorithm" in error_msg:
                     logger.error(f"VAD算法错误: {error_msg}")
                     logger.error(f"音频文件: {audio_path}, 时长: {duration}秒")
                     logger.error("可能原因: 音频质量问题、静音过多或格式不兼容")
-                    raise Exception(f"VAD算法处理失败，音频可能存在质量问题")
+                    raise Exception(
+                        f"VAD算法处理失败，音频可能存在质量问题: {error_msg}"
+                    ) from model_error
                 elif "index" in error_msg and "out of bounds" in error_msg:
                     logger.error(f"索引越界错误: {error_msg}")
                     logger.error(f"音频文件: {audio_path}, 时长: {duration}秒")
                     logger.error("可能原因: 音频分段异常或模型状态不一致")
-                    raise Exception(f"音频分段处理失败，索引越界")
+                    raise Exception(
+                        f"音频分段处理失败，索引越界: {error_msg}"
+                    ) from model_error
                 elif "window size" in error_msg:
                     logger.error(f"音频处理窗口大小错误: {error_msg}")
                     logger.error(f"音频文件: {audio_path}, 时长: {duration}秒")
                     logger.error("可能原因: 音频文件损坏、格式不支持或音频过短")
-                    raise Exception("音频处理失败：窗口大小计算错误，请检查音频文件是否完整")
+                    raise Exception(
+                        f"音频处理失败：窗口大小计算错误，请检查音频文件是否完整: {error_msg}"
+                    ) from model_error
                 elif "list index out of range" in error_msg:
                     logger.error(f"列表索引错误: {error_msg}")
                     logger.error(f"音频文件: {audio_path}, 时长: {duration}秒")
                     logger.error("可能原因: 模型返回结果异常或音频无法识别")
-                    raise Exception("音频识别失败，无法获取有效结果")
+                    raise Exception(
+                        f"音频识别失败，无法获取有效结果: {error_msg}"
+                    ) from model_error
                 else:
                     logger.error(f"模型处理错误: {error_msg}")
                     logger.error(f"音频文件: {audio_path}, 时长: {duration}秒")
@@ -426,7 +444,7 @@ class FunASRTranscriber:
             
         except Exception as e:
             logger.error(f"转录失败: {e}")
-            raise Exception(f"转录失败: {str(e)}")
+            raise Exception(f"转录失败: {str(e)}") from e
         finally:
             if hotword_path:
                 try:

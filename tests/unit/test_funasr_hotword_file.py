@@ -132,6 +132,47 @@ async def test_transcribe_without_terms_keeps_empty_hotword(mode, options):
     mkstemp.assert_not_called()
 
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", [
+    "VAD algorithm failure",
+    "index 3 out of bounds",
+    "window size mismatch",
+    "list index out of range",
+])
+async def test_model_error_message_survives_funasr_readable_wrapper(message):
+    """FunASR 中文包装不得吞掉 task_manager 依赖的原始模型错误特征。"""
+    from src.core.task_manager import ErrorKind, classify_error
+
+    tx = _ready_transcriber("lock", lambda _hotword: None)
+    tx.model.generate.side_effect = RuntimeError(message)
+    duration, file_hash, release = _patch_io()
+    with duration, file_hash, release:
+        with pytest.raises(Exception) as raised:
+            await tx.transcribe("/fake/a.wav", f"task-{message}")
+
+    assert message in str(raised.value)
+    assert classify_error(raised.value) is ErrorKind.MODEL_ERROR
+
+
+@pytest.mark.asyncio
+async def test_unpaired_surrogate_terms_raise_classifiable_input_error():
+    """孤立代理项在写热词前转成明确输入错误，而不是泄漏 UnicodeEncodeError。"""
+    from src.core.task_manager import ErrorKind, classify_error
+
+    tx = _ready_transcriber("lock", lambda _hotword: None)
+    duration, file_hash, release = _patch_io()
+    with duration, file_hash, release:
+        with pytest.raises(ValueError, match=r"UTF-8|编码") as raised:
+            await tx.transcribe(
+                "/fake/a.wav",
+                "task-surrogate",
+                options=TranscribeOptions(terms=["valid", "\ud800"]),
+            )
+    assert classify_error(raised.value) is ErrorKind.NON_RETRYABLE_INPUT
+
+
 @pytest.mark.asyncio
 async def test_hotword_file_write_failure_logs_marker():
     records = []
