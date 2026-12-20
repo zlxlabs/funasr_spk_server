@@ -466,10 +466,12 @@ class Config(BaseModel):
         explicit_cuda_provider = provider_env in {"cuda", "tensorrt", "trt"} or (
             not profile and config.qwen3.asr_encoder_provider.strip().lower() in {"cuda", "tensorrt", "trt"}
         )
-        acceleration_required = asr_backend == "gguf" and (profile == "cuda_prod" or explicit_cuda_provider)
+        acceleration_required = asr_backend == "gguf" and (
+            profile in {"cuda_prod", "cuda_dev"} or explicit_cuda_provider
+        )
         try:
-            if acceleration_required:
-                CudaRuntime().validate()
+            if acceleration_required and os.getenv("FUNASR_DOCTOR_PROBE") != "1":
+                CudaRuntime().validate(config.qwen3.asr_encoder_provider)
             else:
                 runtime.validate()
         except RuntimeError as exc:

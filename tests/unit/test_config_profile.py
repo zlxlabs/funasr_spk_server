@@ -87,6 +87,8 @@ class TestProfileDefaults:
 
     def test_cuda_dev_profile(self, monkeypatch, tmp_path):
         monkeypatch.setenv("FUNASR_PROFILE", "cuda_dev")
+        import src.core.runtime as runtime_module
+        monkeypatch.setattr(runtime_module, "_available_ort_providers", lambda: ["CUDAExecutionProvider"])
         cfg = Config.load_from_file(_write_config(tmp_path, {}))
         assert cfg.server.port == 8867
         assert cfg.transcription.default_engine == "qwen3"
@@ -98,6 +100,8 @@ class TestProfileDefaults:
     def test_cuda_profile_env_can_still_force_global_word_align(self, monkeypatch, tmp_path):
         """旧全局开路径不断: P0 后 profile 不强开, 但 env 仍能全局默认 ON (兜底层)."""
         monkeypatch.setenv("FUNASR_PROFILE", "cuda_dev")
+        import src.core.runtime as runtime_module
+        monkeypatch.setattr(runtime_module, "_available_ort_providers", lambda: ["CUDAExecutionProvider"])
         monkeypatch.setenv("FUNASR_QWEN3_WORD_ALIGN_ENABLED", "true")
         cfg = Config.load_from_file(_write_config(tmp_path, {}))
         assert cfg.qwen3.word_align_enabled is True

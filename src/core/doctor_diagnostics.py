@@ -180,7 +180,7 @@ def _provider_name(
     actual_target = next((str(item) for item in available if _normalize_provider(item) == target), effective)
     actual_cpu = next((str(item) for item in available if _normalize_provider(item) == "cpu"), effective)
     effective = actual_target if target_available else actual_cpu if "cpu" in normalized_available else "unavailable"
-    unsupported = raw_configured not in _PROVIDER_NAMES | {"coremlexecutionprovider"}
+    unsupported = raw_configured not in _PROVIDER_NAMES | {"coreml", "coremlexecutionprovider"}
     return target, effective, unsupported or not target_available, unsupported
 
 

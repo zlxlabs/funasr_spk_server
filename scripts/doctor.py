@@ -22,6 +22,7 @@ def _probe_config() -> tuple[dict[str, object], list[str]]:
     """在隔离子进程复用真实 Config，父进程只接受白名单字段。"""
     environment = os.environ.copy()
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    environment["FUNASR_DOCTOR_PROBE"] = "1"
     try:
         result = subprocess.run(
             [sys.executable, "-m", "src.core.doctor_config_probe", str(ROOT / "config.json")],

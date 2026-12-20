@@ -34,6 +34,25 @@ def test_cuda_prod_cpu_ort_fails_fast(monkeypatch, tmp_path):
         Config.load_from_file(_config(tmp_path))
 
 
+def test_cuda_dev_cpu_ort_also_fails_fast(monkeypatch, tmp_path):
+    monkeypatch.setenv("FUNASR_PROFILE", "cuda_dev")
+    monkeypatch.setattr(runtime_module, "_available_ort_providers", lambda: ["CPUExecutionProvider"])
+    with pytest.raises(SystemExit):
+        Config.load_from_file(_config(tmp_path))
+
+
+def test_tensorrt_requirement_checks_tensorrt_ep(monkeypatch):
+    monkeypatch.setattr(runtime_module, "_available_ort_providers", lambda: ["CUDAExecutionProvider"])
+    with pytest.raises(RuntimeError, match="RUNTIME-TENSORRT-REQUIRED"):
+        runtime_module.CudaRuntime().validate("tensorrt")
+    monkeypatch.setattr(
+        runtime_module,
+        "_available_ort_providers",
+        lambda: ["CUDAExecutionProvider", "TensorrtExecutionProvider"],
+    )
+    runtime_module.CudaRuntime().validate("tensorrt")
+
+
 def test_cpu_profile_and_non_gguf_do_not_require_cuda(monkeypatch, tmp_path):
     monkeypatch.setenv("FUNASR_PROFILE", "mac_dev")
     monkeypatch.setattr(runtime_module, "_available_ort_providers", lambda: ["CPUExecutionProvider"])
@@ -56,12 +75,23 @@ def test_diarize_backend_auto_is_none_and_unknown_is_fail_fast(monkeypatch, tmp_
         Qwen3Config(diarize_backend="mystery")
 
 
-def test_threads_auto_resolves_to_runtime_recommendation(monkeypatch):
+def test_threads_auto_resolves_to_runtime_recommendation(monkeypatch, tmp_path):
     monkeypatch.setenv("FUNASR_QWEN3_NUM_THREADS", "auto")
     monkeypatch.setattr(runtime_module, "detect_runtime", lambda: runtime_module.CpuRuntime())
-    # Env parsing preserves the sentinel until Qwen3Config's validator resolves it.
-    config_module.Config._apply_env_overrides({"qwen3": {}})
-    assert Qwen3Config(num_threads="auto").num_threads == runtime_module.CpuRuntime().recommend_num_threads()
+    cfg = Config.load_from_file(_config(tmp_path))
+    assert cfg.qwen3.num_threads == runtime_module.CpuRuntime().recommend_num_threads()
+
+
+def test_diarize_backend_config_is_retained_by_transcriber():
+    from src.core.qwen3_transcriber import Qwen3DiarizeTranscriber
+
+    transcriber = Qwen3DiarizeTranscriber(
+        asr_model_dir="asr",
+        segmentation_model="seg",
+        embedding_model="emb",
+        diarize_backend="ort_cpu",
+    )
+    assert transcriber.diarize_backend == "ort_cpu"
 
 
 def test_doctor_backend_matrix_skips_gguf_asr_artifact_for_mlx():
@@ -82,6 +112,15 @@ def test_doctor_backend_matrix_skips_gguf_asr_artifact_for_mlx():
     )
     assert report["provider"]["effective"] == "not_applicable"
     assert "qwen_artifact_unavailable:asr_model_dir" not in report["errors"]
+
+
+def test_doctor_probe_accepts_coreml_execution_provider_alias(monkeypatch, tmp_path, capsys):
+    from src.core.doctor_config_probe import run_config_probe
+
+    monkeypatch.setenv("FUNASR_QWEN3_ASR_ENCODER_PROVIDER", "CoreMLExecutionProvider")
+    assert run_config_probe(_config(tmp_path)) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["provider"] == "coreml"
 
 
 def test_doctor_provider_matching_is_case_insensitive():

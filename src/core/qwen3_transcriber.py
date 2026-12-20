@@ -333,6 +333,7 @@ class Qwen3DiarizeTranscriber:
         # 默认 4 跟 Qwen3Config 默认 "auto" 在 Mac 解析后一致 (pre-existing 8 是 inconsistency, A2 修)
         num_threads: int = 4,
         provider: str = "cpu",
+        diarize_backend: str | None = None,
         language: str = "Chinese",
         temperature: float = 0.4,
         # filter_spurious 参数
@@ -385,6 +386,7 @@ class Qwen3DiarizeTranscriber:
         self.cluster_threshold = cluster_threshold
         self.num_threads = num_threads
         self.provider = provider
+        self.diarize_backend = diarize_backend
         self.language = language
         self.temperature = temperature
         self.spurious_min_total = spurious_min_total
@@ -897,6 +899,7 @@ class Qwen3DiarizeTranscriber:
                     cluster_threshold=self.cluster_threshold,
                     num_threads=self.num_threads,
                     provider=self.provider,
+                    backend=self.diarize_backend,
                     **diarize_kwargs,
                 ),
             )
@@ -1199,6 +1202,7 @@ def get_qwen3_transcriber() -> Qwen3DiarizeTranscriber:
         cluster_threshold=q.cluster_threshold,
         num_threads=q.num_threads,
         provider=q.provider,
+        diarize_backend=q.diarize_backend,
         language=q.language,
         temperature=q.temperature,
         short_segment_guard_enabled=q.short_segment_guard_enabled,

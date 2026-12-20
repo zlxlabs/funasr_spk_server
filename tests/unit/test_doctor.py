@@ -195,7 +195,7 @@ def test_doctor_report_equal_provider_has_no_fallback(tmp_path):
         ("coreml_ane_fe", "darwin", ["CoreMLExecutionProvider"], "CoreMLExecutionProvider", False, None),
         ("coreml_ane_full", "darwin", ["CoreMLExecutionProvider"], "CoreMLExecutionProvider", False, None),
         ("dml", "linux", ["CPUExecutionProvider"], "CPUExecutionProvider", True, "unsupported_provider"),
-        ("coreml", "darwin", ["CoreMLExecutionProvider"], "CoreMLExecutionProvider", True, "unsupported_provider"),
+        ("coreml", "darwin", ["CoreMLExecutionProvider"], "CoreMLExecutionProvider", False, None),
         ("foo", "darwin", ["CoreMLExecutionProvider"], "CoreMLExecutionProvider", True, "unsupported_provider"),
     ],
 )
