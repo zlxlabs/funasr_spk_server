@@ -132,6 +132,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--selftest",
         "--self-test",
+        "--test-notify",
         dest="selftest",
         action="store_true",
         help="发一条测试通知后退出; 失败退出码非 0",
@@ -239,6 +240,12 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     obs = config.observability
     if not obs.alert_enabled:
+        if args.selftest:
+            logger.error(
+                "ALERT-SELFTEST-DISABLED 告警未启用 (alert_enabled=false)，"
+                "显式部署自检拒绝执行"
+            )
+            return 1
         logger.info("告警未启用 (alert_enabled=false), 跳过采集与投递。")
         return 0
     if not _validate_delivery_prerequisites():

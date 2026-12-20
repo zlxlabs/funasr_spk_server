@@ -140,7 +140,29 @@ def test_notification_disabled_with_alert_nonzero(monkeypatch, metrics_alert, al
     assert any("ALERT-DELIVERY-NOT-CONFIGURED" in r for r in records)
 
 
-def test_selftest_failure_nonzero(monkeypatch, metrics_alert):
+def test_selftest_rejects_disabled_alerting(monkeypatch, metrics_alert):
+    """显式 self-test 在告警关闭时必须失败并明确诊断。"""
+    from src.core.config import config
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(config.observability, "alert_enabled", False)
+    probe = Mock(side_effect=AssertionError("probe called"))
+    sender = Mock(side_effect=AssertionError("send called"))
+    monkeypatch.setattr(metrics_alert, "probe_once", probe)
+    monkeypatch.setattr(metrics_alert, "send_custom_notification", sender)
+    records, sink_id = _error_records()
+    try:
+        rc = metrics_alert.main(["--self-test"])
+    finally:
+        logger.remove(sink_id)
+
+    assert rc != 0
+    assert any("ALERT-SELFTEST-DISABLED" in r for r in records)
+    probe.assert_not_called()
+    sender.assert_not_called()
+
+
+
     """--selftest 发送失败 → 非 0, SELFTEST-NOTIFICATION-FAILED。"""
     from unittest.mock import AsyncMock
     from src.core.config import config

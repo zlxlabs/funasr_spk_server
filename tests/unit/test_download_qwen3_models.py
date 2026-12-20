@@ -67,6 +67,28 @@ def test_default_nemo_url_and_successful_fixture(tmp_path):
     ).read_text()
 
 
+def test_incomplete_home_word_align_cache_is_rejected(tmp_path):
+    home = tmp_path / "home"
+    cache = home / "ctc_forced_aligner/model.onnx"
+    cache.parent.mkdir(parents=True)
+    cache.write_bytes(b"incomplete")
+    env = dict(os.environ, HOME=str(home), QWEN3_MODELS_DIR=str(tmp_path / "models"),
+               PATH=f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    curl = bindir / "curl"
+    curl.write_text("#!/bin/bash\nexit 99\n")
+    curl.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--word-align"], cwd=ROOT, env=env,
+        text=True, capture_output=True, timeout=30,
+    )
+    assert result.returncode != 0
+    assert "缓存不完整或过小" in result.stderr
+    assert not (tmp_path / "models/ctc_forced_aligner/model.onnx").exists()
+
+
 def test_tar_failure_is_nonzero_without_false_success_message(tmp_path):
     result = _run(tmp_path, tar_fails=True)
     assert result.returncode != 0

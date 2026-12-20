@@ -284,22 +284,39 @@ WORD_ALIGN_DST="${MODELS_ROOT}/ctc_forced_aligner/model.onnx"
 WORD_ALIGN_HOME_CACHE="${HOME}/ctc_forced_aligner/model.onnx"
 WORD_ALIGN_URL="${WORD_ALIGN_URL:-https://huggingface.co/deskpai/ctc_forced_aligner/resolve/main/04ac86b67129634da93aea76e0147ef3.onnx}"
 
+word_align_file_ok() {
+    local path="$1"
+    [[ -f "$path" ]] && (( $(file_size "$path") > 100000000 ))
+}
+
 fetch_word_align_model() {
     log "准备 word_align MMS CTC-FA 模型: ${WORD_ALIGN_DST}"
-    if [[ -f "${WORD_ALIGN_DST}" ]] && (( $(file_size "${WORD_ALIGN_DST}") > 100000000 )); then
+    if word_align_file_ok "${WORD_ALIGN_DST}"; then
         skip "word_align MMS 模型已存在"
         return 0
     fi
     mkdir -p "$(dirname "${WORD_ALIGN_DST}")"
     if [[ -f "${WORD_ALIGN_HOME_CACHE}" ]]; then
-        log "从 deskpai 缓存复制: ${WORD_ALIGN_HOME_CACHE}"
+        if ! word_align_file_ok "${WORD_ALIGN_HOME_CACHE}"; then
+            err "deskpai 家目录缓存不完整或过小: ${WORD_ALIGN_HOME_CACHE}"
+            return 1
+        fi
         cp "${WORD_ALIGN_HOME_CACHE}" "${WORD_ALIGN_DST}"
+        if ! word_align_file_ok "${WORD_ALIGN_DST}"; then
+            err "word_align MMS 模型复制后校验失败: ${WORD_ALIGN_DST}"
+            return 1
+        fi
         ok "word_align MMS 模型复制完成 ($(file_size "${WORD_ALIGN_DST}") bytes)"
         return 0
     fi
     log "deskpai 缓存缺失, 从 HuggingFace 下载: ${WORD_ALIGN_URL}"
     if curl -L --fail --retry 3 --retry-delay 5 -o "${WORD_ALIGN_DST}.partial" "${WORD_ALIGN_URL}"; then
         mv "${WORD_ALIGN_DST}.partial" "${WORD_ALIGN_DST}"
+        if ! word_align_file_ok "${WORD_ALIGN_DST}"; then
+            err "word_align MMS 模型下载后校验失败: ${WORD_ALIGN_DST}"
+            rm -f "${WORD_ALIGN_DST}"
+            return 1
+        fi
         ok "word_align MMS 模型下载完成"
         return 0
     fi
