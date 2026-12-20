@@ -57,6 +57,7 @@ from src.core.gpu_mem import (
     has_headroom,
     used_vram_mib,
 )
+from src.core.qwen3.word_align import normalize_word_align_language
 from src.core.qwen3.word_align_sidecar import get_word_align_sidecar_client
 from src.utils.file_utils import calculate_file_hash
 from src.utils.silence_detect import ffmpeg_speech_regions
@@ -546,6 +547,27 @@ class Qwen3DiarizeTranscriber:
         from src.core.qwen3.word_align import is_resource_error
 
         cls = Qwen3DiarizeTranscriber
+        try:
+            effective_lang = normalize_word_align_language(effective_lang)
+        except ValueError as exc:
+            logger.warning(f"[{task_id}] word_align 语种拒绝, 段不带词: {exc}")
+            return merged_segments, {
+                "enabled": True, "error": str(exc), "word_align_error": str(exc),
+                "language": effective_lang, "provider": "none",
+                "partial": False, "failed_windows": 0, "total_windows": 0,
+            }
+
+        def _failure(exc, *, provider=None, extra=None):
+            """统一对齐失败出口：保留 ASR 段，明确记录错误且不挂伪词。"""
+            error = f"{type(exc).__name__}: {exc}"
+            stats = {
+                "enabled": True, "error": error, "word_align_error": error,
+                "language": effective_lang, "provider": provider,
+                "partial": False, "failed_windows": 0, "total_windows": 0,
+                **(extra or {}),
+            }
+            logger.warning(f"[{task_id}] word_align 失败, 段不带词: {error}")
+            return merged_segments, stats
         # 音频惰性加载: sidecar 命中路径主进程不需要 (sidecar 自读文件), 仅进程内对齐
         # (CPU 兜底 / 非 CUDA / sidecar 关) 才加载, 避免 sidecar happy path 白读一遍.
         _audio_cache: dict = {}
@@ -564,6 +586,14 @@ class Qwen3DiarizeTranscriber:
                 **stats, "enabled": True, "language": effective_lang,
                 "provider": provider_label, **(extra or {}),
             }
+            failed = int(stats.get("failed_windows", 0))
+            total = int(stats.get("total_windows", 0))
+            if 0 < failed < total:
+                stats["partial"] = True
+                stats["error"] = (
+                    "WORD-ALIGN-PARTIAL-FAILURE: "
+                    f"{failed}/{total} windows failed"
+                )
             if stats.get("failed_windows"):
                 logger.warning(
                     f"[{task_id}] word_align 部分 window 失败 "
@@ -589,11 +619,7 @@ class Qwen3DiarizeTranscriber:
             try:
                 return _run(self._ensure_word_aligner_cpu(), "cpu", {"cuda_poisoned": True})
             except Exception as exc:
-                logger.warning(f"[{task_id}] word_align CPU 失败 (CUDA 已 poison), 段不带词: {exc}")
-                return merged_segments, {
-                    "enabled": True, "error": f"cpu_fail: {exc}",
-                    "language": effective_lang, "provider": "cpu",
-                }
+                return _failure(exc, provider="cpu", extra={"cuda_poisoned": True})
 
         # 2) 试 primary (可能 CUDA)
         aligner = None
@@ -628,14 +654,9 @@ class Qwen3DiarizeTranscriber:
                 try:
                     return _run(self._ensure_word_aligner_cpu(), "cpu", {"cuda_oom_fallback": True})
                 except Exception as cpu_exc:
-                    logger.warning(f"[{task_id}] word_align CPU fallback 也失败, 段不带词: {cpu_exc}")
-                    return merged_segments, {
-                        "enabled": True, "error": f"cuda_oom+cpu_fail: {cpu_exc}",
-                        "language": effective_lang, "provider": "cpu",
-                    }
+                    return _failure(cpu_exc, provider="cpu", extra={"cuda_oom_fallback": True})
             # 4) 非资源错误 / primary 非 CUDA → 段不带词
-            logger.warning(f"[{task_id}] word_align 失败, 段不带词: {exc}")
-            return merged_segments, {"enabled": True, "error": str(exc), "language": effective_lang}
+            return _failure(exc, provider=getattr(aligner, "effective_provider", None))
 
     def _word_align_primary_is_cuda(self) -> bool:
         """primary word_align provider 是否解析成 CUDA (决定 sidecar vs 进程内).
@@ -671,6 +692,16 @@ class Qwen3DiarizeTranscriber:
             SidecarUnavailable,
         )
 
+        def _run_failure(exc, provider, extra=None):
+            error = f"{type(exc).__name__}: {exc}"
+            logger.warning(f"[{task_id}] word_align 失败, 段不带词: {error}")
+            return merged_segments, {
+                "enabled": True, "error": error, "word_align_error": error,
+                "language": effective_lang, "provider": provider,
+                "partial": False, "failed_windows": 0, "total_windows": 0,
+                **(extra or {}),
+            }
+
         # preflight (#17 复用): 显存不足 → 主进程 CPU, 不拉 CUDA sidecar (codex #11 TOCTOU:
         # 仍非保证, sidecar 内 OOM 退休 + CPU 兜底兜住).
         client = get_word_align_sidecar_client()
@@ -691,10 +722,15 @@ class Qwen3DiarizeTranscriber:
                     f"(free={free} MiB < {self.word_align_preflight_free_mib} MiB), "
                     f"走主进程 CPU (不拉 sidecar)"
                 )
-                return _run(
-                    self._ensure_word_aligner_cpu(), "cpu",
-                    {"preflight_skipped_cuda": True, "free_vram_mib": free},
-                )
+                try:
+                    return _run(
+                        self._ensure_word_aligner_cpu(), "cpu",
+                        {"preflight_skipped_cuda": True, "free_vram_mib": free},
+                    )
+                except Exception as exc:
+                    return _run_failure(
+                        exc, "cpu", {"preflight_skipped_cuda": True, "free_vram_mib": free},
+                    )
         chunks_json = [self._chunk_to_dict(c) for c in asr_chunks]
         try:
             words, stats = client.align(audio_path, chunks_json, effective_lang)
@@ -709,23 +745,35 @@ class Qwen3DiarizeTranscriber:
                     {"sidecar_fallback": type(exc).__name__},
                 )
             except Exception as cpu_exc:
-                logger.warning(f"[{task_id}] word_align sidecar→CPU 兜底也失败, 段不带词: {cpu_exc}")
-                return merged_segments, {
-                    "enabled": True, "error": f"sidecar+cpu_fail: {cpu_exc}",
-                    "language": effective_lang, "provider": "cpu",
-                }
+                return _run_failure(cpu_exc, "cpu", {"sidecar_fallback": type(exc).__name__})
         except SidecarAlignError as exc:
-            # sidecar 健康但普通对齐失败 → 无词 (不必 CPU 兜底)
-            logger.warning(f"[{task_id}] word_align sidecar 对齐失败 (非资源), 段不带词: {exc}")
-            return merged_segments, {
-                "enabled": True, "error": str(exc),
-                "language": effective_lang, "provider": "cuda_sidecar",
-            }
+            # sidecar 返回的普通窗口失败仍走统一无词出口，避免静默冒充成功。
+            return _run_failure(exc, "cuda_sidecar")
+        except Exception as exc:
+            # OSError、畸形 JSON 等协议/进程边界异常不可穿透已完成的 ASR 任务。
+            logger.warning(
+                f"[{task_id}] word_align sidecar 未约定异常 ({type(exc).__name__}), 转主进程 CPU: {exc}"
+            )
+            try:
+                return _run(
+                    self._ensure_word_aligner_cpu(), "cpu",
+                    {"sidecar_fallback": type(exc).__name__},
+                )
+            except Exception as cpu_exc:
+                return _run_failure(cpu_exc, "cpu", {"sidecar_fallback": type(exc).__name__})
 
         segs = attach_words_to_segments(merged_segments, words)
+        failed = int(stats.get("failed_windows", 0))
+        total = int(stats.get("total_windows", 0))
         stats = {
             **stats, "enabled": True, "language": effective_lang, "provider": "cuda_sidecar",
+            "partial": 0 < failed < total,
         }
+        if stats["partial"]:
+            stats["error"] = (
+                "WORD-ALIGN-PARTIAL-FAILURE: "
+                f"{failed}/{total} windows failed"
+            )
         logger.info(
             f"[{task_id}] word_align via sidecar: "
             f"windows={stats.get('total_windows', 0)} failed={stats.get('failed_windows', 0)} "

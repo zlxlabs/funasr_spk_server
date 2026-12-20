@@ -233,5 +233,33 @@ async def test_non_cuda_runtime_uses_inprocess_cpu(tmp_path):
     assert raw["word_align"]["provider"] == "cpu"
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sidecar_exc", [OSError("socket vanished"), ValueError("bad JSON")])
+async def test_sidecar_protocol_exception_degrades_without_failing_asr(tmp_path, sidecar_exc):
+    """协议边界的未约定异常也必须保留 ASR 段并显式记录错误。"""
+    tx = _make_transcriber()
+    client = MagicMock(); client.align.side_effect = sidecar_exc
+    cpu = _cpu_aligner([])
+    with patch.object(tx, "_ensure_word_aligner_cpu", side_effect=FileNotFoundError("cpu model missing")):
+        result, raw = await _transcribe(
+            tx, tmp_path, sidecar_client=client, primary_is_cuda=True,
+        )
+    assert len(result.segments) == 2
+    assert all(s.words is None for s in result.segments)
+    assert "word_align_error" in raw["word_align"]
+    assert "FileNotFoundError" in raw["word_align"]["word_align_error"]
+
+
+@pytest.mark.asyncio
+async def test_preflight_cpu_failure_uses_explicit_error_contract(tmp_path):
+    """低显存分支的 CPU 构造失败不能逃逸或伪造词。"""
+    tx = _make_transcriber(word_align_preflight_free_mib=4608)
+    client = MagicMock()
+    with patch.object(tx, "_ensure_word_aligner_cpu", side_effect=FileNotFoundError("cpu model missing")):
+        result, raw = await _transcribe(
+            tx, tmp_path, sidecar_client=client, primary_is_cuda=True, free_value=1000,
+        )
+    assert len(result.segments) == 2
+    assert all(s.words is None for s in result.segments)
+    assert "FileNotFoundError" in raw["word_align"]["word_align_error"]
+    client.align.assert_not_called()
