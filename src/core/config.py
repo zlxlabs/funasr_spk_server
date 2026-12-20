@@ -99,9 +99,6 @@ class Qwen3Config(Qwen3MlxConfigMixin):
     # 可通过 FUNASR_QWEN3_ASR_ENCODER_PROVIDER 环境变量覆盖
     asr_encoder_provider: str = "auto"
 
-    # diarize backend: auto/空串不落配置值，交给 runtime 推荐，避免污染默认缓存配方。
-    diarize_backend: str | None = None
-
     # ASR 参数
     language: str = "Chinese"
     temperature: float = 0.4
@@ -208,9 +205,6 @@ class Qwen3Config(Qwen3MlxConfigMixin):
         解析后字段类型保证是 int / 具体字符串, 下游消费点 (5 处) 零改动.
         数字字符串 (env override "4" 走 _override_if_set int converter 已是 int, 这里兜底).
         """
-        from src.core.runtime import normalize_diarize_backend
-
-        self.diarize_backend = normalize_diarize_backend(self.diarize_backend)
         if isinstance(self.num_threads, str):
             v = self.num_threads.strip().lower()
             if v == "auto":
@@ -371,7 +365,7 @@ class Config(BaseModel):
     observability: ObservabilityConfig = ObservabilityConfig()
 
     @classmethod
-    def load_from_file(cls, config_path: str | Path | None = None, *, strict: bool = False) -> "Config":
+    def load_from_file(cls, config_path: str | Path | None = None, *, strict: bool = False, skip_runtime_validation: bool = False) -> "Config":
         """
         从文件加载配置；默认使用仓根 config.json，显式路径必须存在。
         优先级: 环境变量 > profile > config.json > 默认值
@@ -394,7 +388,7 @@ class Config(BaseModel):
         config = cls(**config_data)
 
         # 验证配置
-        cls._validate_config(config)
+        cls._validate_config(config, skip_runtime_validation=skip_runtime_validation)
 
         # profile 日志明确区分候选套餐和 env 覆盖后的最终值。
         profile_name = os.getenv("FUNASR_PROFILE", "").strip().lower()
@@ -455,10 +449,14 @@ class Config(BaseModel):
         if engine != "qwen3":
             return
         try:
-            from src.core.runtime import CudaRuntime, detect_runtime
+            from src.core.runtime import CudaRuntime, detect_runtime, normalize_diarize_backend
         except Exception as exc:
             errors.append(f"无法导入 runtime 模块校验 engine={engine}: {exc}")
             return
+        try:
+            normalize_diarize_backend(os.getenv("FUNASR_QWEN3_DIARIZE_BACKEND"))
+        except ValueError as exc:
+            errors.append(str(exc))
         runtime = detect_runtime()
         asr_backend = config.qwen3.asr_backend
         profile = os.getenv("FUNASR_PROFILE", "").strip().lower()
@@ -470,7 +468,7 @@ class Config(BaseModel):
             profile in {"cuda_prod", "cuda_dev"} or explicit_cuda_provider
         )
         try:
-            if acceleration_required and os.getenv("FUNASR_DOCTOR_PROBE") != "1":
+            if acceleration_required:
                 CudaRuntime().validate(config.qwen3.asr_encoder_provider)
             else:
                 runtime.validate()
@@ -599,7 +597,6 @@ class Config(BaseModel):
         cls._override_if_set(config_data["qwen3"], "embedding_model", "FUNASR_QWEN3_EMBEDDING_MODEL")
         cls._override_if_set(config_data["qwen3"], "cluster_threshold", "FUNASR_QWEN3_CLUSTER_THRESHOLD", float)
         cls._override_if_set(config_data["qwen3"], "num_threads", "FUNASR_QWEN3_NUM_THREADS")
-        cls._override_if_set(config_data["qwen3"], "diarize_backend", "FUNASR_QWEN3_DIARIZE_BACKEND")
         cls._override_if_set(config_data["qwen3"], "provider", "FUNASR_QWEN3_PROVIDER")
         cls._override_if_set(config_data["qwen3"], "asr_encoder_provider", "FUNASR_QWEN3_ASR_ENCODER_PROVIDER")
         cls._override_if_set(config_data["qwen3"], "language", "FUNASR_QWEN3_LANGUAGE")
@@ -700,7 +697,7 @@ class Config(BaseModel):
         return value.lower() in ("true", "1", "yes", "on")
 
     @classmethod
-    def _validate_config(cls, config: "Config"):
+    def _validate_config(cls, config: "Config", *, skip_runtime_validation: bool = False):
         """验证配置的完整性和正确性"""
         # 注意: 此方法在 setup_logger() 之前调用，所以不输出 info 级别日志
         # 只输出错误和警告（如果有的话）
@@ -743,7 +740,8 @@ class Config(BaseModel):
         # A3 治理 (D3): startup engine ↔ runtime 兼容性 fail-fast
         # default_engine=qwen3 + cuda runtime + ORT CUDA EP 缺 → 直接挂, 不留到第一个 task 才挂.
         # per-request engine ≠ default 已被 transcriber_dispatch.py:57 拒, startup 仅查 default 充分.
-        cls._validate_engine_runtime(config, errors)
+        if not skip_runtime_validation:
+            cls._validate_engine_runtime(config, errors)
 
         # 打印警告
         for warning in warnings:

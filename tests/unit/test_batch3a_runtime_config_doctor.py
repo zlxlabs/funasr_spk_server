@@ -65,14 +65,18 @@ def test_cpu_profile_and_non_gguf_do_not_require_cuda(monkeypatch, tmp_path):
 
 
 def test_diarize_backend_auto_is_none_and_unknown_is_fail_fast(monkeypatch, tmp_path):
+    monkeypatch.setenv("FUNASR_DEFAULT_ENGINE", "qwen3")
     monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", " AUTO ")
-    cfg = Config.load_from_file(_config(tmp_path))
-    assert cfg.qwen3.diarize_backend is None
+    assert runtime_module.normalize_diarize_backend(" AUTO ") is None
     assert runtime_module.CudaRuntime().recommend_diarize_backend() == "ort_cuda"
+    assert runtime_module.CpuRuntime().recommend_diarize_backend() == "sherpa"
+    Config.load_from_file(_config(tmp_path))
 
     monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "mystery")
     with pytest.raises(ValueError, match="QWEN3-UNKNOWN-DIARIZE-BACKEND"):
-        Qwen3Config(diarize_backend="mystery")
+        runtime_module.normalize_diarize_backend("mystery")
+    with pytest.raises(SystemExit):
+        Config.load_from_file(_config(tmp_path))
 
 
 def test_threads_auto_resolves_to_runtime_recommendation(monkeypatch, tmp_path):
@@ -82,16 +86,17 @@ def test_threads_auto_resolves_to_runtime_recommendation(monkeypatch, tmp_path):
     assert cfg.qwen3.num_threads == runtime_module.CpuRuntime().recommend_num_threads()
 
 
-def test_diarize_backend_config_is_retained_by_transcriber():
-    from src.core.qwen3_transcriber import Qwen3DiarizeTranscriber
+def test_diarize_backend_env_is_single_source_for_runtime_and_cache(monkeypatch):
+    from src.core.database import _qwen3_effective_run_recipe
+    from src.models.schemas import TranscribeOptions
 
-    transcriber = Qwen3DiarizeTranscriber(
-        asr_model_dir="asr",
-        segmentation_model="seg",
-        embedding_model="emb",
-        diarize_backend="ort_cpu",
-    )
-    assert transcriber.diarize_backend == "ort_cpu"
+    monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "auto")
+    monkeypatch.setattr(runtime_module, "detect_runtime", lambda: runtime_module.CpuRuntime())
+    assert runtime_module.detect_runtime().recommend_diarize_backend() == "sherpa"
+    recipe_auto = _qwen3_effective_run_recipe(TranscribeOptions())
+
+    monkeypatch.delenv("FUNASR_QWEN3_DIARIZE_BACKEND", raising=False)
+    assert _qwen3_effective_run_recipe(TranscribeOptions()) == recipe_auto
 
 
 def test_doctor_backend_matrix_skips_gguf_asr_artifact_for_mlx():
