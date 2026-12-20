@@ -46,19 +46,12 @@ def _run_doctor(cwd: Path, **env_overrides: str) -> subprocess.CompletedProcess[
 def _doctor_fixture(tmp_path, config_data, dotenv_text="", process_env=None):
     root = tmp_path / "fixture-repo"
     (root / "scripts").mkdir(parents=True)
-    (root / "src" / "core" / "qwen3").mkdir(parents=True)
-    (root / "src" / "__init__.py").touch()
-    (root / "src" / "core" / "__init__.py").touch()
+    shutil.copytree(
+        ROOT / "src",
+        root / "src",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
     shutil.copy(DOCTOR, root / "scripts" / "doctor.py")
-    shutil.copy(ROOT / "src" / "core" / "doctor_diagnostics.py", root / "src" / "core" / "doctor_diagnostics.py")
-    shutil.copy(ROOT / "src" / "core" / "config_profiles.py", root / "src" / "core" / "config_profiles.py")
-    shutil.copy(ROOT / "src" / "core" / "config.py", root / "src" / "core" / "config.py")
-    shutil.copy(ROOT / "src" / "core" / "funasr_perf_config.py", root / "src" / "core" / "funasr_perf_config.py")
-    # config.py 依赖链 (Card A2): MLX 配置 mixin 拆到独立模块, 临时仓需同步拷贝
-    shutil.copy(ROOT / "src" / "core" / "qwen3" / "__init__.py", root / "src" / "core" / "qwen3" / "__init__.py")
-    shutil.copy(ROOT / "src" / "core" / "qwen3" / "mlx_config.py", root / "src" / "core" / "qwen3" / "mlx_config.py")
-    shutil.copy(ROOT / "src" / "core" / "runtime.py", root / "src" / "core" / "runtime.py")
-    shutil.copy(ROOT / "src" / "core" / "doctor_config_probe.py", root / "src" / "core" / "doctor_config_probe.py")
     if isinstance(config_data, bytes):
         (root / "config.json").write_bytes(config_data)
     elif isinstance(config_data, str):

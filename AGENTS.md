@@ -1,6 +1,8 @@
 Always respond in 中文
 
 risk-tier: personal
+verify-remote: gate.yml
+verify-remote-main: unit-main.yml
 
 # 代码设计上的要求
 - 各部分功能尽量低耦合，高内聚。

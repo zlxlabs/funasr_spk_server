@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# CI/local quality entrypoint: unit tests by default, gate-v2 red-on-base subset when requested.
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || dirname "$(dirname "$0")")"
+cd "$ROOT"
+
+if [ -x "$ROOT/venv/bin/python" ]; then
+  PYTHON="$ROOT/venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+  PYTHON="$(command -v python3)"
+else
+  echo "GATE-QUALITY-PYTHON-MISSING: venv/bin/python or python3 is required" >&2
+  exit 127
+fi
+
+invalid_input() {
+  echo "GATE-QUALITY-INVALID-INPUT: $*" >&2
+  exit 2
+}
+
+run_pytest() {
+  local junit_path="${1:-}"
+  shift
+  local -a pytest_args=("-m" "pytest" "-q")
+  if [ -n "$junit_path" ]; then
+    mkdir -p "$(dirname "$junit_path")"
+    pytest_args+=("--junitxml=$junit_path")
+  fi
+  pytest_args+=("--" "$@")
+  set +e
+  "$PYTHON" "${pytest_args[@]}"
+  local status=$?
+  set -e
+  return "$status"
+}
+
+if [ "${GATE_RED_ON_BASE_PYTEST_FILES+x}" = x ]; then
+  files=()
+  while IFS= read -r line; do
+    [ -n "${line//[[:space:]]/}" ] || continue
+    case "$line" in
+      /*) invalid_input "absolute pytest path: $line" ;;
+      *..*) invalid_input "pytest path contains ..: $line" ;;
+    esac
+    [ -f "$ROOT/$line" ] || invalid_input "pytest file does not exist: $line"
+    files+=("$line")
+  done <<< "$GATE_RED_ON_BASE_PYTEST_FILES"
+  [ "${#files[@]}" -gt 0 ] || invalid_input "pytest file list is empty"
+
+  junit="${GATE_RED_ON_BASE_JUNIT:-}"
+  [ -n "$junit" ] || invalid_input "GATE_RED_ON_BASE_JUNIT is missing"
+  case "$junit" in
+    /*) ;;
+    *) invalid_input "GATE_RED_ON_BASE_JUNIT must be absolute: $junit" ;;
+  esac
+  echo "gate-quality: mode=red_on_base tests=${files[*]}"
+  run_pytest "$junit" "${files[@]}"
+  exit $?
+fi
+
+# GATE_JUNIT_XML is optional for callers that want an ordinary full-suite report.
+junit="${GATE_JUNIT_XML:-}"
+if [ -n "$junit" ]; then
+  case "$junit" in
+    /*) ;;
+    *) invalid_input "GATE_JUNIT_XML must be absolute: $junit" ;;
+  esac
+fi
+echo "gate-quality: mode=unit tests=tests/unit/"
+run_pytest "$junit" tests/unit/

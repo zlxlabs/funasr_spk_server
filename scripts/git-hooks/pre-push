@@ -20,8 +20,8 @@ ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
 if [ ! -x "venv/bin/python" ]; then
-  echo "[pre-push] venv/bin/python 缺失 → 跳过 (无法本地验证, 非阻断)"
-  exit 0
+  echo "[pre-push] venv/bin/python 缺失 → 拒绝 push (无法完成本地验证)" >&2
+  exit 1
 fi
 
 # FunASR 核心路径 (CLAUDE.md: 改这些必跑 parity) + 依赖清单 (dep 升级也要验)

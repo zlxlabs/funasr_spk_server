@@ -1,0 +1,18 @@
+name: unit-main
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: self-hosted
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Run unit quality gate
+        run: bash scripts/gate-quality
