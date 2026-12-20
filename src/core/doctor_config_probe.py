@@ -20,7 +20,7 @@ def run_config_probe(config_path: str) -> int:
         return 2
 
     try:
-        config = Config.load_from_file(config_path, strict=True)
+        config = Config.load_from_file(config_path, strict=True, skip_runtime_validation=True)
         snapshot = doctor_config_snapshot(config)
     except ConfigFileUnavailableError:
         print(json.dumps({"status": "error", "error": "configuration_unavailable"}))

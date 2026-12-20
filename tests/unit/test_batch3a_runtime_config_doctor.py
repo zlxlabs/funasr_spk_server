@@ -1,0 +1,147 @@
+"""Batch 3A 启动配置与 doctor 诊断契约。"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+import src.core.config as config_module
+import src.core.runtime as runtime_module
+from src.core.config import Config, Qwen3Config
+from src.core.doctor_diagnostics import build_doctor_report
+
+
+def _config(tmp_path, data=None):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(data or {}), encoding="utf-8")
+    return str(path)
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    for key in list(__import__("os").environ):
+        if key.startswith("FUNASR_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(config_module, "load_dotenv", lambda *args, **kwargs: None)
+    monkeypatch.setenv("FUNASR_NOTIFICATION_ENABLED", "false")
+    monkeypatch.setenv("FUNASR_AUTH_ENABLED", "false")
+
+
+def test_cuda_prod_cpu_ort_fails_fast(monkeypatch, tmp_path):
+    monkeypatch.setenv("FUNASR_PROFILE", "cuda_prod")
+    monkeypatch.setattr(runtime_module, "_available_ort_providers", lambda: ["CPUExecutionProvider"])
+    with pytest.raises(SystemExit):
+        Config.load_from_file(_config(tmp_path))
+
+
+def test_cuda_dev_cpu_ort_also_fails_fast(monkeypatch, tmp_path):
+    monkeypatch.setenv("FUNASR_PROFILE", "cuda_dev")
+    monkeypatch.setattr(runtime_module, "_available_ort_providers", lambda: ["CPUExecutionProvider"])
+    with pytest.raises(SystemExit):
+        Config.load_from_file(_config(tmp_path))
+
+
+def test_tensorrt_requirement_checks_tensorrt_ep(monkeypatch):
+    monkeypatch.setattr(runtime_module, "_available_ort_providers", lambda: ["CUDAExecutionProvider"])
+    with pytest.raises(RuntimeError, match="RUNTIME-TENSORRT-REQUIRED"):
+        runtime_module.CudaRuntime().validate("tensorrt")
+    monkeypatch.setattr(
+        runtime_module,
+        "_available_ort_providers",
+        lambda: ["CUDAExecutionProvider", "TensorrtExecutionProvider"],
+    )
+    runtime_module.CudaRuntime().validate("tensorrt")
+
+
+def test_cpu_profile_and_non_gguf_do_not_require_cuda(monkeypatch, tmp_path):
+    monkeypatch.setenv("FUNASR_PROFILE", "mac_dev")
+    monkeypatch.setattr(runtime_module, "_available_ort_providers", lambda: ["CPUExecutionProvider"])
+    assert Config.load_from_file(_config(tmp_path)).server.port == 8867
+
+    monkeypatch.setenv("FUNASR_QWEN3_ASR_BACKEND", "vllm")
+    monkeypatch.setenv("FUNASR_DEFAULT_ENGINE", "qwen3")
+    cfg = Config.load_from_file(_config(tmp_path))
+    assert cfg.qwen3.asr_backend == "vllm"
+
+
+def test_diarize_backend_auto_is_none_and_unknown_is_fail_fast(monkeypatch, tmp_path):
+    monkeypatch.setenv("FUNASR_DEFAULT_ENGINE", "qwen3")
+    monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", " AUTO ")
+    assert runtime_module.normalize_diarize_backend(" AUTO ") is None
+    assert runtime_module.CudaRuntime().recommend_diarize_backend() == "ort_cuda"
+    assert runtime_module.CpuRuntime().recommend_diarize_backend() == "sherpa"
+    Config.load_from_file(_config(tmp_path))
+
+    monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "mystery")
+    with pytest.raises(ValueError, match="QWEN3-UNKNOWN-DIARIZE-BACKEND"):
+        runtime_module.normalize_diarize_backend("mystery")
+    with pytest.raises(SystemExit):
+        Config.load_from_file(_config(tmp_path))
+
+
+def test_threads_auto_resolves_to_runtime_recommendation(monkeypatch, tmp_path):
+    monkeypatch.setenv("FUNASR_QWEN3_NUM_THREADS", "auto")
+    monkeypatch.setattr(runtime_module, "detect_runtime", lambda: runtime_module.CpuRuntime())
+    cfg = Config.load_from_file(_config(tmp_path))
+    assert cfg.qwen3.num_threads == runtime_module.CpuRuntime().recommend_num_threads()
+
+
+def test_diarize_backend_env_is_single_source_for_runtime_and_cache(monkeypatch):
+    from src.core.database import _qwen3_effective_run_recipe
+    from src.models.schemas import TranscribeOptions
+
+    monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "auto")
+    monkeypatch.setattr(runtime_module, "detect_runtime", lambda: runtime_module.CpuRuntime())
+    assert runtime_module.detect_runtime().recommend_diarize_backend() == "sherpa"
+    recipe_auto = _qwen3_effective_run_recipe(TranscribeOptions())
+
+    monkeypatch.delenv("FUNASR_QWEN3_DIARIZE_BACKEND", raising=False)
+    assert _qwen3_effective_run_recipe(TranscribeOptions()) == recipe_auto
+
+
+def test_doctor_backend_matrix_skips_gguf_asr_artifact_for_mlx():
+    artifact = {"exists": True, "type": "file", "size": 1}
+    report = build_doctor_report(
+        engine="qwen3",
+        runtime="cpu",
+        asr_backend="mlx",
+        configured_provider="CoreMLExecutionProvider",
+        available_providers=["CPUExecutionProvider"],
+        qwen_artifacts={
+            "asr_model_dir": {"exists": False, "type": "missing", "size": 0},
+            "segmentation_model": artifact,
+            "embedding_model": artifact,
+        },
+        funasr_dynamic_cache="deferred",
+        word_align_artifact=artifact,
+    )
+    assert report["provider"]["effective"] == "not_applicable"
+    assert "qwen_artifact_unavailable:asr_model_dir" not in report["errors"]
+
+
+def test_doctor_probe_accepts_coreml_execution_provider_alias(monkeypatch, tmp_path, capsys):
+    from src.core.doctor_config_probe import run_config_probe
+
+    monkeypatch.setenv("FUNASR_QWEN3_ASR_ENCODER_PROVIDER", "CoreMLExecutionProvider")
+    assert run_config_probe(_config(tmp_path)) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["provider"] == "coreml"
+
+
+def test_doctor_provider_matching_is_case_insensitive():
+    artifact = {"exists": True, "type": "file", "size": 1}
+    report = build_doctor_report(
+        engine="qwen3",
+        runtime="mac_ane",
+        configured_provider="CoreMLExecutionProvider",
+        available_providers=["coremlexecutionprovider"],
+        qwen_artifacts={
+            "asr_model_dir": {"exists": True, "type": "directory", "size": 1},
+            "segmentation_model": artifact,
+            "embedding_model": artifact,
+        },
+        funasr_dynamic_cache="deferred",
+        word_align_artifact=artifact,
+        platform_name="darwin",
+    )
+    assert report["errors"] == []

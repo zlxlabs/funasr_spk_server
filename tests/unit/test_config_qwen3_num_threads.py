@@ -18,8 +18,9 @@ from src.core.config import Qwen3Config, Config
 
 
 class TestQwen3NumThreadsDefault:
-    def test_qwen3_num_threads_default_is_4(self):
+    def test_qwen3_num_threads_default_is_4(self, monkeypatch):
         """PoC 验证: t=4 比 t=8 wall -11.5%, 是 M1 Max + pool=2 的最优配置"""
+        monkeypatch.setattr("os.cpu_count", lambda: 10)
         cfg = Qwen3Config()
         assert cfg.num_threads == 4
 
@@ -40,6 +41,7 @@ class TestQwen3NumThreadsEnvOverride:
 
     def test_qwen3_num_threads_no_env_uses_default_4(self, monkeypatch, tmp_path):
         """没设 env 时, 加载完 config 应是新默认 4"""
+        monkeypatch.setattr("os.cpu_count", lambda: 10)
         monkeypatch.delenv("FUNASR_QWEN3_NUM_THREADS", raising=False)
         config_file = tmp_path / "config.json"
         config_file.write_text("{}")

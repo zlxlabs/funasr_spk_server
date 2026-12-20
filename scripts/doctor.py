@@ -35,6 +35,7 @@ def _probe_config() -> tuple[dict[str, object], list[str]]:
     except (OSError, subprocess.TimeoutExpired):
         return {
             "engine": "unknown",
+            "asr_backend": "gguf",
             "provider": "unknown",
             "artifacts": {},
             "directories": {},
@@ -54,12 +55,14 @@ def _probe_config() -> tuple[dict[str, object], list[str]]:
         result.returncode in {0, 2}
         and payload.get("status") in {"ok", "error"}
         and isinstance(payload.get("engine"), str)
+        and isinstance(payload.get("asr_backend"), str)
         and isinstance(payload.get("provider"), str)
         and isinstance(artifacts, dict)
         and isinstance(directories, dict)
     ):
         effective = {
             "engine": payload["engine"],
+            "asr_backend": payload["asr_backend"],
             "provider": payload["provider"],
             "artifacts": artifacts,
             "directories": directories,
@@ -75,6 +78,7 @@ def _probe_config() -> tuple[dict[str, object], list[str]]:
     )
     return {
         "engine": "unknown",
+        "asr_backend": "gguf",
         "provider": "unknown",
         "artifacts": {},
         "directories": {},
@@ -110,6 +114,7 @@ def _diagnose() -> tuple[dict[str, object], int]:
     artifacts = effective["artifacts"]
     assert isinstance(artifacts, dict)
     qwen_artifacts = artifacts.get("qwen", {}) if effective["engine"] == "qwen3" else {}
+    asr_backend = str(effective.get("asr_backend", "gguf"))
     word_align_artifact = (
         artifacts.get("word_align", {"exists": False, "type": "missing", "size": 0})
         if effective["engine"] == "qwen3"
@@ -122,6 +127,7 @@ def _diagnose() -> tuple[dict[str, object], int]:
         configured_provider=provider,
         available_providers=available,
         qwen_artifacts=qwen_artifacts,
+        asr_backend=asr_backend,
         funasr_dynamic_cache="deferred",
         word_align_artifact=word_align_artifact,
         platform_name=platform.system().lower(),

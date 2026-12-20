@@ -46,7 +46,7 @@ def test_default_assembly_import_and_doctor(repo_and_cwd, with_template):
     expected_env_port = None
     if with_template:
         shutil.copyfile(ROOT / ".env.example", repo / ".env")
-        expected_env_port = dotenv_values(ROOT / ".env.example")["FUNASR_SERVER_PORT"]
+        expected_env_port = dotenv_values(ROOT / ".env.example").get("FUNASR_SERVER_PORT")
 
     # python -c 会让 python-dotenv 按交互模式从 cwd 搜索，实际服务使用脚本入口。
     entry = cwd / "import_config.py"

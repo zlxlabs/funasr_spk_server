@@ -365,7 +365,7 @@ class Config(BaseModel):
     observability: ObservabilityConfig = ObservabilityConfig()
 
     @classmethod
-    def load_from_file(cls, config_path: str | Path | None = None, *, strict: bool = False) -> "Config":
+    def load_from_file(cls, config_path: str | Path | None = None, *, strict: bool = False, skip_runtime_validation: bool = False) -> "Config":
         """
         从文件加载配置；默认使用仓根 config.json，显式路径必须存在。
         优先级: 环境变量 > profile > config.json > 默认值
@@ -388,7 +388,16 @@ class Config(BaseModel):
         config = cls(**config_data)
 
         # 验证配置
-        cls._validate_config(config)
+        cls._validate_config(config, skip_runtime_validation=skip_runtime_validation)
+
+        # profile 日志明确区分候选套餐和 env 覆盖后的最终值。
+        profile_name = os.getenv("FUNASR_PROFILE", "").strip().lower()
+        if profile_name:
+            logger.info(
+                f"FUNASR_PROFILE={profile_name} final values: "
+                f"server.port={config.server.port}, logging.level={config.logging.level}, "
+                f"engine={config.transcription.default_engine}"
+            )
 
         # 注意: 配置打印延迟到 setup_logger() 之后进行，以保证日志格式统一
         # 不在这里调用 cls._print_config(config)
@@ -435,29 +444,38 @@ class Config(BaseModel):
 
     @classmethod
     def _validate_engine_runtime(cls, config: "Config", errors: List[str]) -> None:
-        """A3 治理 (D3): 启动时校验 engine ↔ runtime 兼容性.
-
-        触发条件: default_engine=qwen3 且 runtime.validate() 抛 (典型: cuda runtime + ORT EP 缺).
-        Mac/Cpu runtime 的 validate() 是 no-op, 自然不挂.
-
-        per-request engine ≠ default_engine 已被 transcriber_dispatch.py:57 拒,
-        所以这里只查 default_engine, 不需要扫所有可能 engine.
-        """
+        """启动时校验 engine、ASR backend 与硬件前提，禁止 CUDA 静默降级为 CPU。"""
         engine = config.transcription.default_engine
         if engine != "qwen3":
             return
         try:
-            from src.core.runtime import detect_runtime
+            from src.core.runtime import CudaRuntime, detect_runtime, normalize_diarize_backend
         except Exception as exc:
             errors.append(f"无法导入 runtime 模块校验 engine={engine}: {exc}")
             return
-        runtime = detect_runtime()
         try:
-            runtime.validate()
+            normalize_diarize_backend(os.getenv("FUNASR_QWEN3_DIARIZE_BACKEND"))
+        except ValueError as exc:
+            errors.append(str(exc))
+        runtime = detect_runtime()
+        asr_backend = config.qwen3.asr_backend
+        profile = os.getenv("FUNASR_PROFILE", "").strip().lower()
+        provider_env = os.getenv("FUNASR_QWEN3_ASR_ENCODER_PROVIDER", "").strip().lower()
+        explicit_cuda_provider = provider_env in {"cuda", "tensorrt", "trt"} or (
+            not profile and config.qwen3.asr_encoder_provider.strip().lower() in {"cuda", "tensorrt", "trt"}
+        )
+        acceleration_required = asr_backend == "gguf" and (
+            profile in {"cuda_prod", "cuda_dev"} or explicit_cuda_provider
+        )
+        try:
+            if acceleration_required:
+                CudaRuntime().validate(config.qwen3.asr_encoder_provider)
+            else:
+                runtime.validate()
         except RuntimeError as exc:
             errors.append(
-                f"default_engine={engine} + runtime={runtime.name} 启动校验失败: {exc}. "
-                f"用 FUNASR_RUNTIME=cpu 降级或修依赖 (onnxruntime-gpu / LD_LIBRARY_PATH)."
+                f"RUNTIME-CUDA-REQUIRED: default_engine={engine} + runtime={runtime.name} "
+                f"启动校验失败: {exc}. 显式切换 FUNASR_QWEN3_ASR_BACKEND=mlx/vllm 或修复 CUDA 依赖."
             )
         validate_qwen3_mlx_runtime(config, runtime, errors)
 
@@ -578,7 +596,7 @@ class Config(BaseModel):
         cls._override_if_set(config_data["qwen3"], "segmentation_model", "FUNASR_QWEN3_SEGMENTATION_MODEL")
         cls._override_if_set(config_data["qwen3"], "embedding_model", "FUNASR_QWEN3_EMBEDDING_MODEL")
         cls._override_if_set(config_data["qwen3"], "cluster_threshold", "FUNASR_QWEN3_CLUSTER_THRESHOLD", float)
-        cls._override_if_set(config_data["qwen3"], "num_threads", "FUNASR_QWEN3_NUM_THREADS", int)
+        cls._override_if_set(config_data["qwen3"], "num_threads", "FUNASR_QWEN3_NUM_THREADS")
         cls._override_if_set(config_data["qwen3"], "provider", "FUNASR_QWEN3_PROVIDER")
         cls._override_if_set(config_data["qwen3"], "asr_encoder_provider", "FUNASR_QWEN3_ASR_ENCODER_PROVIDER")
         cls._override_if_set(config_data["qwen3"], "language", "FUNASR_QWEN3_LANGUAGE")
@@ -679,7 +697,7 @@ class Config(BaseModel):
         return value.lower() in ("true", "1", "yes", "on")
 
     @classmethod
-    def _validate_config(cls, config: "Config"):
+    def _validate_config(cls, config: "Config", *, skip_runtime_validation: bool = False):
         """验证配置的完整性和正确性"""
         # 注意: 此方法在 setup_logger() 之前调用，所以不输出 info 级别日志
         # 只输出错误和警告（如果有的话）
@@ -722,7 +740,8 @@ class Config(BaseModel):
         # A3 治理 (D3): startup engine ↔ runtime 兼容性 fail-fast
         # default_engine=qwen3 + cuda runtime + ORT CUDA EP 缺 → 直接挂, 不留到第一个 task 才挂.
         # per-request engine ≠ default 已被 transcriber_dispatch.py:57 拒, startup 仅查 default 充分.
-        cls._validate_engine_runtime(config, errors)
+        if not skip_runtime_validation:
+            cls._validate_engine_runtime(config, errors)
 
         # 打印警告
         for warning in warnings:
