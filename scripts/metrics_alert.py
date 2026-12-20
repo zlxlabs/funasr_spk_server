@@ -7,7 +7,7 @@ HTTP 抓取 + 复用 src/utils/notification.send_custom_notification 发送 + st
 
 用法 (单次执行):
     venv/bin/python scripts/metrics_alert.py
-    venv/bin/python scripts/metrics_alert.py --selftest
+    venv/bin/python scripts/metrics_alert.py --self-test
 launchd 用 StartInterval 周期拉起即可 (见 docs/部署.md 告警节)。
 
 退出码: 0=无待发或全部送达; 非 0=有告警未送达 / 通知未启用 / selftest 失败。
@@ -89,12 +89,14 @@ def probe_once(base: str, token, timeout: float) -> dict:
     """
     health_ok = False
     health_body = None
+    health_status_code = None
     metrics_text = None
     metrics_status_code = None
     try:
         with httpx.Client(timeout=timeout) as client:
             try:
                 r = client.get(base + "/health")
+                health_status_code = r.status_code
                 health_ok = True  # 拿到响应即可达 (200 或 503)
                 try:
                     health_body = r.json()
@@ -117,6 +119,7 @@ def probe_once(base: str, token, timeout: float) -> dict:
         logger.error(f"探测异常: {exc}")
 
     probe = build_probe(health_ok=health_ok, health_body=health_body, metrics_text=metrics_text)
+    probe["health_status_code"] = health_status_code
     probe["metrics_status_code"] = metrics_status_code
     return probe
 
@@ -128,23 +131,69 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--selftest",
+        "--self-test",
+        "--test-notify",
+        dest="selftest",
         action="store_true",
         help="发一条测试通知后退出; 失败退出码非 0",
     )
     return parser.parse_args(argv)
 
 
+def _validate_delivery_prerequisites() -> bool:
+    """校验告警投递的实际前置条件，不打印 webhook 内容。"""
+    if not config.notification.enabled:
+        logger.error(
+            "ALERT-DELIVERY-NOT-CONFIGURED 通知未启用；请设置 FUNASR_NOTIFICATION_ENABLED=true"
+        )
+        return False
+    if not config.notification.webhook_url.strip():
+        logger.error(
+            "ALERT-DELIVERY-NOT-CONFIGURED 未配置 webhook URL；请设置 FUNASR_WEBHOOK_URL"
+        )
+        return False
+    return True
+
+
+def _report_selftest_probe(probe: dict) -> bool:
+    """输出 self-test 的健康与指标两段状态，正文不包含敏感响应。"""
+    health_ok = probe.get("health_status_code") == 200 and probe.get("health_status") == "healthy"
+    metrics_ok = probe.get("metrics_status_code") == 200 and probe.get("metrics") is not None
+    if health_ok:
+        logger.info("SELFTEST-HEALTH-OK /health HTTP 200 healthy")
+    else:
+        logger.error(
+            f"SELFTEST-HEALTH-FAILED /health 检查失败 status={probe.get('health_status_code')}"
+        )
+    if metrics_ok:
+        logger.info("SELFTEST-METRICS-OK /metrics HTTP 200")
+    else:
+        logger.error(
+            "SELFTEST-METRICS-FAILED /metrics 指标采集失败 "
+            f"status={probe.get('metrics_status_code')}"
+        )
+    return health_ok and metrics_ok
+
+
 async def _selftest_send() -> int:
     """发一条 selftest 通知。成功返回 0, 未送达返回非 0。"""
     ok = await send_custom_notification(
         "🔔 FunASR 告警 selftest",
-        "metrics_alert --selftest",
+        "metrics_alert --self-test",
     )
     if not ok:
-        logger.error("ALERT-SEND-FAILED selftest 通知未送达")
+        logger.error("SELFTEST-NOTIFICATION-FAILED 通知投递失败")
         return 1
-    logger.info("selftest 通知已送达")
+    logger.info("SELFTEST-NOTIFICATION-OK 通知已送达")
     return 0
+
+
+def _run_selftest() -> int:
+    """执行健康、指标、通知三段部署自检。"""
+    probe = probe_once(_scrape_base(), config.observability.metrics_token, timeout=10.0)
+    probe_ok = _report_selftest_probe(probe)
+    notification_rc = asyncio.run(_selftest_send())
+    return 0 if probe_ok and notification_rc == 0 else 1
 
 
 async def _send_all(alerts: list[dict]) -> set[str]:
@@ -189,13 +238,20 @@ def _state_with_only_sent(
 def main(argv: list[str] | None = None) -> int:
     """入口。先发送, 只把送达成功的告警写入 state; 任一失败则非 0。"""
     args = _parse_args(argv)
-    if args.selftest:
-        return asyncio.run(_selftest_send())
-
     obs = config.observability
     if not obs.alert_enabled:
-        logger.info("告警未启用 (alert_enabled=false), 跳过。")
+        if args.selftest:
+            logger.error(
+                "ALERT-SELFTEST-DISABLED 告警未启用 (alert_enabled=false)，"
+                "显式部署自检拒绝执行"
+            )
+            return 1
+        logger.info("告警未启用 (alert_enabled=false), 跳过采集与投递。")
         return 0
+    if not _validate_delivery_prerequisites():
+        return 1
+    if args.selftest:
+        return _run_selftest()
 
     thresholds = AlertThresholds(
         queue_saturation_ratio=obs.alert_queue_saturation_ratio,

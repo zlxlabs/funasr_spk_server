@@ -74,6 +74,8 @@ def metrics_alert(monkeypatch, tmp_path):
     from src.core.config import config
 
     monkeypatch.setattr(config.observability, "alert_enabled", True)
+    monkeypatch.setattr(config.notification, "enabled", True)
+    monkeypatch.setattr(config.notification, "webhook_url", "https://example.invalid/webhook")
     monkeypatch.setattr(config.observability, "metrics_token", None)
     monkeypatch.setenv("FUNASR_ALERT_STATE_PATH", str(tmp_path / "alert_state.json"))
     monkeypatch.setattr(module.httpx, "Client", _Client)

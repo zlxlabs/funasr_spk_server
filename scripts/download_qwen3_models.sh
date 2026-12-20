@@ -21,8 +21,9 @@
 # 下载源:
 #   - Qwen3-ASR GGUF: HaujetZhao/CapsWriter-Offline GitHub release 'models' tag
 #     (URL 由 QWEN3_ASR_URL_BASE 控制, 默认 GitHub)
-#   - sherpa diarize 模型: csukuangfj HuggingFace 镜像
-#     (URL 由 SHERPA_PYANNOTE_URL / SHERPA_NEMO_URL 控制)
+#   - sherpa diarize 模型: SHERPA_PYANNOTE_URL_BASE / SHERPA_NEMO_URL_BASE
+#     （NeMo 默认使用 SHERPA_NEMO_URL_BASE 下的固定 tar.bz2 asset，
+#      可用 SHERPA_NEMO_TARBALL_URL 覆盖）
 #
 # 用法:
 #   bash scripts/download_qwen3_models.sh [--from-prod | --from-url]
@@ -45,9 +46,11 @@ PYANNOTE_DIR="${SHERPA_DIR}/pyannote-segmentation-3.0"
 NEMO_DIR="${SHERPA_DIR}/nemo-titanet-small"
 
 # 下载源 (可被环境变量覆盖)
+# URL_BASE 是目录地址；不要把 token/完整 webhook 等敏感值写入日志。
 QWEN3_ASR_URL_BASE="${QWEN3_ASR_URL_BASE:-https://github.com/HaujetZhao/CapsWriter-Offline/releases/download/models}"
 SHERPA_PYANNOTE_URL_BASE="${SHERPA_PYANNOTE_URL_BASE:-https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main}"
 SHERPA_NEMO_URL_BASE="${SHERPA_NEMO_URL_BASE:-https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models}"
+SHERPA_NEMO_TARBALL_URL="${SHERPA_NEMO_TARBALL_URL:-${SHERPA_NEMO_URL_BASE}/sherpa-onnx-nemo-speaker-models-titanet-small-en-NN.tar.bz2}"
 
 # 文件清单 (name | dest_subpath | expected_size_bytes | source_path_in_prod)
 # size 用近似值, 容差 1MB; -1 表示不校验
@@ -168,19 +171,15 @@ download_from_url() {
         log "下载 ${name} from ${url}"
         if ! curl -L --fail --retry 3 --retry-delay 5 -o "${dst}.partial" "$url"; then
             err "下载失败: ${url}"
-            err "  请手动从 https://github.com/HaujetZhao/CapsWriter-Offline/releases/tag/models 获取"
-            err "  并放置到 ${dst}"
             rm -f "${dst}.partial"
-            fail=1
-            continue
+            return 1
         fi
         mv "${dst}.partial" "$dst"
-        if size_ok "$(file_size "$dst")" "$expected_size"; then
-            ok "${name} 下载完成"
-        else
+        if ! size_ok "$(file_size "$dst")" "$expected_size"; then
             err "${name} 大小校验失败 actual=$(file_size "$dst") expected=${expected_size}"
-            fail=1
+            return 1
         fi
+        ok "${name} 下载完成"
     done
 
     # ==================== Sherpa diarize 模型 ====================
@@ -201,39 +200,45 @@ download_from_url() {
         if ! curl -L --fail --retry 3 --retry-delay 5 -o "${dst}.partial" "$url"; then
             err "下载失败: ${url}"
             rm -f "${dst}.partial"
-            fail=1
-            continue
+            return 1
         fi
         mv "${dst}.partial" "$dst"
+        if ! size_ok "$(file_size "$dst")" "$expected_size"; then
+            err "${name} 大小校验失败 actual=$(file_size "$dst") expected=${expected_size}"
+            return 1
+        fi
         ok "${name} 下载完成"
     done
 
-    # NeMo TitaNet small (sherpa-onnx 用 tar.bz2 打包, 简化: 用环境变量给整 tarball URL)
-    # 默认走 sherpa-onnx GitHub release, asset 名一般为
-    #   sherpa-onnx-nemo-speaker-models-titanet-small-en-NN.tar.bz2
-    # 这里不解释具体 release tag, 留环境变量 SHERPA_NEMO_TARBALL_URL 由运维指定
+    # NeMo TitaNet small (sherpa-onnx release tar.bz2)。默认 URL 可直接使用，
+    # 不再要求运维额外设置环境变量；覆盖时只需设置 SHERPA_NEMO_TARBALL_URL。
     local nemo_dst="${NEMO_DIR}/embedding.onnx"
     if [[ -f "$nemo_dst" ]] && size_ok "$(file_size "$nemo_dst")" 38000000; then
         skip "nemo-titanet-small/embedding.onnx 已存在"
     else
-        if [[ -n "${SHERPA_NEMO_TARBALL_URL:-}" ]]; then
-            log "下载 sherpa NeMo TitaNet small from ${SHERPA_NEMO_TARBALL_URL}"
-            mkdir -p "${NEMO_DIR}"
-            local tarball="${NEMO_DIR}/_titanet.tar.bz2"
-            if curl -L --fail --retry 3 -o "$tarball" "${SHERPA_NEMO_TARBALL_URL}"; then
-                tar xjf "$tarball" -C "${NEMO_DIR}" --strip-components=1
-                rm -f "$tarball"
-                ok "nemo-titanet-small 解压完成"
-            else
-                err "下载失败: ${SHERPA_NEMO_TARBALL_URL}"
-                fail=1
-            fi
-        else
-            err "缺 NeMo TitaNet small embedding.onnx, 请设置 SHERPA_NEMO_TARBALL_URL"
-            err "  或参考 https://k2-fsa.github.io/sherpa/onnx/speaker-diarization/index.html"
-            err "  下载并解压到 ${NEMO_DIR}/"
-            fail=1
+        log "下载 sherpa NeMo TitaNet small from ${SHERPA_NEMO_TARBALL_URL}"
+        mkdir -p "${NEMO_DIR}"
+        local tarball="${NEMO_DIR}/_titanet.tar.bz2"
+        if ! curl -L --fail --retry 3 -o "$tarball" "${SHERPA_NEMO_TARBALL_URL}"; then
+            err "NeMo 下载失败: ${SHERPA_NEMO_TARBALL_URL}"
+            rm -f "$tarball"
+            return 1
         fi
+        if ! tar xjf "$tarball" -C "${NEMO_DIR}" --strip-components=1; then
+            err "NeMo tar 解压失败"
+            rm -f "$tarball"
+            return 1
+        fi
+        rm -f "$tarball"
+        if [[ ! -f "$nemo_dst" ]]; then
+            err "NeMo 解压后缺少 ${nemo_dst}"
+            return 1
+        fi
+        if ! size_ok "$(file_size "$nemo_dst")" 38000000; then
+            err "NeMo embedding.onnx 大小校验失败 actual=$(file_size "$nemo_dst") expected=38000000"
+            return 1
+        fi
+        ok "nemo-titanet-small 解压完成"
     fi
 
     return $fail
@@ -279,22 +284,39 @@ WORD_ALIGN_DST="${MODELS_ROOT}/ctc_forced_aligner/model.onnx"
 WORD_ALIGN_HOME_CACHE="${HOME}/ctc_forced_aligner/model.onnx"
 WORD_ALIGN_URL="${WORD_ALIGN_URL:-https://huggingface.co/deskpai/ctc_forced_aligner/resolve/main/04ac86b67129634da93aea76e0147ef3.onnx}"
 
+word_align_file_ok() {
+    local path="$1"
+    [[ -f "$path" ]] && (( $(file_size "$path") > 100000000 ))
+}
+
 fetch_word_align_model() {
     log "准备 word_align MMS CTC-FA 模型: ${WORD_ALIGN_DST}"
-    if [[ -f "${WORD_ALIGN_DST}" ]] && (( $(file_size "${WORD_ALIGN_DST}") > 100000000 )); then
+    if word_align_file_ok "${WORD_ALIGN_DST}"; then
         skip "word_align MMS 模型已存在"
         return 0
     fi
     mkdir -p "$(dirname "${WORD_ALIGN_DST}")"
     if [[ -f "${WORD_ALIGN_HOME_CACHE}" ]]; then
-        log "从 deskpai 缓存复制: ${WORD_ALIGN_HOME_CACHE}"
+        if ! word_align_file_ok "${WORD_ALIGN_HOME_CACHE}"; then
+            err "deskpai 家目录缓存不完整或过小: ${WORD_ALIGN_HOME_CACHE}"
+            return 1
+        fi
         cp "${WORD_ALIGN_HOME_CACHE}" "${WORD_ALIGN_DST}"
+        if ! word_align_file_ok "${WORD_ALIGN_DST}"; then
+            err "word_align MMS 模型复制后校验失败: ${WORD_ALIGN_DST}"
+            return 1
+        fi
         ok "word_align MMS 模型复制完成 ($(file_size "${WORD_ALIGN_DST}") bytes)"
         return 0
     fi
     log "deskpai 缓存缺失, 从 HuggingFace 下载: ${WORD_ALIGN_URL}"
     if curl -L --fail --retry 3 --retry-delay 5 -o "${WORD_ALIGN_DST}.partial" "${WORD_ALIGN_URL}"; then
         mv "${WORD_ALIGN_DST}.partial" "${WORD_ALIGN_DST}"
+        if ! word_align_file_ok "${WORD_ALIGN_DST}"; then
+            err "word_align MMS 模型下载后校验失败: ${WORD_ALIGN_DST}"
+            rm -f "${WORD_ALIGN_DST}"
+            return 1
+        fi
         ok "word_align MMS 模型下载完成"
         return 0
     fi
@@ -344,8 +366,8 @@ case "$MODE" in
         ;;
 esac
 
-# word_align MMS 模型 (词级时间戳): 失败不阻塞主流程 (ASR/diarize 仍可用)
-fetch_word_align_model || true
+# word_align MMS 模型 (词级时间戳): 获取失败必须显式失败，避免把不完整冷部署误报成功
+fetch_word_align_model
 
 echo
 log "最终校验"
