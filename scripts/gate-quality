@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# CI/local quality entrypoint: unit tests by default, gate-v2 red-on-base subset when requested.
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || dirname "$(dirname "$0")")"
+cd "$ROOT"
+
+invalid_input() {
+  echo "GATE-QUALITY-INVALID-INPUT: $*" >&2
+  exit 2
+}
+
+python_has_test_runtime() {
+  "$1" -c 'import pytest, funasr, torch' >/dev/null 2>&1
+}
+
+bootstrap_cached_python() {
+  local requirements_hash cache_base cache_dir lock_file temporary
+  requirements_hash="$(sha256sum "$ROOT/requirements.txt" | awk '{print substr($1, 1, 12)}')"
+  cache_base="${XDG_CACHE_HOME:-${HOME:?HOME is required}/.cache}/funasr-spk-server"
+  cache_dir="$cache_base/gate-venv-py312-$requirements_hash"
+  lock_file="$cache_base/.gate-venv.lock"
+  mkdir -p "$cache_base"
+  exec 9>"$lock_file"
+  flock 9
+
+  if [ -x "$cache_dir/bin/python" ] && python_has_test_runtime "$cache_dir/bin/python"; then
+    PYTHON="$cache_dir/bin/python"
+    return 0
+  fi
+
+  if ! command -v uv >/dev/null 2>&1; then
+    echo "GATE-QUALITY-BOOTSTRAP-MISSING: uv is required to create $cache_dir" >&2
+    exit 127
+  fi
+
+  temporary_venv="$(mktemp -d "$cache_base/.gate-venv.XXXXXX")"
+  temporary_requirements="$(mktemp "$cache_base/.requirements.XXXXXX")"
+  temporary_overrides="$(mktemp "$cache_base/.overrides.XXXXXX")"
+  trap 'rm -rf "${temporary_venv:-}"; rm -f "${temporary_requirements:-}" "${temporary_overrides:-}"' EXIT
+  printf '%s\n' "gate-quality bootstrap: creating venv" >&2
+  uv venv "$temporary_venv" --python 3.12
+  # Install CPU-only torch first; the explicit +cpu versions prevent CUDA wheels.
+  printf '%s\n' "gate-quality bootstrap: installing cpu torch" >&2
+  uv pip install --python "$temporary_venv/bin/python" \
+    --index-url https://download.pytorch.org/whl/cpu \
+    --extra-index-url https://pypi.org/simple \
+    --index-strategy unsafe-best-match \
+    torch==2.8.0+cpu torchaudio==2.8.0+cpu
+  grep -Ev '^(torch|torchaudio)([=<>!~]|$)' "$ROOT/requirements.txt" > "$temporary_requirements"
+  printf '%s\n' 'torch==2.8.0+cpu' 'torchaudio==2.8.0+cpu' > "$temporary_overrides"
+  printf '%s\n' "gate-quality bootstrap: installing requirements" >&2
+  uv pip install --python "$temporary_venv/bin/python" \
+    --index-url https://pypi.org/simple \
+    --extra-index-url https://download.pytorch.org/whl/cpu \
+    --index-strategy unsafe-best-match \
+    --override "$temporary_overrides" \
+    -r "$temporary_requirements"
+  rm -rf "$cache_dir"
+  mv "$temporary_venv" "$cache_dir"
+  temporary_venv=""
+  rm -f "$temporary_requirements" "$temporary_overrides"
+  temporary_requirements=""
+  temporary_overrides=""
+  trap - EXIT
+  PYTHON="$cache_dir/bin/python"
+  printf '%s\n' "gate-quality bootstrap: ready $cache_dir" >&2
+}
+
+select_python() {
+  if [ -n "${GATE_QUALITY_PYTHON:-}" ]; then
+    [ -x "$GATE_QUALITY_PYTHON" ] || {
+      echo "GATE-QUALITY-PYTHON-INVALID: not executable: $GATE_QUALITY_PYTHON" >&2
+      exit 2
+    }
+    PYTHON="$GATE_QUALITY_PYTHON"
+    return 0
+  fi
+  if [ -x "$ROOT/venv/bin/python" ] && python_has_test_runtime "$ROOT/venv/bin/python"; then
+    PYTHON="$ROOT/venv/bin/python"
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1 && python_has_test_runtime "$(command -v python3)"; then
+    PYTHON="$(command -v python3)"
+    return 0
+  fi
+  bootstrap_cached_python
+}
+
+run_pytest() {
+  local junit_path="${1:-}"
+  shift
+  local -a pytest_args=("-m" "pytest" "-q")
+  if [ -n "$junit_path" ]; then
+    mkdir -p "$(dirname "$junit_path")"
+    pytest_args+=("--junitxml=$junit_path")
+  fi
+  pytest_args+=("--" "$@")
+  set +e
+  "$PYTHON" "${pytest_args[@]}"
+  local status=$?
+  set -e
+  return "$status"
+}
+
+select_python
+
+if [ "${GATE_RED_ON_BASE_PYTEST_FILES+x}" = x ]; then
+  files=()
+  while IFS= read -r line; do
+    [ -n "${line//[[:space:]]/}" ] || continue
+    case "$line" in
+      /*) invalid_input "absolute pytest path: $line" ;;
+      *..*) invalid_input "pytest path contains ..: $line" ;;
+    esac
+    [ -f "$ROOT/$line" ] || invalid_input "pytest file does not exist: $line"
+    files+=("$line")
+  done <<< "$GATE_RED_ON_BASE_PYTEST_FILES"
+  [ "${#files[@]}" -gt 0 ] || invalid_input "pytest file list is empty"
+
+  junit="${GATE_RED_ON_BASE_JUNIT:-}"
+  [ -n "$junit" ] || invalid_input "GATE_RED_ON_BASE_JUNIT is missing"
+  case "$junit" in
+    /*) ;;
+    *) invalid_input "GATE_RED_ON_BASE_JUNIT must be absolute: $junit" ;;
+  esac
+  echo "gate-quality: mode=red_on_base tests=${files[*]}"
+  run_pytest "$junit" "${files[@]}"
+  exit $?
+fi
+
+# GATE_JUNIT_XML is optional for callers that want an ordinary full-suite report.
+junit="${GATE_JUNIT_XML:-}"
+if [ -n "$junit" ]; then
+  case "$junit" in
+    /*) ;;
+    *) invalid_input "GATE_JUNIT_XML must be absolute: $junit" ;;
+  esac
+fi
+echo "gate-quality: mode=unit tests=tests/unit/"
+run_pytest "$junit" tests/unit/
