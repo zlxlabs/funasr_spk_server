@@ -336,8 +336,9 @@ class TaskManager:
                 )
                 task.result.metadata = md
         else:
-            # JSON格式缓存结果
-            task.result = cached_result
+            # JSON格式缓存结果：深拷贝并重绑当前任务，不能污染共享缓存对象。
+            task.result = cached_result.model_copy(deep=True)
+            task.result.task_id = task.task_id
             task.result.metadata = md
 
     async def _try_complete_from_cache(self, task) -> bool:
@@ -845,8 +846,14 @@ class TaskManager:
                 ),
             )
 
+            # 结果对象必须在终态前绑定当前任务，避免 worker/缓存内部 UUID 泄露。
+            if task.result is not None:
+                task.result = task.result.model_copy(deep=True)
+                task.result.task_id = task.task_id
+
             if self._keep_terminal_task(task, "转写成功"):
                 return False
+            task.error = None
             task.status = TaskStatus.COMPLETED
             task.completed_at = datetime.now()
             task.progress = 100

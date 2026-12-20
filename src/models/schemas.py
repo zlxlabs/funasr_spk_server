@@ -256,6 +256,7 @@ class TaskStatusResponse(BaseModel):
     status: TaskStatus = Field(..., description="任务状态")
     progress: float = Field(..., description="进度（0-100）")
     result: Optional[TranscriptionResult] = Field(None, description="转录结果")
+    srt_content: Optional[str] = Field(None, description="SRT 文本（仅 COMPLETED 且 output_format=srt）")
     error: Optional[str] = Field(None, description="错误信息")
     
     model_config = {"protected_namespaces": ()}

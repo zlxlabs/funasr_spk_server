@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import faulthandler
 import json
 import os
@@ -110,6 +111,15 @@ def process_task(worker_id: int, transcriber, task_file: str, task_dir: str) -> 
             result = apply_prepared_identity(
                 result, prepared, output_format, file_name=original_basename
             )
+            # worker 可能返回内部调度 UUID；发布跨进程结果前重绑外部任务 ID。
+            if output_format == "json":
+                transcription_result, raw_result = result
+                transcription_result = transcription_result.model_copy(deep=True)
+                transcription_result.task_id = task_id
+                result = (transcription_result, raw_result)
+            else:
+                result = copy.deepcopy(result)
+                result["task_id"] = task_id
 
             result_data = {
                 "task_id": task_id,
