@@ -363,7 +363,9 @@ class WebSocketHandler:
                             logger.info("缓存中没有SRT格式，继续处理")
                             result_data = None
                     else:
-                        # JSON格式
+                        # JSON格式：缓存对象是共享值，必须深拷贝后重绑当前对外 task_id。
+                        cached_result = cached_result.model_copy(deep=True)
+                        cached_result.task_id = cache_task_id
                         cached_result.metadata = _md
                         result_data = cached_result.model_dump()
 
@@ -522,7 +524,8 @@ class WebSocketHandler:
                 task_id=task.task_id,
                 status=task.status,
                 progress=task.progress,
-                result=task.result,
+                result=task.result if task.output_format != "srt" else None,
+                srt_content=task.srt_content if task.output_format == "srt" else None,
                 error=task.error
             )
             
@@ -846,6 +849,9 @@ class WebSocketHandler:
                 return
             
             session = self.upload_sessions[task_id]
+            # 续传可能来自新连接；保留旧连接并绑定当前连接，确保收尾/异步推送可达。
+            session["connection_id"] = connection_id
+            self.task_connections.setdefault(task_id, set()).add(connection_id)
             if type(chunk_index) is not int or not 0 <= chunk_index < session["total_chunks"]:
                 await self._send_error(websocket, "upload_error", "分片索引超出范围或类型无效")
                 return
@@ -984,6 +990,9 @@ class WebSocketHandler:
                         else:
                             result_data = None
                     else:
+                        # JSON 缓存对象可能被多个任务共享；深拷贝并绑定当前对外 task_id。
+                        cached_result = cached_result.model_copy(deep=True)
+                        cached_result.task_id = task_id
                         cached_result.metadata = _md
                         result_data = cached_result.model_dump()
                     
@@ -1099,10 +1108,23 @@ class WebSocketHandler:
         - 都没有 → 会话不存在/已过期
         """
         if task_id in self.upload_sessions:
+            connection_id = next(
+                (cid for cid, connected in self.connections.items() if connected is websocket),
+                None,
+            )
+            if connection_id is not None:
+                self.task_connections.setdefault(task_id, set()).add(connection_id)
+                self.upload_sessions[task_id]["connection_id"] = connection_id
             await self._finalize_chunked_upload(websocket, task_id)
             return
         from src.core.task_manager import task_manager
         if task_manager.get_task(task_id):
+            connection_id = next(
+                (cid for cid, connected in self.connections.items() if connected is websocket),
+                None,
+            )
+            if connection_id is not None:
+                self.task_connections.setdefault(task_id, set()).add(connection_id)
             await self._send_task_status(websocket, task_id)
         else:
             await self._send_error(websocket, "session_not_found", "上传会话不存在或已过期")

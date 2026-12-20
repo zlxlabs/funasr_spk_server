@@ -72,6 +72,7 @@ def process_task(worker_id: int, transcriber, task_file: str, task_dir: str) -> 
         task = json.load(f)
 
     task_id = task["task_id"]
+    public_task_id = task.get("public_task_id", task_id)
     audio_path = task["audio_path"]
     output_format = task.get("output_format", "json")
     # per-request 选项: 新协议是嵌套 options dict (pool 端 model_dump 序列化);
@@ -110,6 +111,13 @@ def process_task(worker_id: int, transcriber, task_file: str, task_dir: str) -> 
             result = apply_prepared_identity(
                 result, prepared, output_format, file_name=original_basename
             )
+            if output_format == "json" and isinstance(result, tuple) and len(result) == 2:
+                # 跨进程结果只允许公开当前任务 ID；内部 worker 调度 UUID 不出 worker 边界。
+                from copy import deepcopy
+                public_result, raw_result = result
+                public_result = deepcopy(public_result)
+                public_result.task_id = public_task_id
+                result = (public_result, raw_result)
 
             result_data = {
                 "task_id": task_id,

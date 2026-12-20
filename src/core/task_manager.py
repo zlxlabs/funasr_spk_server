@@ -313,9 +313,11 @@ class TaskManager:
 
         DRY(commit 1): submit_task + #22 _process_task 二次查缓存共用。projected 提取 +
         metadata 构建走 result_projection.cache_hit_metadata(3 处出口同一纯函数)。
-        SRT 非 srt-dict(srt_ok=False)→ 沿用原行为不设 task.result。
+        缓存对象是共享值，出口先深拷贝，避免重绑 task_id 或 metadata 污染其它任务。
         """
+        from copy import deepcopy
         from src.core.result_projection import cache_hit_metadata
+        cached_result = deepcopy(cached_result)
         md, _projected, srt_ok = cache_hit_metadata(
             cached_result, engine=task.engine, options=task.options,
             output_format=task.output_format,
@@ -336,7 +338,8 @@ class TaskManager:
                 )
                 task.result.metadata = md
         else:
-            # JSON格式缓存结果
+            # JSON格式缓存结果必须绑定当前任务的公开 ID。
+            cached_result.task_id = task.task_id
             task.result = cached_result
             task.result.metadata = md
 
@@ -727,6 +730,14 @@ class TaskManager:
                 output_format=task.output_format,
                 options=task.options,
             )
+            # file-based Qwen3 pool 使用内部调度 UUID；JSON 出口深拷贝后绑定当前公开 task_id，
+            # 防止内部 UUID 泄露，也不修改池/缓存持有的共享结果。
+            if task.engine == "qwen3" and task.output_format == "json":
+                from copy import deepcopy
+                transcription_result, raw_result = result
+                transcription_result = deepcopy(transcription_result)
+                transcription_result.task_id = task.task_id
+                result = (transcription_result, raw_result)
             
             # 更新任务结果
             # 注: status=COMPLETED 在 task.result 组装完成后才翻转 (见下), 否则
@@ -848,6 +859,7 @@ class TaskManager:
             if self._keep_terminal_task(task, "转写成功"):
                 return False
             task.status = TaskStatus.COMPLETED
+            task.error = None
             task.completed_at = datetime.now()
             task.progress = 100
             self._record_terminal(TaskStatus.COMPLETED)  # 终态化点 2: 正常完成
