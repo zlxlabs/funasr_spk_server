@@ -44,6 +44,33 @@ _RESOURCE_ERROR_MARKERS = (
 )
 
 
+_SUPPORTED_LANGUAGE_CODES = {
+    "chi", "eng", "jpn", "kor", "deu", "fra", "spa", "ita", "por", "pol",
+    "rus", "nld", "ukr", "tur", "vie", "tha", "ara", "heb", "ind", "ces",
+    "ron", "hun", "fin", "ell", "swe", "dan", "nor", "cat",
+}
+_LANGUAGE_ALIASES = {
+    "zh": "chi", "zh-cn": "chi", "zh_cn": "chi", "cmn": "chi", "zho": "chi",
+    "chinese": "chi", "chi": "chi",
+    "ja": "jpn", "jp": "jpn", "jpn": "jpn", "japanese": "jpn",
+    "en": "eng", "eng": "eng", "english": "eng",
+}
+
+
+def normalize_word_align_language(language: Optional[str]) -> str:
+    """将 word_align 请求语言归一为 CTC-FA 规范码，未知语言明确拒绝。
+
+    该函数是请求入口与底层 aligner 的共同边界，避免 sidecar/in-proc 对同一别名
+    得到不同结果；空值也视为不支持，调用方必须显式提供配置兜底语言。
+    """
+    value = str(language or "").strip().lower().replace(" ", "")
+    normalized = _LANGUAGE_ALIASES.get(value, value)
+    if normalized not in _SUPPORTED_LANGUAGE_CODES:
+        raise ValueError(f"WORD-ALIGN-UNSUPPORTED-LANGUAGE: {language!r}")
+    return normalized
+
+
+
 def is_resource_error(exc: BaseException) -> bool:
     """判断异常是否为 CUDA session 级资源错误 (须穿透触发 poison + CPU fallback).
 
@@ -136,12 +163,33 @@ def align_window(
         return []
     import ctc_forced_aligner as ctc
 
+    language = normalize_word_align_language(language)
     emissions, stride = ctc.generate_emissions(
         session, audio_window_16k, batch_size=batch_size
     )
     tokens_starred, text_starred = ctc.preprocess_text(
         text, romanize=True, language=language
     )
+    # ctc_forced_aligner 的 C++ 实现对 T < L + R 直接抛异常；异常穿过 ctypes
+    # 会被 Python 进程转成 SIGABRT。这里在进入底层前做同构校验，改为可捕获的
+    # 单窗口失败。R 是相邻重复 token 必须插入的额外 blank 帧数。
+    token_list = list(tokens_starred) if tokens_starred is not None else []
+    token_count = len(token_list)
+    repeated_count = sum(
+        left == right and left != "*"
+        for left, right in zip(token_list, token_list[1:])
+    )
+    try:
+        frame_count = int(emissions.shape[0])
+    except AttributeError:
+        frame_count = len(emissions)
+    required_frames = token_count + repeated_count
+    if frame_count <= 0 or token_count <= 0 or frame_count < required_frames:
+        raise ValueError(
+            "WORD-ALIGN-FRAMES-TOO-SHORT: "
+            f"T={frame_count}, L={token_count}, R={repeated_count}, "
+            f"required={required_frames}"
+        )
     segments, scores, blank = ctc.get_alignments(emissions, tokens_starred, tokenizer)
     spans = ctc.get_spans(tokens_starred, segments, blank)
     return ctc.postprocess_results(text_starred, spans, stride, scores)
@@ -217,7 +265,13 @@ def align_chunks(
         "failed_windows": len(failures),
         "total_words": len(words),
         "failures": failures,
+        "partial": 0 < len(failures) < total_windows,
     }
+    if stats["partial"]:
+        stats["error"] = (
+            "WORD-ALIGN-PARTIAL-FAILURE: "
+            f"{len(failures)}/{total_windows} windows failed"
+        )
     return words, stats
 
 

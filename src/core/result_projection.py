@@ -30,6 +30,8 @@ def build_result_metadata(
     projected: bool = False,
     has_words: bool = None,
     word_align_error: str = None,
+    word_align_partial: bool = None,
+    word_align_failed_windows: int = None,
     segment_merge_applied: bool = None,
 ) -> dict:
     """E2 effective options 回显块 (serve 层组装, 不入库).
@@ -71,6 +73,10 @@ def build_result_metadata(
     }
     if word_align_error:
         md["word_align_error"] = word_align_error
+    if word_align_partial is not None:
+        md["word_align_partial"] = bool(word_align_partial)
+    if word_align_failed_windows is not None:
+        md["word_align_failed_windows"] = int(word_align_failed_windows)
     # 只在 terms 非空且转写成功（热词已交给模型）时回显；失败路径无 metadata。
     # FunASR 经每任务 .txt 交给 generate，Qwen3 经 context。无 terms 不写这两键。
     if engine in ("funasr", "qwen3") and options.terms:
