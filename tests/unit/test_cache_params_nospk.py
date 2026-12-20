@@ -95,20 +95,18 @@ class TestLanguageNormalization:
 
 class TestLookupStrictness:
     def test_nospk_tag_forbids_cross_engine(self):
-        tag, allow_cross = cache_lookup_params(
+        tag = cache_lookup_params(
             "qwen3", word_align_enabled=False, language=None,
             word_align_language="chi", diarize=False,
         )
         assert tag == "qwen3+nospk"
-        assert allow_cross is False
 
     def test_plain_tag_keeps_config_default(self):
-        tag, allow_cross = cache_lookup_params(
+        tag = cache_lookup_params(
             "qwen3", word_align_enabled=False, language=None,
             word_align_language="chi", diarize=True,
         )
         assert tag == "qwen3"
-        assert allow_cross is None  # 走 config.transcription.cache_cross_engine
 
 
 # ==================== cache_params / cache_params_for 收拢入口 ====================
@@ -142,24 +140,21 @@ class TestCacheParamsFor:
 
     def test_reads_options_word_align(self):
         """决策 1A: cache_params_for 折维读 options.word_align (effective 值), 非全局 config."""
-        tag, allow_cross = cache_params_for(
+        tag = cache_params_for(
             self._task(language="eng", diarize=False, word_align=True)
         )
         assert tag == "qwen3+wa:eng+nospk"
-        assert allow_cross is False
 
     def test_plain_task(self, wa_off):
-        tag, allow_cross = cache_params_for(self._task())
+        tag = cache_params_for(self._task())
         assert tag == "qwen3"
-        assert allow_cross is None
 
     def test_cache_params_without_task_object(self, wa_off):
         """分片 finalize 阶段无 task 对象, 用 (engine, options) 低层入口"""
-        tag, allow_cross = cache_params(
+        tag = cache_params(
             "qwen3", TranscribeOptions(language=None, diarize=False)
         )
         assert tag == "qwen3+nospk"
-        assert allow_cross is False
 
 
 # ==================== 4 处重复消灭: task_manager / websocket_handler 走收拢入口 ====================
@@ -185,7 +180,6 @@ class TestCallSitesUseCacheParams:
             await tm.submit_task("t-ns", str(f))
             kwargs = mock_db.get_cached_result.call_args.kwargs
             assert kwargs.get("engine") == "qwen3+nospk"
-            assert kwargs.get("allow_cross_engine") is False
 
     @pytest.mark.asyncio
     async def test_process_task_saves_with_nospk_tag(self, wa_off, tmp_path):
@@ -252,4 +246,3 @@ class TestCallSitesUseCacheParams:
 
         kwargs = mock_db.get_cached_result.call_args.kwargs
         assert kwargs.get("engine") == "qwen3+nospk"
-        assert kwargs.get("allow_cross_engine") is False

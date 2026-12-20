@@ -145,10 +145,10 @@ async def test_language_whitespace_matches_cache_tag_and_alignment_language(tmp_
 
     spaced_tag = cache_params(
         "qwen3", TranscribeOptions(word_align=True, language="  zh "), "json",
-    )[0]
+    )
     normalized_tag = cache_params(
         "qwen3", TranscribeOptions(word_align=True, language="zh"), "json",
-    )[0]
+    )
     assert spaced_tag == normalized_tag == "qwen3+wa:zh"
     assert [call.args[2] for call in client.align.call_args_list] == ["zh", "zh"]
 

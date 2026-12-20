@@ -279,7 +279,7 @@ class TestRenderParseRoundTrip:
             "terminal_total": {"completed": 100, "failed": 4},
             "errors_total": {"engine_error": 7, "queue_full": 3},
         }
-        text = render_prometheus(snapshot, cache_stats={"hits": 50}, vram_mib=None)
+        text = render_prometheus(snapshot, cache_stats={"total_count": 50}, vram_mib=None)
         parsed = parse_prometheus(text)
 
         assert parsed["flat"]["funasr_queue_size"] == 18.0

@@ -336,10 +336,9 @@ class WebSocketHandler:
             from src.core.database import cache_allowed_for
             if not request.force_refresh and cache_allowed_for(options):
                 from src.core.database import db_manager, cache_params
-                _ce, _allow = cache_params(engine, options, output_format)
+                _ce = cache_params(engine, options, output_format)
                 cached_result = await db_manager.get_cached_result(
-                    request.file_hash, output_format, engine=_ce, allow_cross_engine=_allow,
-                    options=options,
+                    request.file_hash, output_format, engine=_ce, options=options,
                 )
                 if cached_result and not engine_error:
                     cache_task_id = str(uuid.uuid4())
@@ -955,11 +954,11 @@ class WebSocketHandler:
                 from src.core.database import cache_allowed_for
                 if cache_allowed_for(_session_options):
                     from src.core.database import db_manager, cache_params
-                    _ce, _allow = cache_params(
+                    _ce = cache_params(
                         _engine_for_cache, _session_options, session["output_format"]
                     )
                     cached_result = await db_manager.get_cached_result(
-                        session["file_hash"], session["output_format"], engine=_ce, allow_cross_engine=_allow,
+                        session["file_hash"], session["output_format"], engine=_ce,
                         options=_session_options,
                     )
                 else:
