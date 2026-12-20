@@ -98,6 +98,7 @@ def test_merge_chunks_output_preserves_same_start_window_allocation_order() -> N
         (0.0, 8.0, 0),
         (0.0, 5.0, 1),
     ]
+    assert [s.text for s in text_segments] == ["abcdef", "ghij"]
 
     out_of_order = merge_asr_chunks_and_diarize(
         [Chunk("第一", 0.0, 0.8), Chunk("第二", 0.2, 0.4)],
@@ -128,7 +129,7 @@ def test_merge_loguru_warning_for_empty_turns(monkeypatch) -> None:
         merge_module.merge_asr_and_diarize("文本", [])
     finally:
         merge_module.logger.remove(sink_id)
-    assert any("DIARIZE-NO-TURNS" in message and "1" in message for message in messages)
+    assert any("DIARIZE-NO-TURNS" in message and "asr_text 有 2 字" in message for message in messages)
 
 
 

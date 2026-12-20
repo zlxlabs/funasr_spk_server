@@ -139,6 +139,8 @@ def _build_pieces(seg: Segment, cuts: List[float]) -> List[Segment]:
             continue
         nearest = min(nonempty, key=lambda candidate: abs(candidate - index))
         target = pieces[nearest]
+        target.start = min(target.start, piece.start)
+        target.end = max(target.end, piece.end)
         if piece.words:
             if nearest < index:
                 target.words = list(target.words or []) + piece.words

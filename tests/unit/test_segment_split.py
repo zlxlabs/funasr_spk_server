@@ -113,6 +113,9 @@ class TestWordLevelSplit:
             [seg], speech_regions=[], audio_duration=40.0, max_dur=13.0, min_dur=1.5,
         )
         assert all(piece.text for piece in out)
+        assert out[0].start == pytest.approx(seg.start)
+        assert out[-1].end == pytest.approx(seg.end)
+        assert all(left.end == right.start for left, right in zip(out, out[1:]))
         assigned = [w for piece in out for w in (piece.words or [])]
         assert [w["text"] for w in assigned] == ["甲", "乙", "丙"]
         assert len(assigned) == len({id(w) for w in assigned})

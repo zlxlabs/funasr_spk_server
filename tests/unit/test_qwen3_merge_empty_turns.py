@@ -6,8 +6,6 @@
 relabel_segments_by_duration_desc 后的 label 一致), 时间范围取 ASR chunk 起止,
 并打含 DIARIZE-NO-TURNS 标记的 WARNING; ASR 文本为空仍返回 [].
 """
-import logging
-
 from src.core.qwen3.asr import ASRChunkItem
 from src.core.qwen3.merge import merge_asr_and_diarize, merge_asr_chunks_and_diarize
 
@@ -40,14 +38,19 @@ class TestMergeChunksEmptyTurns:
         assert [(s.start, s.end) for s in segments] == [(0.0, 4.0), (40.0, 44.0)]
         assert any("DIARIZE-NO-TURNS" in message for message in messages)
 
-    def test_no_chunks_returns_empty_without_warning(self, caplog):
+    def test_no_chunks_returns_empty_without_warning(self):
         """ASR 文本为空仍返回 [], 且不打 DIARIZE-NO-TURNS (文本空不算降级)."""
-        with caplog.at_level(logging.WARNING):
+        from loguru import logger
+        messages = []
+        sink_id = logger.add(lambda message: messages.append(str(message)))
+        try:
             assert merge_asr_chunks_and_diarize([], []) == []
             assert merge_asr_chunks_and_diarize(
                 [_chunk("", 0.0, 4.0, 0)], []
             ) == []
-        assert not any("DIARIZE-NO-TURNS" in r.message for r in caplog.records)
+        finally:
+            logger.remove(sink_id)
+        assert not any("DIARIZE-NO-TURNS" in message for message in messages)
 
     def test_with_turns_speaker_from_turn_unchanged(self):
         """回归保护: 有 turns 时 speaker 仍来自 turn, 修复不写死 0."""
