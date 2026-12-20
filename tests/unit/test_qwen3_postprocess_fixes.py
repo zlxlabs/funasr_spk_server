@@ -73,41 +73,74 @@ def test_short_segment_is_not_absorbed_across_a_remote_gap() -> None:
     assert near_stats["drop"]["merged_into_prev"] == 1
 
 
-def test_merge_chunks_output_is_stably_sorted_by_start_and_end() -> None:
-    """公开融合入口应对同起点的 turn 按 end 排序，而非沿用输入乱序。"""
+def test_merge_chunks_output_preserves_same_start_window_allocation_order() -> None:
+    """同起点 turn 保留 diarization 原始分配次序，不能用 end 二次排序。"""
     from src.core.qwen3.merge import merge_asr_and_diarize, merge_asr_chunks_and_diarize
 
     @dataclass
     class Chunk:
-        """为 merge 公开入口提供的 ASR chunk 样本。"""
         text: str
         start: float
         end: float
 
-    segments = merge_asr_chunks_and_diarize(
-        [Chunk("abcdefghij", 0.0, 10.0)],
-        [
-            {"start": 0.0, "end": 8.0, "speaker": 0},
-            {"start": 0.0, "end": 5.0, "speaker": 1},
-        ],
-    )
+    turns = [
+        {"start": 0.0, "end": 8.0, "speaker": 0},
+        {"start": 0.0, "end": 5.0, "speaker": 1},
+    ]
+    segments = merge_asr_chunks_and_diarize([Chunk("abcdefghij", 0.0, 10.0)], turns)
+    assert [(s.start, s.end, s.speaker, s.text) for s in segments] == [
+        (0.0, 8.0, 0, "abcdef"),
+        (0.0, 5.0, 1, "ghij"),
+    ]
 
-    assert [(s.start, s.end) for s in segments] == [(0.0, 5.0), (0.0, 8.0)]
-
-    text_segments = merge_asr_and_diarize(
-        "abcdefghij",
-        [
-            {"start": 0.0, "end": 8.0, "speaker": 0},
-            {"start": 0.0, "end": 5.0, "speaker": 1},
-        ],
-    )
-    assert [(s.start, s.end) for s in text_segments] == [(0.0, 5.0), (0.0, 8.0)]
+    text_segments = merge_asr_and_diarize("abcdefghij", turns)
+    assert [(s.start, s.end, s.speaker) for s in text_segments] == [
+        (0.0, 8.0, 0),
+        (0.0, 5.0, 1),
+    ]
+    assert [s.text for s in text_segments] == ["abcdef", "ghij"]
 
     out_of_order = merge_asr_chunks_and_diarize(
         [Chunk("第一", 0.0, 0.8), Chunk("第二", 0.2, 0.4)],
         [{"start": 0.5, "end": 0.8, "speaker": 0}],
     )
     assert [(s.start, s.end) for s in out_of_order] == [(0.2, 0.4), (0.5, 0.8)]
+
+
+def test_merge_short_segments_keeps_words_in_text_order() -> None:
+    from src.core.qwen3.postprocess import merge_consecutive_same_speaker
+
+    segments = [
+        {"start": 0.0, "end": 1.0, "speaker": "0", "text": "甲", "words": [{"text": "甲"}]},
+        {"start": 1.0, "end": 2.0, "speaker": "0", "text": "乙", "words": [{"text": "乙"}]},
+    ]
+    out, merged = merge_consecutive_same_speaker(segments)
+    assert merged == 1
+    assert out[0]["text"] == "甲乙"
+    assert [w["text"] for w in out[0]["words"]] == ["甲", "乙"]
+
+
+def test_merge_loguru_warning_for_empty_turns(monkeypatch) -> None:
+    from src.core.qwen3 import merge as merge_module
+
+    messages = []
+    sink_id = merge_module.logger.add(lambda message: messages.append(str(message)))
+    try:
+        merge_module.merge_asr_and_diarize("文本", [])
+    finally:
+        merge_module.logger.remove(sink_id)
+    assert any("DIARIZE-NO-TURNS" in message and "asr_text 有 2 字" in message for message in messages)
+
+
+
+
+def test_qwen3_srt_format_rounds_before_divmod() -> None:
+    from src.core.qwen3.merge import segments_to_srt
+
+    srt = segments_to_srt([
+        Segment(start=59.9995, end=3599.9995, speaker=0, text="进位"),
+    ])
+    assert "00:01:00,000 --> 01:00:00,000" in srt
 
 
 def test_split_long_segments_never_chooses_cut_beyond_max_duration() -> None:
@@ -227,3 +260,26 @@ def test_missing_asr_chunks_uses_diarization_time_range_not_zero() -> None:
     assert len(segments) == 1
     assert (segments[0].start, segments[0].end) == (7.0, 13.0)
     assert segments[0].end > segments[0].start
+
+
+def test_split_segment_multiple_leading_empty_pieces_preserve_word_order() -> None:
+    """连续多个前置空文本片并入右侧非空片时，其 words 必须保持原始时间正序。"""
+    from src.core.qwen3.segment_split import _build_pieces
+
+    seg = Segment(
+        start=0.0,
+        end=30.0,
+        speaker=0,
+        text="终",
+        words=[
+            {"text": "w0", "start": 1.0, "end": 2.0},
+            {"text": "w1", "start": 11.0, "end": 12.0},
+            {"text": "w2", "start": 25.0, "end": 26.0},
+        ],
+    )
+    out = _build_pieces(seg, [10.0, 20.0])
+
+    assert len(out) == 1
+    assert out[0].start == 0.0 and out[0].end == 30.0
+    assert out[0].text == "终"
+    assert [w["text"] for w in (out[0].words or [])] == ["w0", "w1", "w2"]

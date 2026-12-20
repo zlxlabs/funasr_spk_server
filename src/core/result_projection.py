@@ -198,12 +198,10 @@ def segments_to_srt_text(segments: Iterable[TranscriptionSegment]) -> str:
     空文本片段跳过, 索引按非空 segment 重新编号.
     """
     def fmt(ms: int) -> str:
-        seconds = ms / 1000
-        h = int(seconds // 3600)
-        m = int((seconds % 3600) // 60)
-        s = int(seconds % 60)
-        msec = int((seconds % 1) * 1000)
-        return f"{h:02d}:{m:02d}:{s:02d},{msec:03d}"
+        total_seconds, msec = divmod(max(0, int(ms)), 1000)
+        hours, remainder = divmod(total_seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d},{msec:03d}"
 
     lines: List[str] = []
     idx = 0

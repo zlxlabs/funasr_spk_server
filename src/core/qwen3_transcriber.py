@@ -1138,11 +1138,12 @@ class Qwen3DiarizeTranscriber:
         if output_format == "srt":
             srt_content = segments_to_srt(merged_segments, include_speaker=do_diarize)
             await self._report_progress(progress_callback, 100, task_id)
+            rtf = processing_time / asr_result.duration if asr_result.duration > 0 else 0.0
             logger.info(
                 f"[{task_id}] Qwen3 转录完成 (SRT): "
                 f"duration={asr_result.duration:.2f}s, "
                 f"耗时={processing_time:.2f}s, "
-                f"RTF={processing_time / asr_result.duration:.3f}"
+                f"RTF={rtf:.3f}"
             )
             return {
                 "format": "srt",

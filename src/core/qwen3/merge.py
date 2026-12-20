@@ -22,11 +22,10 @@
 """
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass, field, replace
 from typing import Iterable, List, Optional
 
-logger = logging.getLogger(__name__)
+from loguru import logger
 
 
 @dataclass
@@ -224,13 +223,14 @@ def merge_asr_and_diarize(asr_text: str, turns: List[dict]) -> List[Segment]:
         # 把全文归给单一 speaker 0 (与单说话人正常路径经 relabel 后的 label 一致),
         # 不能静默丢弃已识别的转写 — 否则空 segments 被当成功结果缓存。
         logger.warning(
-            "DIARIZE-NO-TURNS: turns 为空但 asr_text 有 %d 字, "
+            "DIARIZE-NO-TURNS: turns 为空但 asr_text 有 {} 字, "
             "全文归 speaker 0 单段返回",
             len(asr_text),
         )
         return [Segment(start=0.0, end=0.0, speaker=0, text=asr_text)]
 
-    # 按 start 时间排序 (sherpa 已经排好,这里防御)
+    # 同起点 turn 的顺序就是同一 ASR 窗口的原始分配顺序；只按 start
+    # 稳定排序，不能用 end 作为次级键打乱正文归属。
     turns_sorted = sorted(turns, key=lambda t: t["start"])
 
     durations = [(t["end"] - t["start"]) for t in turns_sorted]
@@ -264,7 +264,8 @@ def merge_asr_and_diarize(asr_text: str, turns: List[dict]) -> List[Segment]:
         )
         prev_char_pos = char_end
 
-    return sorted(segments, key=lambda seg: (seg.start, seg.end))
+    # 同起点片段保持 turn 分配顺序，不以 end 作为次级排序键。
+    return sorted(segments, key=lambda seg: seg.start)
 
 
 def _choose_text_boundary(text: str, target: int, search: int = 18) -> int:
@@ -335,7 +336,7 @@ def merge_asr_chunks_and_diarize(chunks: Iterable, turns: List[dict]) -> List[Se
         # diarize 无 turn 但 ASR chunks 有文本: 每个 chunk 归 speaker 0, 时间取
         # chunk 起止, 不丢转写 (与 merge_asr_and_diarize 的无 turn 分支同一策略)。
         logger.warning(
-            "DIARIZE-NO-TURNS: turns 为空, %d 个非空 ASR chunk 全归 speaker 0",
+            "DIARIZE-NO-TURNS: turns 为空, {} 个非空 ASR chunk 全归 speaker 0",
             len(chunks_sorted),
         )
         return [
@@ -348,6 +349,7 @@ def merge_asr_chunks_and_diarize(chunks: Iterable, turns: List[dict]) -> List[Se
             for c in chunks_sorted
         ]
 
+    # turns 的同起点次序代表原始窗口分配次序，保持稳定排序。
     turns_sorted = sorted(turns, key=lambda t: t["start"])
     segments: List[Segment] = []
 
@@ -386,7 +388,8 @@ def merge_asr_chunks_and_diarize(chunks: Iterable, turns: List[dict]) -> List[Se
                 )
             )
 
-    return sorted(segments, key=lambda seg: (seg.start, seg.end))
+    # 保留相同起点 segment 的生成顺序，避免同一窗口的尾文倒置到头文前。
+    return sorted(segments, key=lambda seg: seg.start)
 
 
 # ==================== silence-aware 段切点对齐 ====================
@@ -558,11 +561,11 @@ def segments_to_srt(segments: List[Segment], include_speaker: bool = True) -> st
     字幕场景正是要纯文本行.
     """
     def fmt(sec: float) -> str:
-        h = int(sec // 3600)
-        m = int((sec % 3600) // 60)
-        s = int(sec % 60)
-        ms = int(round((sec - int(sec)) * 1000))
-        return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+        total_ms = round(max(0.0, sec) * 1000)
+        total_seconds, ms = divmod(total_ms, 1000)
+        hours, remainder = divmod(total_seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d},{ms:03d}"
 
     lines: List[str] = []
     idx = 0
