@@ -30,6 +30,7 @@ from src.core.qwen3.asr_mlx import _join_chunk_texts, split_audio_low_energy_chu
 from src.core.qwen3.audio_io import load_audio_mono_16k
 
 VLLM_REQUEST_FAILED = "QWEN3-VLLM-REQUEST-FAILED"
+VLLM_LENGTH_TRUNCATED = "QWEN3-VLLM-LENGTH-TRUNCATED"
 _ASR_TEXT_TAG = "<asr_text>"
 
 # 与 vLLM Qwen3ASRForConditionalGeneration.supported_languages 对齐的完整 58 语种映射
@@ -253,7 +254,13 @@ class VllmAsrEngine:
                         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                             last_err = f"malformed chat response (missing choices[0]): {str(body)[:200]}"
                             break
-                        msg = choices[0].get("message")
+                        choice = choices[0]
+                        if choice.get("finish_reason") == "length":
+                            raise RuntimeError(
+                                f"{VLLM_LENGTH_TRUNCATED}: chat response reached max_tokens "
+                                f"for chunk={chunk_idx}"
+                            )
+                        msg = choice.get("message")
                         raw_text = msg.get("content") if isinstance(msg, dict) else None
                         if not isinstance(raw_text, str):
                             last_err = f"malformed chat response (missing string message.content): {str(body)[:200]}"

@@ -32,6 +32,7 @@ from src.core.qwen3.asr_mlx import (
     build_decode_step_position_ids,
     build_left_padded_prefill_inputs,
     build_mlx_engine,
+    _join_chunk_texts,
     decode_batched_prompts,
     detect_token_repetition,
     get_mlx_memory_stats,
@@ -43,7 +44,15 @@ from src.core.qwen3.asr_mlx import (
 )
 
 
-# ==================== 1. 音频低能量切分 ====================
+
+
+def test_join_chunk_texts_rejects_punctuation_and_kana_spacing():
+    from src.core.qwen3.asr_mlx import _join_chunk_texts
+
+    assert _join_chunk_texts(["今天先到这里。", "我们下次再聊，", "好的"]) == "今天先到这里。我们下次再聊，好的"
+    assert _join_chunk_texts(["そうです", "それで"]) == "そうですそれで"
+    assert _join_chunk_texts(["hello", "世界"]) == "hello 世界"
+    assert _join_chunk_texts(["版本", "2"]) == "版本 2"
 
 
 @pytest.fixture(autouse=True)
