@@ -447,6 +447,12 @@ def _batched_inference_with_vad(self, input, input_len=None, **cfg):
                     "FUNASR-EMPTY-ASR-BATCH: VAD produced speech segments, "
                     f"but ASR returned an empty batch for utt={key!r}"
                 )
+            if len(results) != len(speech_j):
+                raise RuntimeError(
+                    "FUNASR-ASR-BATCH-MISMATCH: VAD segment count differs from "
+                    f"ASR result count for utt={key!r}: "
+                    f"expected={len(speech_j)}, got={len(results)}"
+                )
             for _b in range(len(speech_j)):
                 vad_segments = [
                     [
@@ -467,10 +473,12 @@ def _batched_inference_with_vad(self, input, input_len=None, **cfg):
                 continue
             results_sorted.extend(results)
 
-        if len(results_sorted) != n:
-            results_ret_list.append({"key": key, "text": "", "timestamp": []})
-            logging.info("decoding, utt: {}, empty result".format(key))
-            continue
+        if len(results_sorted) != len(vadsegments):
+            raise RuntimeError(
+                "FUNASR-ASR-BATCH-MISMATCH: final ASR result count differs from "
+                f"VAD segment count for utt={key!r}: "
+                f"expected={len(vadsegments)}, got={len(results_sorted)}"
+            )
 
         batched_embeddings = extract_batched_speaker_embeddings(
             self, pending_chunks_per_vad, spk_batch_size, kwargs, cfg
