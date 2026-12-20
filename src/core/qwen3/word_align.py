@@ -53,6 +53,7 @@ _LANGUAGE_ALIASES = {
     "zh": "chi", "zh-cn": "chi", "zh_cn": "chi", "cmn": "chi", "zho": "chi",
     "chinese": "chi", "chi": "chi",
     "ja": "jpn", "jp": "jpn", "jpn": "jpn", "japanese": "jpn",
+    "ko": "kor", "kor": "kor", "korean": "kor",
     "en": "eng", "eng": "eng", "english": "eng",
 }
 

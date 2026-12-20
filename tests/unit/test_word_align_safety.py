@@ -74,7 +74,8 @@ def test_partial_window_stats_are_explicit(monkeypatch):
 @pytest.mark.parametrize(
     ("value", "expected"),
     [("zh", "chi"), ("zh-CN", "chi"), ("cmn", "chi"), ("zho", "chi"),
-     ("Chinese", "chi"), ("CHI", "chi"), ("ja", "jpn"), ("jp", "jpn")],
+     ("Chinese", "chi"), ("CHI", "chi"), ("ja", "jpn"), ("jp", "jpn"),
+     ("ko", "kor"), ("kor", "kor"), ("korean", "kor")],
 )
 def test_word_align_language_aliases(value, expected):
     assert normalize_word_align_language(value) == expected
