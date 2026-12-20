@@ -699,7 +699,44 @@ class TestPatchLifecycleAndFailureVisibility:
         assert "spk_embedding" not in out[0]
 
 
-class TestWorkerAndLockPassthrough:
+
+def test_empty_asr_batch_fails_loudly_without_returning_empty_success(monkeypatch):
+    """VAD 有段但某 ASR 批为空时必须阻止整文件空成功。"""
+    import src.core.patches.funasr_perf_patch as patch
+
+    am_mod = types.ModuleType("funasr.auto.auto_model")
+    am_mod.deep_update = lambda dst, src: dst.update(src)
+    am_mod.merge_vad = lambda value, _length: value
+    am_mod.prepare_data_iterator = lambda _input, **_kw: ([], ["audio"])
+    am_mod.load_audio_text_image_video = lambda _input, **_kw: np.zeros(16000, dtype=np.float32)
+    am_mod.slice_padding_audio_samples = lambda speech, _length, batch: (
+        [speech[int(seg[0][0] * 16): int(seg[0][1] * 16)] for seg in batch],
+        None,
+    )
+    am_mod.sv_chunk = lambda segments: [[segments[0][0], segments[0][1], segments[0][2]]]
+    monkeypatch.setitem(sys.modules, "funasr.auto.auto_model", am_mod)
+
+    class FakeModel:
+        def __init__(self):
+            self.vad_model = object()
+            self.model = object()
+            self.spk_model = object()
+            self.punc_model = None
+            self.kwargs = {"batch_size_s": 1, "device": "mps", "disable_pbar": True}
+            self.vad_kwargs = {}
+            self.punc_kwargs = {}
+            self.calls = 0
+
+        def inference(self, data_in, model=None, **_kwargs):
+            if model is self.vad_model:
+                return [{"key": "utt", "value": [[0, 100], [200, 300], [400, 500]]}]
+            if model is self.model:
+                self.calls += 1
+                return [] if self.calls == 2 else [{"text": "ok", "timestamp": []}]
+            raise AssertionError("speaker inference must not run after an empty ASR batch")
+
+    with pytest.raises(RuntimeError, match="FUNASR-EMPTY-ASR-BATCH"):
+        patch._batched_inference_with_vad(FakeModel(), "audio", batch_size_threshold_s=0)
     def test_worker_process_task_threshold_passthrough(self, tmp_path, monkeypatch):
         from src.core import worker_process as wp
 

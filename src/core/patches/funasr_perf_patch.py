@@ -442,6 +442,11 @@ def _batched_inference_with_vad(self, input, input_len=None, **cfg):
             results = self.inference(
                 speech_j, input_len=None, model=model, kwargs=kwargs, **cfg
             )
+            if not results:
+                raise RuntimeError(
+                    "FUNASR-EMPTY-ASR-BATCH: VAD produced speech segments, "
+                    f"but ASR returned an empty batch for utt={key!r}"
+                )
             for _b in range(len(speech_j)):
                 vad_segments = [
                     [
