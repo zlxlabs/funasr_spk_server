@@ -53,6 +53,9 @@ class Qwen3PoolTranscriber:
                 worker_entry_script="src/core/qwen3_worker_process.py",
                 task_dir="./temp/tasks_qwen3",
             )
+        # 暴露实际池容量，供 TaskManager 对齐消费协程数；不重复读取可能被 runtime
+        # 归一化过的配置（例如 mac_ane + mlx 的单实例池）。
+        self.pool_size = self._pool.pool_size
         self.heartbeat_interval_seconds = heartbeat_interval_seconds
 
     async def initialize(self):

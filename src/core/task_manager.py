@@ -75,7 +75,7 @@ class ErrorKind(str, Enum):
 
     @property
     def is_model(self) -> bool:
-        """模型相关错误: 触发 _try_reset_model(仅 funasr, 见 _process_task)。"""
+        """模型相关错误：由 worker 的统一重试路径恢复，不触发模型重建。"""
         return self is ErrorKind.MODEL_ERROR
 
 
@@ -100,7 +100,7 @@ _NON_RETRYABLE_MARKERS = (
     "音频时长过短", "文件不存在", "不支持的文件格式", "文件太大", "认证失败", "terms 编码无效",
 )
 
-# 模型相关错误: 可重试 + 触发模型重置(沿用原 _is_model_error 正则)
+# 模型相关错误：可重试（不在 TaskManager 中重置模型）
 _MODEL_ERROR_RE = re.compile(
     r"VAD algorithm|index .* out of bounds|list index out of range|window size|dimension",
     re.IGNORECASE,
@@ -156,8 +156,17 @@ class TaskManager:
         self.is_running = True
         self.processing_tasks = 0
         
-        # 启动工作线程
-        for i in range(config.transcription.max_concurrent_tasks):
+        # 启动工作线程：消费协程数不得超过实际 Qwen3 池容量，避免任务取出后
+        # 在池 lease 上等待并被 PROCESSING 看门狗误判为卡死。
+        consumer_count = self._effective_concurrency()
+        configured_count = max(1, int(config.transcription.max_concurrent_tasks))
+        if consumer_count != configured_count:
+            logger.warning(
+                "任务消费并发与池容量不一致，按较小值对齐: configured_consumers={} effective={}",
+                configured_count,
+                consumer_count,
+            )
+        for i in range(consumer_count):
             worker = asyncio.create_task(self._worker(i))
             self.workers.append(worker)
         
@@ -290,19 +299,19 @@ class TaskManager:
                 self.task_queue.put_nowait(task_id)
                 logger.info(f"任务已加入队列: {task_id}")
 
-                # 返回排队信息
-                queue_info = None
-                if config.transcription.queue_status_enabled:
-                    # 排队位置 + 预估等待（用实际处理时长 EMA，非硬编码 2 分钟）
-                    position = queue_size + 1
-                    estimated_wait = self._estimate_wait_seconds(position)
+                # position 同时覆盖已取出但仍在处理的任务和队列中的任务。
+                # 只有队列为空且仍有空闲有效 worker，才可直接视为开始处理。
+                active_before_submit = self.processing_tasks + queue_size
+                position = active_before_submit + 1
+                effective_concurrency = self._effective_concurrency()
+                queued = queue_size > 0 or self.processing_tasks >= effective_concurrency
+                estimated_wait = self._estimate_wait_seconds(position)
 
-                    queue_info = {
-                        "queued": position > config.transcription.max_concurrent_tasks,
-                        "position": position,
-                        "estimated_wait": estimated_wait,  # 单位: 秒
-                    }
-
+                queue_info = {
+                    "queued": queued,
+                    "position": position,
+                    "estimated_wait": estimated_wait,  # 单位: 秒
+                }
                 return queue_info
 
             except asyncio.QueueFull:
@@ -405,15 +414,16 @@ class TaskManager:
             )
 
     def _effective_concurrency(self) -> int:
-        """有效并发度（队列排空速率代理）。
+        """返回真实有效并发：消费配置与 Qwen3 池容量的较小值。"""
+        consumer_count = max(1, int(config.transcription.max_concurrent_tasks))
+        if config.transcription.default_engine != "qwen3":
+            return consumer_count
 
-        qwen3 真实并发 = qwen3_pool_size（worker 阻塞在池上）；funasr = max_concurrent_tasks。
-        """
-        if config.transcription.default_engine == "qwen3":
-            c = config.transcription.qwen3_pool_size
-        else:
-            c = config.transcription.max_concurrent_tasks
-        return max(1, int(c))
+        from src.core.qwen3_pool_transcriber import get_qwen3_pool_transcriber
+
+        pool = get_qwen3_pool_transcriber()
+        pool_capacity = max(1, int(pool.pool_size))
+        return min(consumer_count, pool_capacity)
 
     def _compute_retry_after(self) -> int:
         """队列满时的建议重试秒数：约等于"一个队列槽位释放"的时间。
@@ -914,12 +924,7 @@ class TaskManager:
                     f"(kind={kind.value}) — 当前 worker 内原地重跑, 不回灌有界队列"
                 )
 
-                # 模型相关错误尝试重置模型状态。codex #13: 仅 funasr 任务才 reset funasr —
-                # 多引擎下 qwen3 错误判 MODEL_ERROR 不该去 reset 无关引擎(白重启)。
-                if kind.is_model and task.engine == "funasr":
-                    await self._try_reset_model()
-                    # 添加短暂延迟，让模型有时间恢复
-                    await asyncio.sleep(2)
+                # pool 自身负责 worker 恢复；TaskManager 不再绕过引擎锁重建模型。
 
                 # 原地重跑: 交回 _worker 的重试循环, 不再 put 回有界队列
                 # (worker 就是该队列的消费者, 队列满时 put 会永久阻塞 → 全体 worker 死锁)
@@ -1025,36 +1030,6 @@ class TaskManager:
             notification_task.add_done_callback(_background_notification_tasks.discard)
         except Exception as e:
             logger.error(f"发送企微通知失败: {e}")
-    
-    async def _try_reset_model(self):
-        """尝试重置模型状态"""
-        try:
-            logger.warning("检测到模型错误，尝试重置模型状态...")
-            from src.core.funasr_transcriber import get_transcriber
-            transcriber = get_transcriber()
-            
-            # 如果模型已初始化，尝试重新初始化
-            if transcriber.is_initialized:
-                # 清理现有模型
-                if hasattr(transcriber, 'model') and transcriber.model:
-                    try:
-                        # 尝试清理模型资源
-                        del transcriber.model
-                        transcriber.model = None
-                    except:
-                        pass
-                
-                # 重置初始化标志
-                transcriber.is_initialized = False
-                
-                # 重新初始化模型
-                await transcriber.initialize()
-                logger.info("模型状态重置成功")
-            else:
-                logger.info("模型未初始化，跳过重置")
-                
-        except Exception as e:
-            logger.error(f"重置模型失败: {e}")
     
     # ===== 可观测性 (P1) 计数器 + 指标快照 =====
 

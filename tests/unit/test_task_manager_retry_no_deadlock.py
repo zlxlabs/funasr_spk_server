@@ -14,7 +14,7 @@
 1. 队列满 + 每个 worker 都遇可重试错误 → 5s 内全部任务到终态、worker 不卡死（死锁回归）。
 2. 重试次数上限仍生效（retry_times=2 → 共 3 次尝试后终态 FAILED）。
 3. 重试走原地重跑路径: 日志出现 TASK-RETRY-INLINE 标记, 且任务 id 从未 put 回队列。
-4. funasr MODEL_ERROR 仍触发 _try_reset_model + 延迟（重试语义没被修法削掉）。
+4. funasr MODEL_ERROR 仍按可重试错误原地重跑，不再触发模型重置。
 """
 from __future__ import annotations
 
@@ -140,8 +140,6 @@ def _patched(mgr: TaskManager, fake, reset=None):
             for name in ("_notify_task_progress", "_notify_task_complete",
                          "_notify_task_failed", "_send_wework_notification"):
                 stack.enter_context(patch.object(mgr, name, new=AsyncMock()))
-            if reset is not None:
-                stack.enter_context(patch.object(mgr, "_try_reset_model", new=reset))
             yield
 
 
@@ -306,8 +304,8 @@ async def test_retry_is_logged_with_inline_marker(cfg_guard, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_model_error_still_resets_model_and_delays(cfg_guard, tmp_path, monkeypatch):
-    """funasr MODEL_ERROR 的重试语义未被修法削掉: 仍 _try_reset_model + 延迟(2s)。"""
+async def test_model_error_retries_without_model_reset(cfg_guard, tmp_path, monkeypatch):
+    """MODEL_ERROR 仍可重试，但 TaskManager 不再执行无锁模型重置。"""
     cfg_guard.max_concurrent_tasks = 1
     cfg_guard.max_queue_size = 2
     cfg_guard.retry_times = 1
@@ -323,9 +321,7 @@ async def test_model_error_still_resets_model_and_delays(cfg_guard, tmp_path, mo
 
     fake = _FakeTranscriber(failing={"A": "VAD algorithm error"})
     mgr, _spy = _manager(cfg_guard, fake)
-    reset = AsyncMock()
-
-    with _patched(mgr, fake, reset=reset):
+    with _patched(mgr, fake):
         await mgr.start()
         try:
             await _submit(mgr, "A", tmp_path)
@@ -333,6 +329,4 @@ async def test_model_error_still_resets_model_and_delays(cfg_guard, tmp_path, mo
         finally:
             await mgr.stop()
 
-    assert reset.await_count == 1, f"MODEL_ERROR 应触发一次模型重置, 实际 {reset.await_count}"
-    assert 2 in slept, f"MODEL_ERROR 重试应保留 2s 延迟, 实际 sleep 调用: {slept}"
     assert mgr.get_task("A").status is TaskStatus.FAILED

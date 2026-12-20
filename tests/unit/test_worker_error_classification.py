@@ -2,8 +2,7 @@
 
 - record_error(kind.value): errors_total 按 kind 分(非全归 engine_error)
 - should_retry = kind.retryable
-- 模型重置 codex #13: 仅 task.engine=="funasr" 才 _try_reset_model(多引擎安全 —
-  qwen3 错误判 MODEL_ERROR 不该去 reset 无关的 funasr)
+- MODEL_ERROR 与其它可重试错误一样原地重跑，不在 TaskManager 中重建模型
 """
 from __future__ import annotations
 
@@ -38,46 +37,45 @@ async def _run_with_transcribe_error(mgr, exc, tmp_path, engine="funasr"):
              patch.object(mgr, "_notify_task_complete", new=AsyncMock()), \
              patch.object(mgr, "_notify_task_failed", new=AsyncMock()), \
              patch.object(mgr, "_maybe_delete_task_file", new=AsyncMock()), \
-             patch.object(mgr, "_send_wework_notification", new=AsyncMock()), \
-             patch.object(mgr, "_try_reset_model", new=AsyncMock()) as reset:
+             patch.object(mgr, "_send_wework_notification", new=AsyncMock()):
             await mgr._process_task("t")
-    return task, reset
+    return task
 
 
 @pytest.mark.asyncio
 async def test_non_retryable_input_fails_without_retry(tmp_path):
     mgr = TaskManager()
-    task, reset = await _run_with_transcribe_error(mgr, Exception("音频时长过短"), tmp_path)
+    task = await _run_with_transcribe_error(mgr, Exception("音频时长过短"), tmp_path)
     assert task.status.value == "failed"  # 不重试直接终态
     assert mgr.get_metrics_snapshot()["errors_total"].get("non_retryable_input") == 1
-    reset.assert_not_called()
+    assert not hasattr(mgr, "_try_reset_model")
 
 
 @pytest.mark.asyncio
-async def test_model_error_funasr_retries_and_resets(tmp_path):
+async def test_model_error_funasr_retries_without_reset(tmp_path):
     mgr = TaskManager()
-    task, reset = await _run_with_transcribe_error(
+    task = await _run_with_transcribe_error(
         mgr, RuntimeError("VAD algorithm failure"), tmp_path, engine="funasr"
     )
     assert task.status.value == "pending"  # 重试重入队
-    reset.assert_called_once()             # funasr 才 reset
+    assert not hasattr(mgr, "_try_reset_model")
     assert mgr.get_metrics_snapshot()["errors_total"].get("model_error") == 1
 
 
 @pytest.mark.asyncio
 async def test_model_error_qwen3_retries_without_resetting_funasr(tmp_path):
-    """codex #13: qwen3 任务的 MODEL_ERROR 仍重试, 但不去 reset 无关的 funasr"""
+    """qwen3 任务的 MODEL_ERROR 仍重试，且 TaskManager 不执行模型重置。"""
     mgr = TaskManager()
-    task, reset = await _run_with_transcribe_error(
+    task = await _run_with_transcribe_error(
         mgr, RuntimeError("VAD algorithm failure"), tmp_path, engine="qwen3"
     )
     assert task.status.value == "pending"  # kind.retryable 仍重试
-    reset.assert_not_called()              # 但不 reset funasr
+    assert not hasattr(mgr, "_try_reset_model")
 
 
 @pytest.mark.asyncio
 async def test_engine_error_retries(tmp_path):
     mgr = TaskManager()
-    task, reset = await _run_with_transcribe_error(mgr, Exception("something weird"), tmp_path)
+    task = await _run_with_transcribe_error(mgr, Exception("something weird"), tmp_path)
     assert task.status.value == "pending"
     assert mgr.get_metrics_snapshot()["errors_total"].get("engine_error") == 1
