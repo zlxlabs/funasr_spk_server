@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -12,6 +13,7 @@ ENTRY = ROOT / "scripts" / "gate-quality"
 
 def _run_gate(*, files: str | None = None, junit: Path | None = None) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
+    env["GATE_QUALITY_PYTHON"] = sys.executable
     if files is None:
         env.pop("GATE_RED_ON_BASE_PYTEST_FILES", None)
     else:

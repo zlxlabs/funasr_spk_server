@@ -5,18 +5,71 @@ set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null || dirname "$(dirname "$0")")"
 cd "$ROOT"
 
-if [ -x "$ROOT/venv/bin/python" ]; then
-  PYTHON="$ROOT/venv/bin/python"
-elif command -v python3 >/dev/null 2>&1; then
-  PYTHON="$(command -v python3)"
-else
-  echo "GATE-QUALITY-PYTHON-MISSING: venv/bin/python or python3 is required" >&2
-  exit 127
-fi
-
 invalid_input() {
   echo "GATE-QUALITY-INVALID-INPUT: $*" >&2
   exit 2
+}
+
+python_has_test_runtime() {
+  "$1" -c 'import pytest, funasr, torch' >/dev/null 2>&1
+}
+
+bootstrap_cached_python() {
+  local requirements_hash cache_base cache_dir lock_file temporary
+  requirements_hash="$(sha256sum "$ROOT/requirements.txt" | awk '{print substr($1, 1, 12)}')"
+  cache_base="${XDG_CACHE_HOME:-${HOME:?HOME is required}/.cache}/funasr-spk-server"
+  cache_dir="$cache_base/gate-venv-$requirements_hash"
+  lock_file="$cache_base/.gate-venv.lock"
+  mkdir -p "$cache_base"
+  exec 9>"$lock_file"
+  flock 9
+
+  if [ -x "$cache_dir/bin/python" ] && python_has_test_runtime "$cache_dir/bin/python"; then
+    PYTHON="$cache_dir/bin/python"
+    return 0
+  fi
+
+  if ! command -v uv >/dev/null 2>&1; then
+    echo "GATE-QUALITY-BOOTSTRAP-MISSING: uv is required to create $cache_dir" >&2
+    exit 127
+  fi
+
+  temporary="$(mktemp -d "$cache_base/.gate-venv.XXXXXX")"
+  trap 'rm -rf "${temporary:-}"' EXIT
+  uv venv "$temporary" --python python3
+  # Install torch first from the CPU-only index so requirements.txt cannot pull CUDA wheels.
+  uv pip install --python "$temporary/bin/python" \
+    --index-url https://download.pytorch.org/whl/cpu \
+    --extra-index-url https://pypi.org/simple \
+    torch==2.8.0 torchaudio==2.8.0
+  uv pip install --python "$temporary/bin/python" \
+    --index-url https://pypi.org/simple \
+    -r "$ROOT/requirements.txt"
+  rm -rf "$cache_dir"
+  mv "$temporary" "$cache_dir"
+  temporary=""
+  trap - EXIT
+  PYTHON="$cache_dir/bin/python"
+}
+
+select_python() {
+  if [ -n "${GATE_QUALITY_PYTHON:-}" ]; then
+    [ -x "$GATE_QUALITY_PYTHON" ] || {
+      echo "GATE-QUALITY-PYTHON-INVALID: not executable: $GATE_QUALITY_PYTHON" >&2
+      exit 2
+    }
+    PYTHON="$GATE_QUALITY_PYTHON"
+    return 0
+  fi
+  if [ -x "$ROOT/venv/bin/python" ] && python_has_test_runtime "$ROOT/venv/bin/python"; then
+    PYTHON="$ROOT/venv/bin/python"
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1 && python_has_test_runtime "$(command -v python3)"; then
+    PYTHON="$(command -v python3)"
+    return 0
+  fi
+  bootstrap_cached_python
 }
 
 run_pytest() {
@@ -34,6 +87,8 @@ run_pytest() {
   set -e
   return "$status"
 }
+
+select_python
 
 if [ "${GATE_RED_ON_BASE_PYTEST_FILES+x}" = x ]; then
   files=()
