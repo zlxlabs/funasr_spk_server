@@ -60,6 +60,8 @@ class WebSocketHandler:
         self.connections: Dict[str, WebSocketServerProtocol] = {}
         self.task_connections: Dict[str, Set[str]] = {}  # task_id -> connection_ids
         self.upload_sessions: Dict[str, dict] = {}  # 分片上传会话管理
+        # 单文件 upload_request 的未提交票据，按连接隔离，避免空任务占用任务容量。
+        self.pending_uploads: Dict[str, Dict[str, dict]] = {}
         
     async def handle_connection(self, websocket: WebSocketServerProtocol, path: str):
         """处理WebSocket连接"""
@@ -312,10 +314,12 @@ class WebSocketHandler:
             upload_mode = data.get("upload_mode", "single")
             engine_error = self._upload_engine_error(request)
 
+            # 显式 engine 不匹配必须在单文件 upload_request 阶段拒绝，不发票据。
+            if engine_error:
+                await self._send_error(websocket, "upload_error", engine_error)
+                return
+
             if upload_mode == "chunked":
-                if engine_error:
-                    await self._send_error(websocket, "upload_error", engine_error)
-                    return
                 # 处理分片上传请求
                 await self._handle_chunked_upload_request(
                     websocket, connection_id, data, request=request
@@ -340,7 +344,7 @@ class WebSocketHandler:
                 cached_result = await db_manager.get_cached_result(
                     request.file_hash, output_format, engine=_ce, options=options,
                 )
-                if cached_result and not engine_error:
+                if cached_result:
                     cache_task_id = str(uuid.uuid4())
                     logger.info(f"使用缓存结果（upload_request阶段）: {cache_task_id}")
 
@@ -377,16 +381,16 @@ class WebSocketHandler:
                         })
                         return
 
-            # 未命中缓存才创建任务并关联连接。
-            from src.core.task_manager import task_manager
-            task = await task_manager.create_task(request)
-            if task.task_id not in self.task_connections:
-                self.task_connections[task.task_id] = set()
-            self.task_connections[task.task_id].add(connection_id)
-            
+            # 未命中缓存只保存连接级票据；收到 upload_data 后再原子认领并创建真实任务。
+            task_id = str(uuid.uuid4())
+            self.pending_uploads.setdefault(connection_id, {})[task_id] = {
+                "task_id": task_id,
+                "request": request,
+            }
+
             # 发送响应
             await self._send_message(websocket, "upload_ready", {
-                "task_id": task.task_id,
+                "task_id": task_id,
                 "message": "准备接收文件数据"
             })
             
@@ -428,37 +432,47 @@ class WebSocketHandler:
                 await self._send_error(websocket, "missing_task_id", "缺少task_id参数")
                 return
             
-            # 获取任务
+            # 已创建任务的重发必须在任何文件解码/落盘前幂等返回既有状态。
             from src.core.task_manager import task_manager
             task = task_manager.get_task(task_id)
-            if not task:
+            if task:
+                connection_ids = self.task_connections.setdefault(task_id, set())
+                connection_ids.add(connection_id)
+                await self._send_task_status(websocket, task_id)
+                return
+
+            # 单文件票据只允许一个 upload_data 认领者；pop 在首个 await 前完成，保证并发重发不重入。
+            ticket = self.pending_uploads.get(connection_id, {}).pop(task_id, None)
+            if ticket is None:
                 await self._send_error(websocket, "task_not_found", "任务不存在")
                 return
-            
-            # 处理文件数据
+            if not self.pending_uploads.get(connection_id):
+                self.pending_uploads.pop(connection_id, None)
+
+            # 所有输入校验和落盘必须先完成，失败时 TaskManager.tasks 仍无该 task_id。
+            request = ticket["request"]
             file_data_base64 = data.get("file_data")
             if not file_data_base64:
                 await self._send_error(websocket, "missing_file_data", "缺少文件数据")
                 return
-            
-            # 解码base64数据
-            file_data = base64.b64decode(file_data_base64)
-            
-            # 验证文件大小
-            if len(file_data) != task.file_size:
-                await self._send_error(websocket, "size_mismatch", 
-                                     f"文件大小不匹配: 期望{task.file_size}, 实际{len(file_data)}")
+
+            file_data = base64.b64decode(file_data_base64, validate=True)
+            if len(file_data) != request.file_size:
+                await self._send_error(websocket, "size_mismatch",
+                                       f"文件大小不匹配: 期望{request.file_size}, 实际{len(file_data)}")
                 return
-            
-            # 验证文件哈希
+
             actual_hash = hashlib.md5(file_data).hexdigest()
-            if actual_hash != task.file_hash:
+            if actual_hash != request.file_hash:
                 await self._send_error(websocket, "hash_mismatch", "文件哈希不匹配")
                 return
-            
-            # 保存文件
+
             from src.utils.file_utils import save_uploaded_file
-            file_path, _ = await save_uploaded_file(file_data, task.file_name)
+            file_path, _ = await save_uploaded_file(file_data, request.file_name)
+
+            # 校验和落盘完成后才创建真实任务。
+            task = await task_manager.create_task(request, task_id=task_id)
+            self.task_connections.setdefault(task_id, set()).add(connection_id)
 
             # 提交任务到队列，获取排队信息
             from src.core.task_manager import QueueFullError
@@ -740,7 +754,8 @@ class WebSocketHandler:
         """清理连接"""
         if connection_id in self.connections:
             del self.connections[connection_id]
-        
+
+        self.pending_uploads.pop(connection_id, None)
         # 从任务连接中移除
         for task_id, conn_ids in list(self.task_connections.items()):
             if connection_id in conn_ids:
@@ -758,6 +773,12 @@ class WebSocketHandler:
         request: FileUploadRequest,
     ):
         """处理分片上传请求"""
+        # 先校验必填字段，禁止缺参请求创建 delete=False 临时文件。
+        total_chunks = data.get("total_chunks")
+        if not isinstance(total_chunks, int) or isinstance(total_chunks, bool) or total_chunks <= 0:
+            await self._send_error(websocket, "missing_total_chunks", "缺少或无效的total_chunks参数")
+            return
+
         try:
             # 先清遗弃 session（机会式 sweep），再做硬数量上限准入控制，
             # 防恶意/坏客户端把 temp 文件堆满磁盘（codex: 保留 session 的磁盘压力面）
@@ -783,7 +804,7 @@ class WebSocketHandler:
                 "file_size": request.file_size,
                 "file_hash": request.file_hash,
                 "chunk_size": data.get("chunk_size", 1024 * 1024),  # 默认1MB
-                "total_chunks": data["total_chunks"],
+                "total_chunks": total_chunks,
                 "received_chunks": 0,
                 "temp_file_path": temp_file.name,
                 "temp_file": temp_file,

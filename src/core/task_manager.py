@@ -254,6 +254,12 @@ class TaskManager:
         if not task:
             raise Exception(f"任务不存在: {task_id}")
         
+        # upload_data 的并发/重发由处理器先返回状态；这里再做无 await 的幂等护栏，
+        # 防止其他调用方在同一 task_id 上重复落盘或入队。
+        if task.status in _TERMINAL_STATUSES:
+            logger.info(f"重复提交任务幂等忽略: {task_id} (status={task.status.value})")
+            return None
+
         # 更新文件路径
         task.file_path = file_path
         
@@ -269,7 +275,8 @@ class TaskManager:
             if queue_size >= max_size:
                 # codex 窟窿修复：create_task 已把任务写进 self.tasks，队列满拒绝时
                 # 必须回滚该插入，否则被拒的 PENDING 任务永不终态 → 永久内存泄漏。
-                self.tasks.pop(task_id, None)
+                if self.tasks.get(task_id) is task:
+                    self.tasks.pop(task_id, None)
                 logger.warning(f"队列已满拒绝任务并回滚: {task_id} (queue={queue_size}/{max_size})")
                 self.record_error(ErrorKind.QUEUE_FULL.value)
                 raise QueueFullError(
@@ -300,7 +307,8 @@ class TaskManager:
 
             except asyncio.QueueFull:
                 # 极少数竞态：锁内仍被塞满。同样回滚 self.tasks 插入。
-                self.tasks.pop(task_id, None)
+                if self.tasks.get(task_id) is task:
+                    self.tasks.pop(task_id, None)
                 self.record_error(ErrorKind.QUEUE_FULL.value)
                 raise QueueFullError(
                     retry_after=self._compute_retry_after(),
