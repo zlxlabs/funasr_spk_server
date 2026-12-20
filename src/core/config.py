@@ -99,6 +99,9 @@ class Qwen3Config(Qwen3MlxConfigMixin):
     # 可通过 FUNASR_QWEN3_ASR_ENCODER_PROVIDER 环境变量覆盖
     asr_encoder_provider: str = "auto"
 
+    # diarize backend: auto/空串不落配置值，交给 runtime 推荐，避免污染默认缓存配方。
+    diarize_backend: str | None = None
+
     # ASR 参数
     language: str = "Chinese"
     temperature: float = 0.4
@@ -205,6 +208,9 @@ class Qwen3Config(Qwen3MlxConfigMixin):
         解析后字段类型保证是 int / 具体字符串, 下游消费点 (5 处) 零改动.
         数字字符串 (env override "4" 走 _override_if_set int converter 已是 int, 这里兜底).
         """
+        from src.core.runtime import normalize_diarize_backend
+
+        self.diarize_backend = normalize_diarize_backend(self.diarize_backend)
         if isinstance(self.num_threads, str):
             v = self.num_threads.strip().lower()
             if v == "auto":
@@ -390,6 +396,15 @@ class Config(BaseModel):
         # 验证配置
         cls._validate_config(config)
 
+        # profile 日志明确区分候选套餐和 env 覆盖后的最终值。
+        profile_name = os.getenv("FUNASR_PROFILE", "").strip().lower()
+        if profile_name:
+            logger.info(
+                f"FUNASR_PROFILE={profile_name} final values: "
+                f"server.port={config.server.port}, logging.level={config.logging.level}, "
+                f"engine={config.transcription.default_engine}"
+            )
+
         # 注意: 配置打印延迟到 setup_logger() 之后进行，以保证日志格式统一
         # 不在这里调用 cls._print_config(config)
 
@@ -435,29 +450,32 @@ class Config(BaseModel):
 
     @classmethod
     def _validate_engine_runtime(cls, config: "Config", errors: List[str]) -> None:
-        """A3 治理 (D3): 启动时校验 engine ↔ runtime 兼容性.
-
-        触发条件: default_engine=qwen3 且 runtime.validate() 抛 (典型: cuda runtime + ORT EP 缺).
-        Mac/Cpu runtime 的 validate() 是 no-op, 自然不挂.
-
-        per-request engine ≠ default_engine 已被 transcriber_dispatch.py:57 拒,
-        所以这里只查 default_engine, 不需要扫所有可能 engine.
-        """
+        """启动时校验 engine、ASR backend 与硬件前提，禁止 CUDA 静默降级为 CPU。"""
         engine = config.transcription.default_engine
         if engine != "qwen3":
             return
         try:
-            from src.core.runtime import detect_runtime
+            from src.core.runtime import CudaRuntime, detect_runtime
         except Exception as exc:
             errors.append(f"无法导入 runtime 模块校验 engine={engine}: {exc}")
             return
         runtime = detect_runtime()
+        asr_backend = config.qwen3.asr_backend
+        profile = os.getenv("FUNASR_PROFILE", "").strip().lower()
+        provider_env = os.getenv("FUNASR_QWEN3_ASR_ENCODER_PROVIDER", "").strip().lower()
+        explicit_cuda_provider = provider_env in {"cuda", "tensorrt", "trt"} or (
+            not profile and config.qwen3.asr_encoder_provider.strip().lower() in {"cuda", "tensorrt", "trt"}
+        )
+        acceleration_required = asr_backend == "gguf" and (profile == "cuda_prod" or explicit_cuda_provider)
         try:
-            runtime.validate()
+            if acceleration_required:
+                CudaRuntime().validate()
+            else:
+                runtime.validate()
         except RuntimeError as exc:
             errors.append(
-                f"default_engine={engine} + runtime={runtime.name} 启动校验失败: {exc}. "
-                f"用 FUNASR_RUNTIME=cpu 降级或修依赖 (onnxruntime-gpu / LD_LIBRARY_PATH)."
+                f"RUNTIME-CUDA-REQUIRED: default_engine={engine} + runtime={runtime.name} "
+                f"启动校验失败: {exc}. 显式切换 FUNASR_QWEN3_ASR_BACKEND=mlx/vllm 或修复 CUDA 依赖."
             )
         validate_qwen3_mlx_runtime(config, runtime, errors)
 
@@ -578,7 +596,8 @@ class Config(BaseModel):
         cls._override_if_set(config_data["qwen3"], "segmentation_model", "FUNASR_QWEN3_SEGMENTATION_MODEL")
         cls._override_if_set(config_data["qwen3"], "embedding_model", "FUNASR_QWEN3_EMBEDDING_MODEL")
         cls._override_if_set(config_data["qwen3"], "cluster_threshold", "FUNASR_QWEN3_CLUSTER_THRESHOLD", float)
-        cls._override_if_set(config_data["qwen3"], "num_threads", "FUNASR_QWEN3_NUM_THREADS", int)
+        cls._override_if_set(config_data["qwen3"], "num_threads", "FUNASR_QWEN3_NUM_THREADS")
+        cls._override_if_set(config_data["qwen3"], "diarize_backend", "FUNASR_QWEN3_DIARIZE_BACKEND")
         cls._override_if_set(config_data["qwen3"], "provider", "FUNASR_QWEN3_PROVIDER")
         cls._override_if_set(config_data["qwen3"], "asr_encoder_provider", "FUNASR_QWEN3_ASR_ENCODER_PROVIDER")
         cls._override_if_set(config_data["qwen3"], "language", "FUNASR_QWEN3_LANGUAGE")

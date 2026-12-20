@@ -150,10 +150,18 @@ def run_diarization_dispatched(
     step_samples (Card A3): ort_cuda/ort_cpu 时透传滑窗步长 (None=backend 默认
     16000=1.0s); sherpa 后端固定 1.0s 步长, 非默认值仅告警不生效。
     """
+    from src.core.runtime import normalize_diarize_backend
+
     if backend is None:
         from src.core.runtime import detect_runtime
 
         backend = detect_runtime().recommend_diarize_backend()
+    else:
+        backend = normalize_diarize_backend(backend)
+        if backend is None:
+            from src.core.runtime import detect_runtime
+
+            backend = detect_runtime().recommend_diarize_backend()
 
     # Card A3: None 时不带 kwarg (backend 函数各自默认), 保证测试桩兼容
     step_kw = {"step_samples": step_samples} if step_samples is not None else {}

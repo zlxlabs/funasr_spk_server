@@ -79,10 +79,25 @@ def _cpu_count() -> int:
     return int(n) if n else 4
 
 
+_DIARIZE_BACKENDS = {"sherpa", "ort_cpu", "ort_cuda"}
+
+
+def normalize_diarize_backend(value: str | None) -> str | None:
+    """归一化 diarize backend；auto/空串表示未显式指定。"""
+    normalized = (value or "").strip().lower()
+    if normalized in {"", "auto"}:
+        return None
+    if normalized not in _DIARIZE_BACKENDS:
+        raise ValueError(
+            "QWEN3-UNKNOWN-DIARIZE-BACKEND: "
+            f"{value!r}; allowed={sorted(_DIARIZE_BACKENDS)} or auto"
+        )
+    return normalized
+
+
 def _env_diarize_backend_override() -> str | None:
-    """读 FUNASR_QWEN3_DIARIZE_BACKEND, 空串/未设视为无 override."""
-    v = os.environ.get("FUNASR_QWEN3_DIARIZE_BACKEND", "").strip().lower()
-    return v if v else None
+    """读 FUNASR_QWEN3_DIARIZE_BACKEND，校验白名单并归一化 auto/空串。"""
+    return normalize_diarize_backend(os.environ.get("FUNASR_QWEN3_DIARIZE_BACKEND"))
 
 
 def _recommend_num_threads_for_vcpu(vcpu: int) -> int:
@@ -125,10 +140,10 @@ class CudaRuntime:
         providers = _available_ort_providers()
         if "CUDAExecutionProvider" not in providers:
             raise RuntimeError(
-                "CudaRuntime.validate(): onnxruntime CUDAExecutionProvider 不可用. "
+                "RUNTIME-CUDA-REQUIRED: CudaRuntime.validate(): onnxruntime CUDAExecutionProvider 不可用. "
                 f"available_providers={providers}. "
                 "通常意味着 onnxruntime-gpu 未装、LD_LIBRARY_PATH 缺 cudnn/cublas, "
-                "或者 cuda 版本不匹配. 用 FUNASR_RUNTIME=cpu 强制 fallback 或修依赖."
+                "或者 cuda 版本不匹配. 用 FUNASR_RUNTIME=cpu 仅在显式 CPU 配置下使用，或修复依赖."
             )
 
     def recommend_diarize_backend(self) -> str:

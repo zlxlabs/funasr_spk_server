@@ -812,7 +812,10 @@ class Qwen3DiarizeTranscriber:
 
         runtime = detect_runtime()
         runtime.validate()
-        logger.info(f"[qwen3] {describe_runtime(runtime)}")
+        logger.info(
+            f"[qwen3] {describe_runtime(runtime)} "
+            f"effective_num_threads={self.num_threads}"
+        )
 
         loop = asyncio.get_event_loop()
         await loop.run_in_executor(self._asr_executor(), self._ensure_engine)

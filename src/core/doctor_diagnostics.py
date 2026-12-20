@@ -102,8 +102,27 @@ def inspect_doctor_directory_target(path: object) -> dict[str, object]:
     return {"exists": False, "type": "missing", "size": 0, "usable": error is None, "error": error}
 
 
+def _normalize_provider(value: object) -> str:
+    """按运行时 provider 语义归一化大小写和常见别名。"""
+    normalized = str(value or "auto").strip().lower()
+    return {
+        "coremlexecutionprovider": "coreml",
+        "coreml": "coreml",
+        "cpuexecutionprovider": "cpu",
+        "cudaexecutionprovider": "cuda",
+        "tensorrtexecutionprovider": "tensorrt",
+        "trtexecutionprovider": "tensorrt",
+    }.get(normalized, normalized)
+
+
+def _provider_available(target: str, available: Sequence[str]) -> bool:
+    return any(_normalize_provider(item) == _normalize_provider(target) for item in available)
+
+
 def doctor_config_snapshot(config: "Config") -> dict[str, object]:
-    """提取真实 Config 的安全 provider、工件和目录元数据，不回传原始路径。"""
+    """提取真实 Config 的安全 provider、后端、工件和目录元数据。"""
+    configured_provider = _normalize_provider(config.qwen3.asr_encoder_provider)
+    asr_backend = str(config.qwen3.asr_backend).strip().lower()
     artifact_paths = {
         "asr_model_dir": config.qwen3.asr_model_dir,
         "segmentation_model": config.qwen3.segmentation_model,
@@ -112,7 +131,7 @@ def doctor_config_snapshot(config: "Config") -> dict[str, object]:
     qwen_artifacts = {
         name: describe_doctor_artifact(value) for name, value in artifact_paths.items()
     }
-    if config.qwen3.asr_encoder_provider == "coreml_ane_full":
+    if configured_provider == "coreml_ane_full":
         qwen_artifacts["backend_mlpackage"] = describe_doctor_artifact(
             Path(config.qwen3.asr_model_dir) / "qwen3_asr_encoder_backend.mlpackage"
         )
@@ -122,7 +141,8 @@ def doctor_config_snapshot(config: "Config") -> dict[str, object]:
     }
     return {
         "engine": config.transcription.default_engine,
-        "provider": config.qwen3.asr_encoder_provider or "auto",
+        "asr_backend": asr_backend,
+        "provider": configured_provider,
         "runtime_override": os.getenv("FUNASR_RUNTIME", "").strip().lower(),
         "artifacts": {
             "qwen": qwen_artifacts,
@@ -140,20 +160,27 @@ def _provider_name(
 ) -> tuple[str, str, bool, bool]:
     """Return target, actual EP, fallback flag, and unsupported-config flag."""
     del runtime
-    value = configured.strip().lower() or "auto"
-    platform_default = "CoreMLExecutionProvider" if platform_name == "darwin" else "CPUExecutionProvider"
+    raw_configured = str(configured or "auto").strip().lower()
+    normalized_configured = _normalize_provider(configured)
+    normalized_available = {_normalize_provider(item) for item in available}
+    platform_default = "coreml" if platform_name == "darwin" else "cpu"
     target = {
         "auto": platform_default,
-        "cpu": "CPUExecutionProvider",
-        "cuda": "CUDAExecutionProvider",
-        "tensorrt": "TensorrtExecutionProvider",
-        "trt": "TensorrtExecutionProvider",
-        "coreml_ane_fe": "CoreMLExecutionProvider",
-        "coreml_ane_full": "CoreMLExecutionProvider",
-    }.get(value, platform_default)
-    target_available = target in available
-    effective = target if target_available else "CPUExecutionProvider" if "CPUExecutionProvider" in available else "unavailable"
-    unsupported = value not in _PROVIDER_NAMES
+        "cpu": "cpu",
+        "cuda": "cuda",
+        "tensorrt": "tensorrt",
+        "trt": "tensorrt",
+        "coreml_ane_fe": "coreml",
+        "coreml_ane_full": "coreml",
+        "coreml_execution": "coreml",
+        "coreml": "coreml",
+    }.get(normalized_configured, platform_default)
+    target_available = target in normalized_available
+    effective = target if target_available else "cpu" if "cpu" in normalized_available else "unavailable"
+    actual_target = next((str(item) for item in available if _normalize_provider(item) == target), effective)
+    actual_cpu = next((str(item) for item in available if _normalize_provider(item) == "cpu"), effective)
+    effective = actual_target if target_available else actual_cpu if "cpu" in normalized_available else "unavailable"
+    unsupported = raw_configured not in _PROVIDER_NAMES | {"coremlexecutionprovider"}
     return target, effective, unsupported or not target_available, unsupported
 
 
@@ -174,6 +201,7 @@ def build_doctor_report(
     qwen_artifacts: Mapping[str, Mapping[str, object]],
     funasr_dynamic_cache: str,
     word_align_artifact: Mapping[str, object],
+    asr_backend: str = "gguf",
     platform_name: str = "linux",
     config_errors: Sequence[str] = (),
     config_warnings: Sequence[str] = (),
@@ -193,19 +221,25 @@ def build_doctor_report(
         provider = {"configured": "not_applicable", "effective": "not_applicable", "available": available, "fallback_would_occur": False}
         provider_fallback = False
     else:
-        target, effective, provider_fallback, unsupported = _provider_name(
-            configured_provider, runtime, platform_name, available
-        )
-        configured_value = configured_provider.strip().lower()
-        safe_configured = configured_value if configured_value in _PROVIDER_NAMES | {"dml", "coreml"} else "unknown"
-        if unsupported:
-            errors.append("unsupported_provider")
-        if target not in available:
-            errors.append("configured_provider_unavailable")
-        provider = {"configured": safe_configured, "effective": effective, "available": available, "fallback_would_occur": provider_fallback}
-        expected = {"asr_model_dir": "directory", "segmentation_model": "file", "embedding_model": "file"}
-        if configured_value == "coreml_ane_full":
-            expected["backend_mlpackage"] = "directory"
+        backend = asr_backend.strip().lower()
+        if backend != "gguf":
+            provider = {"configured": "not_applicable", "effective": "not_applicable", "available": available, "fallback_would_occur": False}
+            provider_fallback = False
+            expected = {"segmentation_model": "file", "embedding_model": "file"}
+        else:
+            target, effective, provider_fallback, unsupported = _provider_name(
+                configured_provider, runtime, platform_name, available
+            )
+            configured_value = _normalize_provider(configured_provider)
+            safe_configured = configured_value if configured_value in _PROVIDER_NAMES | {"dml", "coreml", "coreml_execution"} else "unknown"
+            if unsupported:
+                errors.append("unsupported_provider")
+            if not _provider_available(target, available):
+                errors.append("configured_provider_unavailable")
+            provider = {"configured": safe_configured, "effective": effective, "available": available, "fallback_would_occur": provider_fallback}
+            expected = {"asr_model_dir": "directory", "segmentation_model": "file", "embedding_model": "file"}
+            if configured_value == "coreml_ane_full":
+                expected["backend_mlpackage"] = "directory"
         for name, kind in expected.items():
             artifact = qwen.get(name, {"exists": False, "type": "missing", "size": 0})
             if not _artifact_usable(artifact, kind):

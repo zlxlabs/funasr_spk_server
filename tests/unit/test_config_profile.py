@@ -75,6 +75,8 @@ class TestProfileDefaults:
 
     def test_cuda_prod_profile(self, monkeypatch, tmp_path):
         monkeypatch.setenv("FUNASR_PROFILE", "cuda_prod")
+        import src.core.runtime as runtime_module
+        monkeypatch.setattr(runtime_module, "_available_ort_providers", lambda: ["CUDAExecutionProvider"])
         cfg = Config.load_from_file(_write_config(tmp_path, {}))
         assert cfg.transcription.default_engine == "qwen3"
         assert cfg.transcription.qwen3_pool_size == 1
