@@ -260,3 +260,26 @@ def test_missing_asr_chunks_uses_diarization_time_range_not_zero() -> None:
     assert len(segments) == 1
     assert (segments[0].start, segments[0].end) == (7.0, 13.0)
     assert segments[0].end > segments[0].start
+
+
+def test_split_segment_multiple_leading_empty_pieces_preserve_word_order() -> None:
+    """连续多个前置空文本片并入右侧非空片时，其 words 必须保持原始时间正序。"""
+    from src.core.qwen3.segment_split import _build_pieces
+
+    seg = Segment(
+        start=0.0,
+        end=30.0,
+        speaker=0,
+        text="终",
+        words=[
+            {"text": "w0", "start": 1.0, "end": 2.0},
+            {"text": "w1", "start": 11.0, "end": 12.0},
+            {"text": "w2", "start": 25.0, "end": 26.0},
+        ],
+    )
+    out = _build_pieces(seg, [10.0, 20.0])
+
+    assert len(out) == 1
+    assert out[0].start == 0.0 and out[0].end == 30.0
+    assert out[0].text == "终"
+    assert [w["text"] for w in (out[0].words or [])] == ["w0", "w1", "w2"]

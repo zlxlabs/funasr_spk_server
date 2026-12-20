@@ -132,20 +132,30 @@ def _build_pieces(seg: Segment, cuts: List[float]) -> List[Segment]:
     nonempty = [i for i, piece in enumerate(pieces) if piece.text]
     if not nonempty:
         return pieces
-    compact: List[Segment] = []
+    leading_words: dict[int, List[dict]] = {}
+    trailing_words: dict[int, List[dict]] = {}
     for index, piece in enumerate(pieces):
         if piece.text:
-            compact.append(piece)
             continue
         nearest = min(nonempty, key=lambda candidate: abs(candidate - index))
         target = pieces[nearest]
         target.start = min(target.start, piece.start)
         target.end = max(target.end, piece.end)
         if piece.words:
-            if nearest < index:
-                target.words = list(target.words or []) + piece.words
+            if index < nearest:
+                leading_words.setdefault(nearest, []).extend(piece.words)
             else:
-                target.words = piece.words + list(target.words or [])
+                trailing_words.setdefault(nearest, []).extend(piece.words)
+    compact: List[Segment] = []
+    for index in nonempty:
+        piece = pieces[index]
+        merged_words = (
+            leading_words.get(index, [])
+            + list(piece.words or [])
+            + trailing_words.get(index, [])
+        )
+        piece.words = merged_words or None
+        compact.append(piece)
     return compact
 
 
