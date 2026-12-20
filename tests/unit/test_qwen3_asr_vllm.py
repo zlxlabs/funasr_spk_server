@@ -224,6 +224,87 @@ def test_vllm_malformed_200_response_fails_loud_while_valid_empty_text_succeeds(
     assert run_asr_vllm(str(wav_path), eng_silence, language="auto").text == ""
 
 
+
+
+def test_vllm_chat_length_finish_reason_fails_loud(tmp_path):
+    """chat 端点长度截断不能当作完整转写交付。"""
+    import soundfile as sf
+    from src.core.qwen3.asr_vllm import VllmAsrEngine, run_asr_vllm
+
+    wav_path = tmp_path / "truncated.wav"
+    sf.write(str(wav_path), np.zeros(16000, dtype=np.float32), 16000)
+    engine = VllmAsrEngine(
+        base_url="http://127.0.0.1:8000",
+        model_id="Qwen/Qwen3-ASR-1.7B",
+        endpoint="chat",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                200,
+                json={
+                    "choices": [{
+                        "finish_reason": "length",
+                        "message": {"content": "不完整文本"},
+                    }]
+                },
+            )
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="QWEN3-VLLM-LENGTH-TRUNCATED"):
+        run_asr_vllm(str(wav_path), engine, language="auto")
+
+
+def test_vllm_chat_stop_finish_reason_remains_successful(tmp_path):
+    import soundfile as sf
+    from src.core.qwen3.asr_vllm import VllmAsrEngine, run_asr_vllm
+
+    wav_path = tmp_path / "complete.wav"
+    sf.write(str(wav_path), np.zeros(16000, dtype=np.float32), 16000)
+    engine = VllmAsrEngine(
+        base_url="http://127.0.0.1:8000",
+        model_id="Qwen/Qwen3-ASR-1.7B",
+        endpoint="chat",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                200,
+                json={
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {"content": "完整文本"},
+                    }]
+                },
+            )
+        ),
+    )
+
+    assert run_asr_vllm(str(wav_path), engine, language="auto").text == "完整文本"
+
+
+
+
+def test_vllm_4xx_error_preserves_server_diagnostic(tmp_path):
+    import soundfile as sf
+    from src.core.qwen3.asr_vllm import VLLM_REQUEST_FAILED, VllmAsrEngine, run_asr_vllm
+
+    wav_path = tmp_path / "bad_request.wav"
+    sf.write(str(wav_path), np.zeros(16000, dtype=np.float32), 16000)
+    engine = VllmAsrEngine(
+        base_url="http://127.0.0.1:8000",
+        model_id="Qwen/Qwen3-ASR-1.7B",
+        endpoint="chat",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                400, text="terms exceed model context window"
+            )
+        ),
+    )
+
+    with pytest.raises(RuntimeError) as exc:
+        run_asr_vllm(str(wav_path), engine, language="auto")
+    assert VLLM_REQUEST_FAILED in str(exc.value)
+    assert "terms exceed model context window" in str(exc.value)
+
+
 def test_vllm_transient_503_retries_once_and_persistent_500_fails_loud(tmp_path):
     import soundfile as sf
     from src.core.qwen3.asr_vllm import VLLM_REQUEST_FAILED, VllmAsrEngine, run_asr_vllm
