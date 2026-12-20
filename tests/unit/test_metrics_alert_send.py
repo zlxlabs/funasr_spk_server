@@ -65,6 +65,8 @@ def alert_env(monkeypatch, tmp_path, metrics_alert):
 
     state_path = tmp_path / "alert_state.json"
     monkeypatch.setattr(config.observability, "alert_enabled", True)
+    monkeypatch.setattr(config.notification, "enabled", True)
+    monkeypatch.setattr(config.notification, "webhook_url", "https://example.invalid/webhook")
     monkeypatch.setenv("FUNASR_ALERT_STATE_PATH", str(state_path))
     monkeypatch.setattr(metrics_alert.httpx, "Client", _UnreachableClient)
     return state_path
@@ -120,7 +122,7 @@ def test_send_success_zero_and_state_recorded(monkeypatch, metrics_alert, alert_
 
 
 def test_notification_disabled_with_alert_nonzero(monkeypatch, metrics_alert, alert_env):
-    """通知未启用且有告警待发 → 非 0, 打 ALERT-SEND-FAILED, 不记 state。"""
+    """通知未启用时在采集前失败，打 ALERT-DELIVERY-NOT-CONFIGURED。"""
     from src.core.config import config
 
     state_path = alert_env
@@ -135,13 +137,25 @@ def test_notification_disabled_with_alert_nonzero(monkeypatch, metrics_alert, al
     if state_path.exists():
         state = json.loads(state_path.read_text(encoding="utf-8"))
         assert "server_down" not in state.get("active", {})
-    assert any("ALERT-SEND-FAILED" in r for r in records)
+    assert any("ALERT-DELIVERY-NOT-CONFIGURED" in r for r in records)
 
 
 def test_selftest_failure_nonzero(monkeypatch, metrics_alert):
-    """--selftest 发送失败 → 非 0, 打 ALERT-SEND-FAILED。"""
+    """--selftest 发送失败 → 非 0, SELFTEST-NOTIFICATION-FAILED。"""
     from unittest.mock import AsyncMock
+    from src.core.config import config
 
+    monkeypatch.setattr(config.observability, "alert_enabled", True)
+    monkeypatch.setattr(config.notification, "enabled", True)
+    monkeypatch.setattr(config.notification, "webhook_url", "https://example.invalid/webhook")
+    monkeypatch.setattr(
+        metrics_alert,
+        "probe_once",
+        lambda *args, **kwargs: {
+            "health_status": "healthy", "health_status_code": 200,
+            "metrics": {"flat": {}, "labeled": {}}, "metrics_status_code": 200,
+        },
+    )
     monkeypatch.setattr(
         metrics_alert, "send_custom_notification", AsyncMock(return_value=False)
     )
@@ -152,4 +166,53 @@ def test_selftest_failure_nonzero(monkeypatch, metrics_alert):
         logger.remove(sink_id)
 
     assert rc != 0
-    assert any("ALERT-SEND-FAILED" in r for r in records)
+    assert any("SELFTEST-NOTIFICATION-FAILED" in r for r in records)
+
+
+def test_selftest_metrics_403_is_failure_even_when_notification_succeeds(monkeypatch, metrics_alert):
+    """健康 200、指标 403、通知成功时仍必须失败且不泄露 webhook。"""
+    from unittest.mock import AsyncMock
+    from src.core.config import config
+
+    monkeypatch.setattr(config.observability, "alert_enabled", True)
+    monkeypatch.setattr(config.notification, "enabled", True)
+    monkeypatch.setattr(config.notification, "webhook_url", "https://secret-token.example/webhook")
+    monkeypatch.setattr(
+        metrics_alert, "probe_once",
+        lambda *args, **kwargs: {
+            "health_status": "healthy", "health_status_code": 200,
+            "metrics": None, "metrics_status_code": 403,
+        },
+    )
+    monkeypatch.setattr(metrics_alert, "send_custom_notification", AsyncMock(return_value=True))
+    records, sink_id = _error_records()
+    try:
+        rc = metrics_alert.main(["--selftest"])
+    finally:
+        logger.remove(sink_id)
+
+    assert rc != 0
+    output = "".join(records)
+    assert "SELFTEST-METRICS-FAILED" in output
+    assert "secret-token" not in output
+
+
+def test_alert_enabled_without_delivery_prerequisites_fails_before_probe(monkeypatch, metrics_alert):
+    """启用告警但无投递前置条件时，即使无事件也应在采集前失败。"""
+    from unittest.mock import Mock
+    from src.core.config import config
+
+    monkeypatch.setattr(config.observability, "alert_enabled", True)
+    monkeypatch.setattr(config.notification, "enabled", False)
+    monkeypatch.setattr(config.notification, "webhook_url", "")
+    probe = Mock(side_effect=AssertionError("probe called"))
+    monkeypatch.setattr(metrics_alert, "probe_once", probe)
+    records, sink_id = _error_records()
+    try:
+        rc = metrics_alert.main([])
+    finally:
+        logger.remove(sink_id)
+
+    assert rc != 0
+    assert any("ALERT-DELIVERY-NOT-CONFIGURED" in r for r in records)
+    probe.assert_not_called()

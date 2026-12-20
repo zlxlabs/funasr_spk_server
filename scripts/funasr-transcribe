@@ -2,4 +2,4 @@
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
-exec "$ROOT/.venv-cpu/bin/python" -m src.cli "$@"
+exec "$ROOT/.venv-cpu/bin/python" -P -m src.cli "$@"

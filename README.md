@@ -67,9 +67,12 @@ git clone <repository_url> && cd funasr_spk_server
 python3.12 -m venv venv && venv/bin/pip install -r requirements.txt
 
 cp .env.example .env          # 按需改 webhook / 认证密钥 / 端口
-venv/bin/python run_server.py # 默认 funasr，监听 ws://0.0.0.0:8767
+venv/bin/python -m src.cli --download-models  # 阶段 1：先预取 FunASR 模型
+# Qwen3 部署改为：bash scripts/download_qwen3_models.sh
+venv/bin/python run_server.py # 阶段 2：模型预取完成后再启动服务
 ```
 
+- **冷部署分两阶段**：先执行模型预取命令（`python -m src.cli --download-models`；Qwen3 使用 `bash scripts/download_qwen3_models.sh`），确认模型落盘后再启动服务。不要让首次下载耗时计入 worker 300 秒就绪超时。
 - **切 Qwen3 引擎**（追准确度）：先 `bash scripts/download_qwen3_models.sh` 拉 ~2.1GB 模型，再 `FUNASR_DEFAULT_ENGINE=qwen3 venv/bin/python run_server.py`。
 - **生产部署**（PM2 守护 / prod-dev 隔离 / 更新流程）：见 [docs/部署.md](docs/部署.md)。
 
