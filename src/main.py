@@ -188,7 +188,7 @@ async def main():
     logger.info(f"  - 设备类型 (device): {config.funasr.device}")
     logger.info(f"转录配置:")
     logger.info(f"  - 最大并发任务数: {config.transcription.max_concurrent_tasks}")
-    logger.info(f"  - 任务超时时间: {config.transcription.task_timeout_minutes}分钟")
+    logger.info(f"  - 任务看门狗超时: {config.transcription.task_max_processing_seconds}秒")
     logger.info(f"服务器配置:")
     logger.info(f"  - 最大连接数: {config.server.max_connections}")
     logger.info(f"  - 最大文件大小: {config.server.max_file_size_mb}MB")

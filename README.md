@@ -4,7 +4,7 @@
 
 > 项目代号 `funasr_spk_server` 源于初代单引擎（FunASR）实现，现已演进为多引擎架构——**代号保留，不代表仅支持 FunASR**。
 
-🍎 **支持 macOS Apple Silicon 与 Linux NVIDIA CUDA 双平台百倍速加速**：Mac Studio 生产现已切至 `Qwen3 MLX`（也保留 `FunASR`）；Linux CUDA 支持 `Qwen3 vLLM 侧车 + ORT-CUDA` 与 `FunASR`（`cuda_prod` / `cuda_dev`）。
+🍎 **支持 macOS Apple Silicon 与 Linux NVIDIA CUDA 双平台**：FunASR 生产路径定位为 Mac Studio / CPU；Linux CUDA 支持 **Qwen3** 的 `vllm` / `ort_cuda` 路径。
 
 ## 功能特性
 
@@ -88,7 +88,7 @@ venv/bin/python run_server.py # 默认 funasr，监听 ws://0.0.0.0:8767
 | 引擎 | 后端 / 推荐硬件 | 准确度 | 60min 实测速度（带说话人） | 并发模型 | 默认所在 profile |
 |------|------------------|--------|----------------------------|----------|------------------|
 | **`qwen3`**<br>(Qwen3-ASR-1.7B + pyannote/TitaNet) | **Apple Silicon (`mlx` + `ort_cpu`)** / **NVIDIA CUDA (`vllm` + `ort_cuda`)** / 兼容 `gguf` | **最高** | M1 Max **`86.5× RT`**（41.6s）；RTX 3060 12G **`48.7× RT`**（73.9s，核心并行 `77.2×`） | `qwen3_pool_size`（默认 1；单任务内部已批解码打满 GPU） | `cuda_prod` / `cuda_dev`（Mac 可通过 env 切 `mlx`） |
-| **`funasr`**<br>(Paraformer-zh + cam++) | **Mac (MPS)** / **NVIDIA CUDA** / CPU | 高 | M1 Max **`85.1× RT`**（42.3s）；RTX 3060 12G **`144.5× RT`**（24.9s） | `max_concurrent_tasks` 多进程热池（`worker_max_tasks` 有界复用） | `mac_prod` / `mac_dev` + 裸 config 兜底 |
+| **`funasr`**<br>(Paraformer-zh + cam++) | **Mac Studio / CPU**（也支持 Apple Silicon MPS） | 高 | M1 Max **`85.1× RT`**（42.3s） | `max_concurrent_tasks` 多进程热池（`worker_max_tasks` 有界复用） | `mac_prod` / `mac_dev` + 裸 config 兜底 |
 
 ### 实测性能基准（2026-12，60 分钟真实中文播客）
 
@@ -97,13 +97,13 @@ venv/bin/python run_server.py # 默认 funasr，监听 ws://0.0.0.0:8767
 | **Mac Studio (M1 Max 64G)** | `qwen3`（`mlx` Q8 + B=16） | 纯转写（`diarize=false`） | ~450s (~8×) | **`18.7s`** | **192× RT** (`0.0052`) |
 | **Mac Studio (M1 Max 64G)** | `qwen3`（`mlx` + `ort_cpu` step=2s） | **全流程带说话人**（已上生产） | ~450s (~8×) | **`41.6s`** | **86.5× RT** (`0.0116`) |
 | **Mac Studio (M1 Max 64G)** | `funasr`（`b=1200/t=120` + 批化补丁） | **全流程带说话人** | 122.0s (29.5×) | **`42.3s`** | **85.1× RT** (`0.0118`) |
-| **RTX 3060 12GB (CUDA)** | `funasr`（`b=1200/t=120` + 批化补丁） | **全流程带说话人** | 69.9s (51.5×) | **`24.9s`** | **144.5× RT** (`0.0069`) |
 | **RTX 3060 12GB (CUDA)** | `qwen3`（`vllm` BF16，32 并发） | 纯转写（`diarize=false`） | ~165s (~22×) | **`30.8s`** | **117.1× RT** (`0.0085`) |
 | **RTX 3060 12GB (CUDA)** | `qwen3`（`vllm` BF16 + `ort_cuda` step=2s） | **全流程带说话人** | ~170s (~21×) | **`73.9s`**（核心并行 **`46.7s`**） | **48.7× / 77.2× RT** |
 
 > 注：RTX 3060 12GB 实测是在同卡已常驻 3.61 GiB 其他服务条件下完成（0 OOM，显存稳态 11.2 GiB / 12 GiB）；`73.9s` 中含 ~12s 旧 i7 CPU 静音切点对齐耗时。81.4 分钟真实直播（`260118-曹大直播.mp3`）纯 vLLM ASR `42.2s`（115.7× RT）、全流程带说话人 `107.6s`（45.4× RT，较优化前 `227.4s` 提速 2.11×）。
 
-> 用 `FUNASR_PROFILE=mac_prod|mac_dev|cuda_prod|cuda_dev` 一行切平台/环境。profile 与配置优先级（`defaults < config.json < FUNASR_PROFILE < FUNASR_* env`）详见 [CLAUDE.md](CLAUDE.md) Config 体系章节。
+> FunASR 生产部署使用 Mac Studio / CPU 路径；CUDA 部署请使用 Qwen3 profile，不要将 `FUNASR_DEVICE` 配置为 `cuda`。
+
 
 ## 可观测性
 

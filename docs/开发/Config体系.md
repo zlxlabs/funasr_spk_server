@@ -104,7 +104,7 @@ FUNASR_DEFAULT_ENGINE=qwen3 venv/bin/python run_server.py
 FUNASR_PROFILE=mac_dev FUNASR_DEFAULT_ENGINE=qwen3 venv/bin/python run_server.py
 ```
 
-注: FunASR 不支持 CUDA, Linux 上自动走 CPU (MPS 仅 Mac).
+注: FunASR 生产路径为 Mac Studio / CPU（Apple Silicon 可按需使用 MPS）；FunASR 显式配置 `FUNASR_DEVICE=cuda` 或其他未支持设备会立即报错。Linux CUDA 部署请使用 Qwen3。
 
 ### "改哪里" 决策树
 
@@ -152,7 +152,7 @@ FUNASR_PROFILE=cuda_dev applied. 覆盖字段 (5):
 
 # 部署约定（macOS only）
 
-本项目仅在 macOS Apple Silicon 上运行（依赖 MPS GPU 加速）。**不要调用全局 `docker-deploy` skill**。
+本项目生产 FunASR 路径定位为 Mac Studio / CPU；Qwen3 另支持 Linux NVIDIA CUDA。**不要调用全局 `docker-deploy` skill**。
 
 prod/dev 物理隔离：
 

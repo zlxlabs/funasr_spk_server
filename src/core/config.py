@@ -29,8 +29,6 @@ class ServerConfig(BaseModel):
     allowed_extensions: list[str] = [".wav", ".mp3", ".mp4", ".m4a", ".flac", ".aac", ".ogg", ".opus", ".webm"]
     temp_dir: str = "./temp"
     upload_dir: str = "./uploads"
-    connection_timeout_seconds: int = 300
-    heartbeat_interval_seconds: int = 60
 
     model_config = {"protected_namespaces": ()}
 
@@ -226,7 +224,6 @@ class TranscriptionConfig(BaseModel):
     max_concurrent_tasks: int = 2
     max_queue_size: int = 50
     concurrency_mode: str = "pool"
-    task_timeout_minutes: int = 30
     retry_times: int = 2
     cache_enabled: bool = True
     delete_after_transcription: bool = True
@@ -561,7 +558,6 @@ class Config(BaseModel):
 
         # ==================== 转录配置 ====================
         cls._override_if_set(config_data["transcription"], "max_concurrent_tasks", "FUNASR_MAX_CONCURRENT_TASKS", int)
-        cls._override_if_set(config_data["transcription"], "task_timeout_minutes", "FUNASR_TASK_TIMEOUT_MINUTES", int)
         cls._override_if_set(config_data["transcription"], "transcription_speed_ratio", "FUNASR_TRANSCRIPTION_SPEED_RATIO", int)
         cls._override_if_set(config_data["transcription"], "default_engine", "FUNASR_DEFAULT_ENGINE")
         cls._override_if_set(config_data["transcription"], "cache_cross_engine", "FUNASR_CACHE_CROSS_ENGINE", cls._parse_bool)
@@ -789,7 +785,7 @@ class Config(BaseModel):
         # 转录配置
         logger.info(f"[转录]")
         logger.info(f"  最大并发任务: {config.transcription.max_concurrent_tasks}")
-        logger.info(f"  任务超时: {config.transcription.task_timeout_minutes} 分钟")
+        logger.info(f"  任务看门狗超时: {config.transcription.task_max_processing_seconds} 秒")
         logger.info(f"  缓存启用: {config.transcription.cache_enabled}")
 
         # 通知配置

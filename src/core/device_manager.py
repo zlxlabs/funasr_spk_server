@@ -58,6 +58,13 @@ class DeviceManager:
         device_config = funasr_config.get("device", "auto")
         fallback_on_error = funasr_config.get("fallback_on_error", True)
 
+        # 显式设备名错误属于配置错误，必须立即失败，不能静默改走 CPU。
+        if device_config != "auto" and device_config not in DeviceManager.SUPPORTED_DEVICES:
+            raise ValueError(
+                f"FUNASR-UNSUPPORTED-DEVICE: {device_config}；"
+                f"支持的 FunASR 设备: {DeviceManager.SUPPORTED_DEVICES}"
+            )
+
         # 获取可用设备列表
         available_devices = DeviceManager.detect_available_devices()
 
@@ -76,17 +83,6 @@ class DeviceManager:
 
         # 情况 2: 指定设备模式
         else:
-            # 检查设备是否被支持
-            if device_config not in DeviceManager.SUPPORTED_DEVICES:
-                logger.warning(
-                    f"不支持的设备类型: {device_config}，支持的设备: {DeviceManager.SUPPORTED_DEVICES}"
-                )
-                if fallback_on_error:
-                    logger.warning("回退到 CPU 模式")
-                    return "cpu"
-                else:
-                    raise ValueError(f"不支持的设备类型: {device_config}")
-
             # 检查设备是否可用
             if device_config not in available_devices:
                 logger.warning(f"指定的设备 {device_config} 不可用，可用设备: {available_devices}")

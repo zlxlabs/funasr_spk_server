@@ -77,6 +77,7 @@ class FunASRTranscriber:
                 "ncpu": config_obj.funasr.ncpu,
                 "device": config_obj.funasr.device,
                 "device_priority": config_obj.funasr.device_priority,
+                "fallback_on_error": config_obj.funasr.fallback_on_error,
                 "disable_update": config_obj.funasr.disable_update,
                 "disable_pbar": config_obj.funasr.disable_pbar
             },
