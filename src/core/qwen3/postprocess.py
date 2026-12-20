@@ -218,6 +218,8 @@ def merge_consecutive_same_speaker(
         span_ok = max_span_sec <= 0 or span <= max_span_sec
         if same_speaker and small_gap and span_ok:
             prev["text"] = (prev.get("text") or "") + (s.get("text") or "")
+            if prev.get("words") is not None or s.get("words") is not None:
+                prev["words"] = list(prev.get("words") or []) + list(s.get("words") or [])
             prev["end"] = max(float(prev["end"]), float(s["end"]))
             merged += 1
         else:

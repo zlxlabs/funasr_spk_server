@@ -20,21 +20,25 @@ def _chunk(text: str, start: float, end: float, index: int) -> ASRChunkItem:
 class TestMergeChunksEmptyTurns:
     """merge_asr_chunks_and_diarize — chunks 版本的无 turn 行为."""
 
-    def test_chunks_with_text_empty_turns_keeps_all_text(self, caplog):
+    def test_chunks_with_text_empty_turns_keeps_all_text(self):
         """turns 为空但 chunks 有文本: segments 非空、文本完整拼回、speaker 全 0."""
         chunks = [
             _chunk("你好世界。", 0.0, 4.0, 0),
             _chunk("今天天气不错。", 40.0, 44.0, 1),
         ]
-        with caplog.at_level(logging.WARNING):
+        from loguru import logger
+        messages = []
+        sink_id = logger.add(lambda message: messages.append(str(message)))
+        try:
             segments = merge_asr_chunks_and_diarize(chunks, [])
+        finally:
+            logger.remove(sink_id)
 
         assert segments, "turns 为空但 ASR 有文本时不得返回空段 (静默丢转写)"
         assert "".join(s.text for s in segments) == "你好世界。今天天气不错。"
         assert all(s.speaker == 0 for s in segments)
-        # 时间范围取 ASR chunk 起止
         assert [(s.start, s.end) for s in segments] == [(0.0, 4.0), (40.0, 44.0)]
-        assert any("DIARIZE-NO-TURNS" in r.message for r in caplog.records)
+        assert any("DIARIZE-NO-TURNS" in message for message in messages)
 
     def test_no_chunks_returns_empty_without_warning(self, caplog):
         """ASR 文本为空仍返回 [], 且不打 DIARIZE-NO-TURNS (文本空不算降级)."""
@@ -58,15 +62,20 @@ class TestMergeChunksEmptyTurns:
 class TestMergeAsrEmptyTurns:
     """merge_asr_and_diarize — 纯文本版本的无 turn 行为."""
 
-    def test_text_with_empty_turns_keeps_text_single_speaker(self, caplog):
+    def test_text_with_empty_turns_keeps_text_single_speaker(self):
         """turns 为空但 asr_text 非空: 单段、speaker 0、全文保留、打 WARNING."""
-        with caplog.at_level(logging.WARNING):
+        from loguru import logger
+        messages = []
+        sink_id = logger.add(lambda message: messages.append(str(message)))
+        try:
             segments = merge_asr_and_diarize("一整段识别出来的文本。", [])
+        finally:
+            logger.remove(sink_id)
 
         assert len(segments) == 1
         assert segments[0].speaker == 0
         assert segments[0].text == "一整段识别出来的文本。"
-        assert any("DIARIZE-NO-TURNS" in r.message for r in caplog.records)
+        assert any("DIARIZE-NO-TURNS" in message for message in messages)
 
     def test_empty_text_returns_empty(self):
         """asr_text 为空仍返回 [] (原行为不变)."""

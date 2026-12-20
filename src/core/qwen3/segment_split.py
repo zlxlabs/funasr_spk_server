@@ -95,34 +95,56 @@ def _silence_candidates(
 
 
 def _build_pieces(seg: Segment, cuts: List[float]) -> List[Segment]:
-    """按切点构造子段: 文本 char-ratio 归属 (标点优先), words 按词中点落窗重分."""
+    """按切点构造子段，并将每个词恰好归入一个最近的时间子段。
+
+    静音吸附或粗略 ASR 时间戳可能令首/末词中点越过段边界；这类词分别
+    吸附到首/末子段但保留原始 start/end。字符切分产生的空文本片随后并入
+    最近非空片，避免输出空片且不丢失该片已有 words。
+    """
     bounds = [seg.start] + cuts + [seg.end]
     weights = [b - a for a, b in zip(bounds, bounds[1:])]
     texts = _split_text_by_weights(seg.text, weights)
-    pieces: List[Segment] = []
     n = len(weights)
-    for i, ((a, b), t) in enumerate(zip(zip(bounds, bounds[1:]), texts)):
-        piece_words: Optional[List[dict]] = None
-        if seg.words:
-            piece_words = [
-                w
-                for w in seg.words
-                if a <= (float(w["start"]) + float(w["end"])) / 2
-                and (
-                    (float(w["start"]) + float(w["end"])) / 2 < b
-                    or (i == n - 1 and (float(w["start"]) + float(w["end"])) / 2 <= b)
-                )
-            ] or None
-        pieces.append(
-            Segment(
-                start=round(a, 3),
-                end=round(b, 3),
-                speaker=seg.speaker,
-                text=t,
-                words=piece_words,
+    piece_words: List[List[dict]] = [[] for _ in range(n)]
+    for word in seg.words or []:
+        mid = (float(word["start"]) + float(word["end"])) / 2
+        if mid < bounds[0]:
+            index = 0
+        elif mid >= bounds[-1]:
+            index = n - 1
+        else:
+            index = next(
+                i for i, (start, end) in enumerate(zip(bounds, bounds[1:]))
+                if start <= mid < end
             )
+        piece_words[index].append(word)
+
+    pieces = [
+        Segment(
+            start=round(a, 3),
+            end=round(b, 3),
+            speaker=seg.speaker,
+            text=text,
+            words=words or None,
         )
-    return pieces
+        for (a, b), text, words in zip(zip(bounds, bounds[1:]), texts, piece_words)
+    ]
+    nonempty = [i for i, piece in enumerate(pieces) if piece.text]
+    if not nonempty:
+        return pieces
+    compact: List[Segment] = []
+    for index, piece in enumerate(pieces):
+        if piece.text:
+            compact.append(piece)
+            continue
+        nearest = min(nonempty, key=lambda candidate: abs(candidate - index))
+        target = pieces[nearest]
+        if piece.words:
+            if nearest < index:
+                target.words = list(target.words or []) + piece.words
+            else:
+                target.words = piece.words + list(target.words or [])
+    return compact
 
 
 def split_long_segments(

@@ -85,6 +85,15 @@ class TestProjectResultNospk:
         srt = segments_to_srt_text(make_diarized_result().segments)
         assert "Speaker1:你好" in srt
 
+    def test_segments_to_srt_text_uses_integer_millisecond_divmod(self):
+        segments = [
+            TranscriptionSegment(start_time=1.13, end_time=1.13, text="边界", speaker=None),
+            TranscriptionSegment(start_time=59.9995, end_time=3599.9995, text="进位", speaker=None),
+        ]
+        srt = segments_to_srt_text(segments)
+        assert "00:00:01,130 --> 00:00:01,130" in srt
+        assert "00:01:00,000 --> 01:00:00,000" in srt
+
 
 # ==================== 共享纯函数: cache_hit_metadata (3 处出口去重) ====================
 

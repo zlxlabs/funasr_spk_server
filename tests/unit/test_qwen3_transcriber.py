@@ -262,6 +262,22 @@ class TestQwen3DiarizeTranscriberSrtMode:
         assert raw["engine"] == "qwen3"
 
 
+    @pytest.mark.asyncio
+    async def test_srt_zero_duration_does_not_divide_by_zero(self, transcriber, tmp_path):
+        audio = tmp_path / "empty.wav"
+        audio.write_bytes(b"\x00")
+        zero_duration = _fake_asr_result(text="", duration=0.0)
+        with patch("src.core.qwen3_transcriber.run_asr", return_value=zero_duration), \
+             patch("src.core.qwen3_transcriber.run_diarization_dispatched", return_value=[]), \
+             patch("src.core.qwen3_transcriber.build_engine", return_value=object()), \
+             patch("src.core.qwen3_transcriber.calculate_file_hash", new=AsyncMock(return_value="h")):
+            ret = await transcriber.transcribe(
+                audio_path=str(audio), task_id="t-zero", output_format="srt",
+            )
+        assert ret["content"] == ""
+        assert ret["duration"] == 0.0
+
+
 class TestProgressCallback:
     """progress_callback 兼容 sync + async, 异常被吞不影响 transcribe 完成"""
 

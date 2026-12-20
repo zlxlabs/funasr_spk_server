@@ -83,6 +83,40 @@ class TestWordLevelSplit:
                 mid = (w["start"] + w["end"]) / 2
                 assert p.start <= mid <= p.end
 
+    def test_words_outside_and_at_last_boundary_are_kept_once(self):
+        """静音吸附使词中点越出首/末边界时，词挂最近子段且时间不改。"""
+        words = [
+            {"text": "首外", "start": -1.0, "end": 0.0},
+            {"text": "首内", "start": 0.5, "end": 1.0},
+            {"text": "尾边", "start": 39.0, "end": 40.0},
+            {"text": "尾外", "start": 40.0, "end": 41.0},
+        ]
+        seg = Segment(start=0.0, end=40.0, speaker=0, text="甲乙", words=words)
+        out, _ = split_long_segments(
+            [seg], speech_regions=[], audio_duration=40.0, max_dur=20.0, min_dur=1.5,
+        )
+        assigned = [w for piece in out for w in (piece.words or [])]
+        assert [w["text"] for w in assigned] == [w["text"] for w in words]
+        assert assigned == words
+        assert [w["text"] for w in out[0].words or []] == ["首外", "首内"]
+        assert [w["text"] for w in out[-1].words or []] == ["尾边", "尾外"]
+
+    def test_empty_text_piece_is_removed_without_losing_its_words(self):
+        """字符归属产生空片时，空片 words 并入最近非空片且不重复。"""
+        words = [
+            {"text": "甲", "start": 0.0, "end": 1.0},
+            {"text": "乙", "start": 19.0, "end": 20.0},
+            {"text": "丙", "start": 39.0, "end": 40.0},
+        ]
+        seg = Segment(start=0.0, end=40.0, speaker=0, text="甲丙", words=words)
+        out, _ = split_long_segments(
+            [seg], speech_regions=[], audio_duration=40.0, max_dur=13.0, min_dur=1.5,
+        )
+        assert all(piece.text for piece in out)
+        assigned = [w for piece in out for w in (piece.words or [])]
+        assert [w["text"] for w in assigned] == ["甲", "乙", "丙"]
+        assert len(assigned) == len({id(w) for w in assigned})
+
 
 class TestSilenceFallbackSplit:
     def test_long_segment_without_words_splits_at_silence_mid(self):
