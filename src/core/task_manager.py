@@ -736,6 +736,8 @@ class TaskManager:
             fresh_projected = False  # fresh 出口是否做了投影 (funasr 照算路径)
             has_words = None         # JSON 出口词级时间戳是否实际挂上 (驱动 metadata delivered)
             word_align_error_msg = None  # word_align 失败原因 (回显 metadata.word_align_error)
+            word_align_partial = None  # 部分窗口失败时禁止写入 +wa 缓存
+            word_align_failed_windows = None
             if task.output_format == "srt":
                 # SRT格式结果
                 # 创建转录结果对象用于缓存
@@ -780,6 +782,21 @@ class TaskManager:
                 # 决策 B (codex #5): 请求 word_align 但 segments 实际无词 (CUDA+CPU 都失败) →
                 # 写入降 +wa tag, 不毒化该文件 +wa 缓存. has_words 也驱动 metadata delivered.
                 has_words = any(getattr(s, "words", None) for s in transcription_result.segments)
+                word_align_stats = (
+                    raw_result.get("word_align") or {}
+                    if isinstance(raw_result, dict) else {}
+                )
+                word_align_partial = (
+                    bool(word_align_stats.get("partial"))
+                    if "partial" in word_align_stats else None
+                )
+                word_align_failed_windows = (
+                    int(word_align_stats.get("failed_windows") or 0)
+                    if "failed_windows" in word_align_stats else None
+                )
+                # 部分对齐交付的词不完整，不能冒充完整 +wa 结果进入缓存。
+                if word_align_partial:
+                    has_words = False
                 if cache_allowed:
                     from src.core.database import cache_save_engine_for
                     save_tag = cache_save_engine_for(task, has_words)
@@ -822,6 +839,10 @@ class TaskManager:
                 projected=fresh_projected,
                 has_words=(has_words if task.output_format != "srt" else None),
                 word_align_error=(word_align_error_msg if task.output_format != "srt" else None),
+                word_align_partial=(word_align_partial if task.output_format != "srt" else None),
+                word_align_failed_windows=(
+                    word_align_failed_windows if task.output_format != "srt" else None
+                ),
             )
 
             if self._keep_terminal_task(task, "转写成功"):
