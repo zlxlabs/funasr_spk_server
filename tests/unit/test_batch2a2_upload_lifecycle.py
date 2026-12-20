@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from src.api.websocket_handler import WebSocketHandler
+from src.core.task_manager import TaskManager
 from src.models.schemas import TaskStatus, TranscriptionTask
 
 
@@ -31,6 +32,58 @@ def upload_request(content: bytes = b"audio"):
         "file_hash": hashlib.md5(content).hexdigest(),
         "force_refresh": True,
     }
+
+
+@pytest.fixture
+def real_task_manager(monkeypatch):
+    """用真实任务存储确认校验失败不会留下 PENDING 任务。"""
+    import src.core.task_manager as task_manager_module
+
+    manager = TaskManager()
+    monkeypatch.setattr(task_manager_module, "task_manager", manager)
+    yield manager
+    manager.executor.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("file_data", "error"),
+    [
+        ("not-base64", "upload_data_error"),
+        (base64.b64encode(b"x").decode(), "size_mismatch"),
+        (base64.b64encode(b"other").decode(), "hash_mismatch"),
+    ],
+)
+async def test_upload_data_validation_failure_leaves_no_pending_task(
+    websocket, real_task_manager, file_data, error
+):
+    handler = WebSocketHandler()
+    await handler._handle_upload_request(websocket, "conn-validate", upload_request())
+    task_id = messages(websocket)[-1]["data"]["task_id"]
+
+    await handler._handle_upload_data(
+        websocket, "conn-validate", {"task_id": task_id, "file_data": file_data}
+    )
+
+    assert real_task_manager.tasks == {}
+    assert messages(websocket)[-1]["data"]["error"] == error
+
+
+@pytest.mark.asyncio
+async def test_single_upload_rejects_wrong_engine_before_ticket(websocket, real_task_manager):
+    from src.core.config import config
+
+    wrong_engine = "qwen3" if config.transcription.default_engine != "qwen3" else "funasr"
+    request = upload_request()
+    request["engine"] = wrong_engine
+    handler = WebSocketHandler()
+
+    await handler._handle_upload_request(websocket, "conn-engine", request)
+
+    assert messages(websocket)[-1]["type"] == "error"
+    assert messages(websocket)[-1]["data"]["error"] == "upload_error"
+    assert handler.pending_uploads == {}
+    assert real_task_manager.tasks == {}
 
 
 @pytest.mark.asyncio

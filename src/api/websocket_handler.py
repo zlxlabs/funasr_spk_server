@@ -314,10 +314,12 @@ class WebSocketHandler:
             upload_mode = data.get("upload_mode", "single")
             engine_error = self._upload_engine_error(request)
 
+            # 显式 engine 不匹配必须在单文件 upload_request 阶段拒绝，不发票据。
+            if engine_error:
+                await self._send_error(websocket, "upload_error", engine_error)
+                return
+
             if upload_mode == "chunked":
-                if engine_error:
-                    await self._send_error(websocket, "upload_error", engine_error)
-                    return
                 # 处理分片上传请求
                 await self._handle_chunked_upload_request(
                     websocket, connection_id, data, request=request
@@ -342,7 +344,7 @@ class WebSocketHandler:
                 cached_result = await db_manager.get_cached_result(
                     request.file_hash, output_format, engine=_ce, options=options,
                 )
-                if cached_result and not engine_error:
+                if cached_result:
                     cache_task_id = str(uuid.uuid4())
                     logger.info(f"使用缓存结果（upload_request阶段）: {cache_task_id}")
 
@@ -446,33 +448,31 @@ class WebSocketHandler:
                 return
             if not self.pending_uploads.get(connection_id):
                 self.pending_uploads.pop(connection_id, None)
-            task = await task_manager.create_task(ticket["request"], task_id=task_id)
-            self.task_connections.setdefault(task_id, set()).add(connection_id)
 
-            # 处理文件数据
+            # 所有输入校验和落盘必须先完成，失败时 TaskManager.tasks 仍无该 task_id。
+            request = ticket["request"]
             file_data_base64 = data.get("file_data")
             if not file_data_base64:
                 await self._send_error(websocket, "missing_file_data", "缺少文件数据")
                 return
-            
-            # 解码base64数据
-            file_data = base64.b64decode(file_data_base64)
-            
-            # 验证文件大小
-            if len(file_data) != task.file_size:
-                await self._send_error(websocket, "size_mismatch", 
-                                     f"文件大小不匹配: 期望{task.file_size}, 实际{len(file_data)}")
+
+            file_data = base64.b64decode(file_data_base64, validate=True)
+            if len(file_data) != request.file_size:
+                await self._send_error(websocket, "size_mismatch",
+                                       f"文件大小不匹配: 期望{request.file_size}, 实际{len(file_data)}")
                 return
-            
-            # 验证文件哈希
+
             actual_hash = hashlib.md5(file_data).hexdigest()
-            if actual_hash != task.file_hash:
+            if actual_hash != request.file_hash:
                 await self._send_error(websocket, "hash_mismatch", "文件哈希不匹配")
                 return
-            
-            # 保存文件
+
             from src.utils.file_utils import save_uploaded_file
-            file_path, _ = await save_uploaded_file(file_data, task.file_name)
+            file_path, _ = await save_uploaded_file(file_data, request.file_name)
+
+            # 校验和落盘完成后才创建真实任务。
+            task = await task_manager.create_task(request, task_id=task_id)
+            self.task_connections.setdefault(task_id, set()).add(connection_id)
 
             # 提交任务到队列，获取排队信息
             from src.core.task_manager import QueueFullError

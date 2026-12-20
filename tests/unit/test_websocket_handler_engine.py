@@ -58,8 +58,12 @@ class TestChunkedUploadSessionCapturesEngine:
 
 class TestSingleUploadCacheLookupPassesEngine:
     @pytest.mark.asyncio
-    async def test_cache_lookup_includes_engine_from_request(self, handler: WebSocketHandler, fake_websocket):
+    async def test_cache_lookup_includes_engine_from_request(
+        self, handler: WebSocketHandler, fake_websocket, monkeypatch
+    ):
         """单文件上传：早期 cache 短路时必须用 task.engine 查"""
+        from src.core.config import config
+        monkeypatch.setattr(config.transcription, "default_engine", "qwen3")
         data = {
             "file_name": "x.wav",
             "file_size": 100,
