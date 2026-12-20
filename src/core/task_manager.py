@@ -64,7 +64,7 @@ class ErrorKind(str, Enum):
     QUEUE_FULL = "queue_full"
     TIMEOUT = "timeout"
     NON_RETRYABLE_INPUT = "non_retryable_input"  # 音频太短/格式/文件不存在/太大/认证 — 不重试
-    MODEL_ERROR = "model_error"                   # VAD/index/dimension — 可重试 + 重置模型
+    MODEL_ERROR = "model_error"                   # VAD/index/dimension — 可重试
     ENGINE_ERROR = "engine_error"                 # 其它转录异常 — 可重试
 
     @property
@@ -75,7 +75,7 @@ class ErrorKind(str, Enum):
 
     @property
     def is_model(self) -> bool:
-        """模型相关错误: 触发 _try_reset_model(仅 funasr, 见 _process_task)。"""
+        """模型相关错误：由统一重试路径恢复，不触发模型重建。"""
         return self is ErrorKind.MODEL_ERROR
 
 
@@ -100,7 +100,7 @@ _NON_RETRYABLE_MARKERS = (
     "音频时长过短", "文件不存在", "不支持的文件格式", "文件太大", "认证失败", "terms 编码无效",
 )
 
-# 模型相关错误: 可重试 + 触发模型重置(沿用原 _is_model_error 正则)
+# 模型相关错误: 可重试（沿用原 _is_model_error 正则）
 _MODEL_ERROR_RE = re.compile(
     r"VAD algorithm|index .* out of bounds|list index out of range|window size|dimension",
     re.IGNORECASE,
@@ -290,17 +290,18 @@ class TaskManager:
                 self.task_queue.put_nowait(task_id)
                 logger.info(f"任务已加入队列: {task_id}")
 
-                # 返回排队信息
+                # 返回排队信息：processing_tasks 不在 asyncio.Queue 中，必须纳入快照。
                 queue_info = None
                 if config.transcription.queue_status_enabled:
-                    # 排队位置 + 预估等待（用实际处理时长 EMA，非硬编码 2 分钟）
-                    position = queue_size + 1
-                    estimated_wait = self._estimate_wait_seconds(position)
-
+                    # 只有队列为空且仍有空闲有效 worker，才可直接视为开始处理。
+                    active_before_submit = self.processing_tasks + queue_size
+                    position = active_before_submit + 1
+                    effective_concurrency = self._effective_concurrency()
+                    queued = queue_size > 0 or self.processing_tasks >= effective_concurrency
                     queue_info = {
-                        "queued": position > config.transcription.max_concurrent_tasks,
+                        "queued": queued,
                         "position": position,
-                        "estimated_wait": estimated_wait,  # 单位: 秒
+                        "estimated_wait": self._estimate_wait_seconds(position),
                     }
 
                 return queue_info
@@ -914,12 +915,8 @@ class TaskManager:
                     f"(kind={kind.value}) — 当前 worker 内原地重跑, 不回灌有界队列"
                 )
 
-                # 模型相关错误尝试重置模型状态。codex #13: 仅 funasr 任务才 reset funasr —
-                # 多引擎下 qwen3 错误判 MODEL_ERROR 不该去 reset 无关引擎(白重启)。
-                if kind.is_model and task.engine == "funasr":
-                    await self._try_reset_model()
-                    # 添加短暂延迟，让模型有时间恢复
-                    await asyncio.sleep(2)
+                # 可重试错误在当前 worker 内原地重跑，不再尝试绕锁重建模型。
+                # 失败分类、日志、状态回写仍由下面的统一分支负责。
 
                 # 原地重跑: 交回 _worker 的重试循环, 不再 put 回有界队列
                 # (worker 就是该队列的消费者, 队列满时 put 会永久阻塞 → 全体 worker 死锁)
@@ -1025,36 +1022,6 @@ class TaskManager:
             notification_task.add_done_callback(_background_notification_tasks.discard)
         except Exception as e:
             logger.error(f"发送企微通知失败: {e}")
-    
-    async def _try_reset_model(self):
-        """尝试重置模型状态"""
-        try:
-            logger.warning("检测到模型错误，尝试重置模型状态...")
-            from src.core.funasr_transcriber import get_transcriber
-            transcriber = get_transcriber()
-            
-            # 如果模型已初始化，尝试重新初始化
-            if transcriber.is_initialized:
-                # 清理现有模型
-                if hasattr(transcriber, 'model') and transcriber.model:
-                    try:
-                        # 尝试清理模型资源
-                        del transcriber.model
-                        transcriber.model = None
-                    except:
-                        pass
-                
-                # 重置初始化标志
-                transcriber.is_initialized = False
-                
-                # 重新初始化模型
-                await transcriber.initialize()
-                logger.info("模型状态重置成功")
-            else:
-                logger.info("模型未初始化，跳过重置")
-                
-        except Exception as e:
-            logger.error(f"重置模型失败: {e}")
     
     # ===== 可观测性 (P1) 计数器 + 指标快照 =====
 
