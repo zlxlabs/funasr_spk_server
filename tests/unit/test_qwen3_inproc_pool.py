@@ -652,9 +652,8 @@ class TestMlxEndToEndChain:
             file_size=1, file_hash=result.file_hash, engine="qwen3",
             options=TranscribeOptions(), output_format="json",
         )
-        cache_engine, allow_cross = cache_params_for(task)
+        cache_engine = cache_params_for(task)
         assert re.fullmatch(r"qwen3\+run:mlx-[0-9a-f]{12}", cache_engine), cache_engine
-        assert allow_cross is False
 
         monkeypatch.setenv("FUNASR_DATA_DIR", str(tmp_path / "data"))
         db = DatabaseManager(db_path=str(tmp_path / "e2e.db"))
@@ -662,15 +661,14 @@ class TestMlxEndToEndChain:
         await db.save_result(result, raw_result=raw, engine=cache_engine)
 
         hit = await db.get_cached_result(
-            result.file_hash, "json", engine=cache_params_for(task)[0],
-            allow_cross_engine=allow_cross, options=TranscribeOptions(),
+            result.file_hash, "json", engine=cache_params_for(task),
+            options=TranscribeOptions(),
         )
         assert hit is not None, "+run:mlx 配方精确命中"
         assert hit.file_hash == result.file_hash
 
         bare = await db.get_cached_result(
             result.file_hash, "json", engine="qwen3",
-            allow_cross_engine=config.transcription.cache_cross_engine,
             options=TranscribeOptions(),
         )
         assert bare is None, "裸 qwen3 不得跨配方命中 MLX 行"

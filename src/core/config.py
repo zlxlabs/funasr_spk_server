@@ -233,13 +233,6 @@ class TranscriptionConfig(BaseModel):
     # 可通过 FUNASR_DEFAULT_ENGINE 环境变量覆盖。
     default_engine: str = "funasr"
 
-    # PR2: 跨引擎缓存共享开关(默认 True)
-    # True: get_cached_result 先按 (file_hash, engine) 精确查, miss 后回退按 file_hash 查任意 engine 最新行
-    # False: strict 模式, 仅按 (file_hash, engine) 查
-    # 跨引擎 SRT 命中时从 TranscriptionResult.segments 重建(避开 raw_result 引擎特定结构)
-    # 可通过 FUNASR_CACHE_CROSS_ENGINE 环境变量覆盖
-    cache_cross_engine: bool = True
-
     # PR3: Qwen3 引擎的 worker pool 大小(独立于 max_concurrent_tasks)
     # FunASR pool 用 max_concurrent_tasks(物理最优 2), Qwen3 pool 用 qwen3_pool_size(PoC v5 sweet spot 3)
     # 两者独立, 切引擎不需要改 env
@@ -560,7 +553,6 @@ class Config(BaseModel):
         cls._override_if_set(config_data["transcription"], "max_concurrent_tasks", "FUNASR_MAX_CONCURRENT_TASKS", int)
         cls._override_if_set(config_data["transcription"], "transcription_speed_ratio", "FUNASR_TRANSCRIPTION_SPEED_RATIO", int)
         cls._override_if_set(config_data["transcription"], "default_engine", "FUNASR_DEFAULT_ENGINE")
-        cls._override_if_set(config_data["transcription"], "cache_cross_engine", "FUNASR_CACHE_CROSS_ENGINE", cls._parse_bool)
         cls._override_if_set(config_data["transcription"], "qwen3_pool_size", "FUNASR_QWEN3_POOL_SIZE", int)
         # 高负载队列健壮性 env override（2026-06-16 止血）
         cls._override_if_set(config_data["transcription"], "max_queue_size", "FUNASR_MAX_QUEUE_SIZE", int)

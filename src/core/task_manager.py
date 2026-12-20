@@ -354,10 +354,10 @@ class TaskManager:
         if not cache_allowed_for(task.options):
             return False
         from src.core.database import cache_params_for
-        cache_engine, allow_cross = cache_params_for(task)
+        cache_engine = cache_params_for(task)
         cached_result = await db_manager.get_cached_result(
             task.file_hash, task.output_format,
-            engine=cache_engine, allow_cross_engine=allow_cross, options=task.options,
+            engine=cache_engine, options=task.options,
         )
         if self._keep_terminal_task(task, "缓存查询完成"):
             return True
@@ -756,7 +756,7 @@ class TaskManager:
 
                 if cache_allowed:
                     from src.core.database import cache_params_for
-                    cache_engine_tag = cache_params_for(task)[0]
+                    cache_engine_tag = cache_params_for(task)
                     await db_manager.save_result(transcription_result, result["raw_result"], engine=cache_engine_tag)
 
                 # fresh 结果出口投影 (D3 双出口之二): funasr 照算带 speaker,

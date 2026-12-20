@@ -364,12 +364,11 @@ class TestSmokeCacheHit:
             await mgr.submit_task("ts-cross-2", str(audio2))
             await _wait_for_task(mgr, "ts-cross-2")
 
-        assert call_counter["qwen3"] == 0, \
-            f"跨引擎缓存命中, qwen3 不应被调用, 实际 {call_counter['qwen3']} 次"
+        assert call_counter["qwen3"] == 1, \
+            f"切换引擎后不得命中旧缓存, qwen3 应被调用 1 次, 实际 {call_counter['qwen3']} 次"
         task2 = mgr.get_task("ts-cross-2")
         assert task2.status == TaskStatus.COMPLETED
-        # 跨引擎命中返回的 segments 来自 funasr 缓存
-        assert task2.result.segments[0].text == "funasr 缓存"
+        assert task2.result.segments[0].text == "qwen3 不应被调"
 
 
 class TestSmokeEngineMismatchReject:
