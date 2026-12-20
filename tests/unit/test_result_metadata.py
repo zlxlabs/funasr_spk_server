@@ -363,8 +363,7 @@ class TestProjectedServeCounter:
         stats0 = await db.get_cache_stats()
         assert stats0.get("projected_serves") == 0
         await db.get_cached_result(
-            "h-cnt", engine="qwen3+nospk", allow_cross_engine=False,
-            options=TranscribeOptions(diarize=False),
+            "h-cnt", engine="qwen3+nospk", options=TranscribeOptions(diarize=False),
         )
         stats1 = await db.get_cache_stats()
         assert stats1.get("projected_serves") == 1

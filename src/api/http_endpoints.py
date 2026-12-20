@@ -96,9 +96,8 @@ def render_prometheus(
     # ---- 缓存 (探到才出) ----
     if cache_stats:
         for key, help_text in (
-            ("total_cached", "缓存总行数"),
-            ("hits", "缓存命中数"),
-            ("misses", "缓存未命中数"),
+            ("total_count", "缓存总行数"),
+            ("today_count", "今日新增缓存行数"),
             ("projected_serves", "diarize 投影命中数"),
         ):
             if key in cache_stats:
@@ -379,7 +378,7 @@ function render(health, metricsText, metricsErr) {
       + '</table>';
     const eng = (labeled['funasr_engine_info'] || []).map(([l]) => (l.match(/engine="([^"]*)"/) || [])[1]).join(',');
     let cacheRows = '';
-    ['cache_total_cached','cache_hits','cache_misses','cache_projected_serves','vram_free_mib','uptime_seconds'].forEach(n => {
+    ['cache_total_count','cache_today_count','cache_projected_serves','vram_free_mib','uptime_seconds'].forEach(n => {
       if (flat['funasr_' + n] !== undefined) cacheRows += row(n.replace('cache_',''), flat['funasr_' + n]);
     });
     html += '<h2>引擎 / 缓存</h2><table>' + row('引擎', eng || '—') + cacheRows + '</table>';

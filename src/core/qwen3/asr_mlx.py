@@ -564,19 +564,22 @@ def _is_cjk_char(ch: str) -> bool:
     """CJK 统一表意文字 (含扩展 A/兼容区) — 拼接空格规则用."""
     code = ord(ch)
     return (
-        0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF or 0xF900 <= code <= 0xFAFF
+        0x4E00 <= code <= 0x9FFF
+        or 0x3400 <= code <= 0x4DBF
+        or 0xF900 <= code <= 0xFAFF
+        or 0x3040 <= code <= 0x30FF
+        or 0x31F0 <= code <= 0x31FF
     )
 
 
 def _needs_join_space(a: str, b: str) -> bool:
-    """块间拼接: 两侧均词字符且任一侧非 CJK → 补空格; CJK 相接无空格."""
+    """块间拼接：仅在两侧都是可拼接字符时补空格；中日韩字符相接不补。"""
     if not a or not b:
         return False
-    a_cjk, b_cjk = _is_cjk_char(a), _is_cjk_char(b)
-    if a_cjk and b_cjk:
+    if not (_is_cjk_char(a) or a.isalnum()) or not (_is_cjk_char(b) or b.isalnum()):
         return False
-    if not (a_cjk or b_cjk):
-        return a.isalnum() and b.isalnum()
+    if _is_cjk_char(a) and _is_cjk_char(b):
+        return False
     return True
 
 

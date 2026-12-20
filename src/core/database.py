@@ -211,13 +211,8 @@ def cache_lookup_params(
     output_format: str = "json",
     run_recipe: Optional[str] = None,
 ):
-    """返回 (cache_engine, allow_cross_engine) 给 get_cached_result.
-
-    带折维 tag (+wa / +nospk / +run:) 时强制 strict (allow_cross_engine=False):
-    否则跨引擎按 file_hash 回退可能命中形态不符的行 (无词 / 带 speaker / 非本
-    运行配方), 把请求降级成错误形态结果 (T-D #7; +run: 配方隔离 Card A1).
-    """
-    cache_engine = compute_cache_engine(
+    """返回精确缓存标签给 get_cached_result。"""
+    return compute_cache_engine(
         engine,
         word_align_enabled=word_align_enabled,
         language=language,
@@ -226,25 +221,13 @@ def cache_lookup_params(
         output_format=output_format,
         run_recipe=run_recipe,
     )
-    allow_cross = False if cache_engine != engine else None
-    return cache_engine, allow_cross
 
 
-def cache_params(engine: str, options, output_format: str = "json") -> tuple:
-    """(cache_engine_tag, allow_cross_engine) — 查询与写入共用的统一入口 (D4 收拢).
+def cache_params(engine: str, options, output_format: str = "json") -> str:
+    """返回查询与写入共用的精确缓存标签。
 
-    决策 1A (2026-06-16): word_align 改读 per-request options.word_align (已在
-    create_task / 分片 session 由 resolve_word_align 解析成 effective bool), 不再读
-    全局 config. language / diarize 同样从 options 读. 写入只用第一个元素 (tag), 查询两个都用.
-
-    output_format 透传给 compute_cache_engine 做 2A 的 SRT 降 +wa.
-    Card A1 配方维: qwen3 自动按当前有效配置折 +run:<recipe> (默认 GGUF 路径
-    保持裸 qwen3; 显式 diarize backend 覆盖 → 非默认配方), 见 _qwen3_effective_run_recipe.
-
-    Args:
-        engine: ASR 引擎名 (task.engine 或 session 回退 default_engine 后的值).
-        options: TranscribeOptions (language / diarize / word_align).
-        output_format: json / srt (SRT 时 +wa 折维降级, 决策 2A).
+    word_align、language、diarize 和 output_format 均从本次请求的 options 读取，
+    保证缓存严格按 (file_hash, engine_tag) 隔离。
     """
     run_recipe = _qwen3_effective_run_recipe(options) if engine == "qwen3" else None
     return cache_lookup_params(
@@ -258,8 +241,8 @@ def cache_params(engine: str, options, output_format: str = "json") -> tuple:
     )
 
 
-def cache_params_for(task) -> tuple:
-    """cache_params 的 TranscriptionTask 便捷入口 — 消灭各处手写折维参数."""
+def cache_params_for(task) -> str:
+    """cache_params 的 TranscriptionTask 便捷入口。"""
     return cache_params(task.engine, task.options, task.output_format)
 
 
@@ -296,10 +279,10 @@ def cache_save_engine_for(task, has_words: bool) -> str:
 
     其它折维 (+nospk 等) 不受影响. 非 +wa 请求原样.
     """
-    tag = cache_params_for(task)[0]
+    tag = cache_params_for(task)
     if not has_words and "+wa:" in tag:
         demoted = task.options.model_copy(update={"word_align": False})
-        tag = cache_params(task.engine, demoted, task.output_format)[0]
+        tag = cache_params(task.engine, demoted, task.output_format)
     return tag
 
 
@@ -447,7 +430,6 @@ class DatabaseManager:
         file_hash: str,
         output_format: str = "json",
         engine: str = DEFAULT_ENGINE,
-        allow_cross_engine: Optional[bool] = None,
         options=None,
     ) -> Optional[TranscriptionResult]:
         """
@@ -456,10 +438,7 @@ class DatabaseManager:
         Args:
             file_hash: 文件 MD5
             output_format: 返回格式(json / srt), 影响返回结构
-            engine: 折维后的缓存 tag (cache_params_for 输出, 可能带 +wa/+nospk 后缀)
-            allow_cross_engine: 跨引擎共享开关. None → 走 config.transcription.cache_cross_engine
-                True: 精确 engine miss 后回退按 file_hash 查任意 engine 最新行
-                False: strict, 仅按 (file_hash, engine) 查
+            engine: 精确缓存标签 (cache_params_for 输出, 可能带 +wa/+nospk 后缀)
             options: per-request TranscribeOptions. diarize=False 时本出口做 nospk
                 投影 (D3 双出口之一): exact +nospk tag miss → 回退同引擎同 wa-tag
                 diarized 行现场投影 (标 projected, **不回写**, E1+T2); funasr 免折维
@@ -471,11 +450,6 @@ class DatabaseManager:
             return None
 
         nospk = options is not None and options.diarize is False
-        effective_cross = (
-            config.transcription.cache_cross_engine
-            if allow_cross_engine is None
-            else allow_cross_engine
-        )
 
         try:
             async with aiosqlite.connect(self.db_path) as db:
@@ -504,31 +478,10 @@ class DatabaseManager:
                             f"diarized_tag={diarized_tag} (现场投影, 不回写)"
                         )
 
-                # 2) miss 时按 file_hash 回退到任意 engine 最新一行(若开启跨引擎共享)
-                #    决策 C (codex #4): 只回退到"裸 engine"行 (engine NOT LIKE '%+%'),
-                #    排除 +wa / +nospk 折维行. 否则 base 请求 (无 tag, allow_cross=None
-                #    跟随 config) 可能跨引擎命中 +wa 行 → 没要词却返回带词 (反向污染).
-                #    折维形态的 strict 隔离由此双向对称.
-                if row is None and effective_cross:
-                    cursor = await db.execute(
-                        "SELECT result, raw_result, file_name, duration, engine "
-                        "FROM transcription_cache WHERE file_hash = ? "
-                        "AND engine NOT LIKE '%+%' "
-                        "ORDER BY created_at DESC LIMIT 1",
-                        (file_hash,),
-                    )
-                    row = await cursor.fetchone()
-
                 if row is None:
                     return None
 
                 result_json, raw_result_json, file_name, duration, cached_engine = row
-                cross_hit = cached_engine != engine
-                if cross_hit:
-                    logger.info(
-                        f"跨引擎缓存命中: file_hash={file_hash} "
-                        f"cached_engine={cached_engine} requested_engine={engine}"
-                    )
 
                 # 更新 accessed_at(用 cached_engine 定位实际那行)
                 await db.execute(
@@ -562,8 +515,7 @@ class DatabaseManager:
                         if was_projected:
                             self.projected_serves += 1
                     # serve 层通道 (与 projected 同形, get 不 pop; 不入库):
-                    # segment_merge_applied 让 cache_hit_metadata 按事实回显 cap 键,
-                    # 不跟请求 engine 推断 (跨引擎回退时请求 engine ≠ 行 engine).
+                    # segment_merge_applied 让 cache_hit_metadata 按事实回显 cap 键。
                     channel = {}
                     if nospk:
                         channel["projected"] = was_projected
@@ -591,12 +543,10 @@ class DatabaseManager:
                             "duration": duration,
                             "projected": was_projected,
                         }
-                    # SRT 重建分流按 raw 结构而非引擎名 (T-B):
-                    # - 同引擎 + raw 是 funasr 私有 sentence_info 结构 → 原 raw 重建路径
-                    # - 其余 (跨引擎 / 无 raw / qwen3 raw 无 sentence_info) → schema 中立
-                    #   segments 路径. 旧逻辑对 qwen3 行误走 raw 路径, 命中返回空 content.
+                    # SRT 重建分流按 raw 结构而非引擎名 (T-B)：
+                    # raw 含 sentence_info 时走 FunASR 原始重建，否则用 schema 中立 segments。
                     srt_content = None
-                    if not cross_hit and raw_result_json:
+                    if raw_result_json:
                         raw_result = json.loads(raw_result_json)
                         raw_data = (
                             raw_result[0]
@@ -734,15 +684,9 @@ class DatabaseManager:
                 )
                 today_count = (await cursor.fetchone())[0]
 
-                cursor = await db.execute(
-                    "SELECT SUM(LENGTH(result)) FROM transcription_cache"
-                )
-                cache_size = (await cursor.fetchone())[0] or 0
-
                 return {
                     "total_count": total_count,
                     "today_count": today_count,
-                    "cache_size_mb": round(cache_size / 1024 / 1024, 2),
                     "projected_serves": self.projected_serves,
                 }
         except Exception as e:
@@ -750,20 +694,14 @@ class DatabaseManager:
             return {
                 "total_count": 0,
                 "today_count": 0,
-                "cache_size_mb": 0,
                 "projected_serves": self.projected_serves,
             }
 
     def _segments_to_srt(self, segments) -> str:
         """从 TranscriptionResult.segments 重建 SRT 字符串(引擎中立).
 
-        用于跨引擎缓存命中: funasr 缓存被 qwen3 请求(或反之)时, raw_result 是另一引擎的
-        私有结构(funasr 是 sentence_info, qwen3 是 asr_text/turns), 无法直接转 SRT.
-        本函数走 schema 中立的 TranscriptionResult.segments 重建, 字节级与 FunASR
-        _generate_srt_from_raw_result 输出对齐(Speaker{N}:文本 无空格).
-
-        speaker=None (diarize=false 的 nospk 行, D8): 该段无说话人区分,
-        渲染纯文本行 (无 "SpeakerN:" 前缀).
+        该路径不依赖 raw_result 的引擎私有结构，适用于缓存行的 schema 中立渲染。
+        speaker=None (diarize=false 的 nospk 行) 渲染纯文本行。
 
         实现委托给 result_projection.segments_to_srt_text (渲染点收拢).
         """

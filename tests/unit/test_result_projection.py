@@ -180,8 +180,7 @@ class TestCachedProjection:
         """exact qwen3+nospk 行命中 → 原样返回 (真算的 nospk), projected=False"""
         nospk_result = project_result_nospk(make_diarized_result("h1"))
         await db.save_result(nospk_result, raw_result=None, engine="qwen3+nospk")
-        cached = await db.get_cached_result("h1", engine="qwen3+nospk",
-                                            allow_cross_engine=False, options=NOSPK)
+        cached = await db.get_cached_result("h1", engine="qwen3+nospk", options=NOSPK)
         assert cached is not None
         assert cached.speakers == []
         assert (cached.metadata or {}).get("projected") is False
@@ -190,8 +189,7 @@ class TestCachedProjection:
     async def test_nospk_miss_falls_back_to_diarized_row_projected(self, db):
         """E1: exact +nospk miss → 同引擎 diarized 行现场投影, 标 projected:true"""
         await db.save_result(make_diarized_result("h2"), raw_result=None, engine="qwen3")
-        cached = await db.get_cached_result("h2", engine="qwen3+nospk",
-                                            allow_cross_engine=False, options=NOSPK)
+        cached = await db.get_cached_result("h2", engine="qwen3+nospk", options=NOSPK)
         assert cached is not None
         assert all(s.speaker is None for s in cached.segments)
         assert cached.speakers == []
@@ -201,8 +199,7 @@ class TestCachedProjection:
     async def test_projection_does_not_write_back(self, db):
         """T2: 不回写 — 投影 serve 后缓存里仍只有 diarized 行"""
         await db.save_result(make_diarized_result("h3"), raw_result=None, engine="qwen3")
-        await db.get_cached_result("h3", engine="qwen3+nospk",
-                                   allow_cross_engine=False, options=NOSPK)
+        await db.get_cached_result("h3", engine="qwen3+nospk", options=NOSPK)
         async with aiosqlite.connect(db.db_path) as conn:
             cursor = await conn.execute(
                 "SELECT engine FROM transcription_cache WHERE file_hash = ?", ("h3",)
@@ -215,20 +212,17 @@ class TestCachedProjection:
         """带 wa tag 的 nospk: 回退显式只查同引擎同 wa-tag 行 (T-D #7)"""
         await db.save_result(make_diarized_result("h4"), raw_result=None, engine="qwen3+wa:eng")
         # 同 wa-tag → 命中投影
-        hit = await db.get_cached_result("h4", engine="qwen3+wa:eng+nospk",
-                                         allow_cross_engine=False, options=NOSPK)
+        hit = await db.get_cached_result("h4", engine="qwen3+wa:eng+nospk", options=NOSPK)
         assert hit is not None and hit.metadata.get("projected") is True
         # 不同 wa-tag (plain qwen3 行不存在) → miss
-        miss = await db.get_cached_result("h4", engine="qwen3+nospk",
-                                          allow_cross_engine=False, options=NOSPK)
+        miss = await db.get_cached_result("h4", engine="qwen3+nospk", options=NOSPK)
         assert miss is None
 
     @pytest.mark.asyncio
     async def test_nospk_fallback_never_crosses_engine(self, db):
         """qwen3+nospk 回退禁 cross-engine: 只有 funasr 行时必须 miss"""
         await db.save_result(make_diarized_result("h5"), raw_result=None, engine="funasr")
-        miss = await db.get_cached_result("h5", engine="qwen3+nospk",
-                                          allow_cross_engine=False, options=NOSPK)
+        miss = await db.get_cached_result("h5", engine="qwen3+nospk", options=NOSPK)
         assert miss is None
 
     @pytest.mark.asyncio
@@ -266,8 +260,7 @@ class TestCachedProjection:
     async def test_srt_nospk_fallback_projection(self, db):
         """SRT + qwen3+nospk miss → diarized 行投影重渲染无前缀"""
         await db.save_result(make_diarized_result("h9"), raw_result=None, engine="qwen3")
-        cached = await db.get_cached_result("h9", output_format="srt", engine="qwen3+nospk",
-                                            allow_cross_engine=False, options=NOSPK)
+        cached = await db.get_cached_result("h9", output_format="srt", engine="qwen3+nospk", options=NOSPK)
         assert cached is not None
         assert "Speaker" not in cached["content"]
         assert cached.get("projected") is True
@@ -282,8 +275,7 @@ class TestCachedProjection:
                 ("h10", "x.wav", "{broken", "qwen3"),
             )
             await conn.commit()
-        miss = await db.get_cached_result("h10", engine="qwen3+nospk",
-                                          allow_cross_engine=False, options=NOSPK)
+        miss = await db.get_cached_result("h10", engine="qwen3+nospk", options=NOSPK)
         assert miss is None
 
     @pytest.mark.asyncio
@@ -346,60 +338,17 @@ class TestCachedProjection:
         assert cached.speakers == []
 
     @pytest.mark.asyncio
-    async def test_cross_engine_hit_funasr_row_cap_key_despite_request_qwen3(self, db):
-        """P2①: 跨引擎回退命中 funasr 行, 请求 engine=qwen3+json → metadata 带 cap 键.
-        内容已 merge; cap 键存在 == 实际过了 merge 视图.
-        """
-        from src.core.config import config
-        from src.core.result_projection import cache_hit_metadata
-
-        sentence_level = TranscriptionResult(
-            task_id="t", file_name="x.wav", file_hash="h-xeng-fa", duration=10.0,
-            segments=[
-                TranscriptionSegment(start_time=0.0, end_time=1.0, text="A", speaker="Speaker1"),
-                TranscriptionSegment(start_time=1.1, end_time=2.0, text="B", speaker="Speaker1"),
-            ],
-            speakers=["Speaker1"], processing_time=0.5,
-        )
-        await db.save_result(sentence_level, raw_result=None, engine="funasr")
-        cached = await db.get_cached_result(
-            "h-xeng-fa", engine="qwen3", allow_cross_engine=True, options=SPK,
-        )
-        assert cached is not None
-        assert len(cached.segments) == 1  # merge 已应用
-        assert cached.segments[0].text == "AB"
-        # 通道标 merge 已应用 (get 不 pop)
-        assert (cached.metadata or {}).get("segment_merge_applied") is True
-        md, _, _ = cache_hit_metadata(
-            cached, engine="qwen3", options=SPK, output_format="json",
-        )
-        assert md["segment_merge_max_span_sec"] == config.transcription.segment_merge_max_span_sec
-        assert md["engine"] == "qwen3"  # 请求引擎仍回显
-
+    async def test_different_engine_query_misses_funasr_row(self, db):
+        """切换引擎后不能返回 FunASR 旧缓存。"""
+        await db.save_result(make_diarized_result("h-xeng-fa"), raw_result=None, engine="funasr")
+        cached = await db.get_cached_result("h-xeng-fa", engine="qwen3", options=SPK)
+        assert cached is None
     @pytest.mark.asyncio
-    async def test_cross_engine_hit_qwen3_row_no_cap_key_despite_request_funasr(self, db):
-        """P2②: 跨引擎命中 qwen3 行, 请求 funasr+json → 内容未 merge 且不带 cap 键."""
-        from src.core.result_projection import cache_hit_metadata
-
-        sentence_level = TranscriptionResult(
-            task_id="t", file_name="x.wav", file_hash="h-xeng-q", duration=10.0,
-            segments=[
-                TranscriptionSegment(start_time=0.0, end_time=1.0, text="A", speaker="Speaker1"),
-                TranscriptionSegment(start_time=1.1, end_time=2.0, text="B", speaker="Speaker1"),
-            ],
-            speakers=["Speaker1"], processing_time=0.5,
-        )
-        await db.save_result(sentence_level, raw_result=None, engine="qwen3")
-        cached = await db.get_cached_result(
-            "h-xeng-q", engine="funasr", allow_cross_engine=True, options=SPK,
-        )
-        assert cached is not None
-        assert len(cached.segments) == 2  # 未 merge
-        assert not (cached.metadata or {}).get("segment_merge_applied")
-        md, _, _ = cache_hit_metadata(
-            cached, engine="funasr", options=SPK, output_format="json",
-        )
-        assert "segment_merge_max_span_sec" not in md
+    async def test_different_engine_query_misses_qwen3_row(self, db):
+        """切换到 FunASR 后不能返回 Qwen3 旧缓存。"""
+        await db.save_result(make_diarized_result("h-xeng-q"), raw_result=None, engine="qwen3")
+        cached = await db.get_cached_result("h-xeng-q", engine="funasr", options=SPK)
+        assert cached is None
 
     @pytest.mark.asyncio
     async def test_funasr_nospk_srt_skips_merge_sentence_level(self, db):

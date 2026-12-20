@@ -64,7 +64,7 @@ class TestRenderPrometheus:
         assert "funasr_vram_free_mib 4096" in text
 
     def test_cache_stats_rendered_when_given(self):
-        cache = {"total_cached": 100, "hits": 40, "misses": 60, "projected_serves": 7}
+        cache = {"total_count": 100, "today_count": 40, "projected_serves": 7}
         text = render_prometheus(SNAP, cache_stats=cache, vram_mib=None, uptime_s=None)
         assert "funasr_cache_projected_serves 7" in text
 
@@ -125,7 +125,7 @@ def _make_endpoints(metrics_enabled=True, metrics_token=None, host="127.0.0.1"):
     tm._maintenance_task.done.return_value = False
     tm.get_metrics_snapshot.return_value = SNAP
     db = MagicMock()
-    db.get_cache_stats = AsyncMock(return_value={"total_cached": 1, "hits": 0, "misses": 0, "projected_serves": 0})
+    db.get_cache_stats = AsyncMock(return_value={"total_count": 1, "today_count": 0, "projected_serves": 0})
     cfg = MagicMock()
     cfg.observability.metrics_enabled = metrics_enabled
     cfg.observability.metrics_token = metrics_token
@@ -206,6 +206,9 @@ class TestStatusPage:
         text = body.decode("utf-8")
         assert "/health" in text
         assert "/metrics" in text
+        assert "cache_total_count" in text
+        assert "cache_today_count" in text
+        assert "cache_projected_serves" in text
 
     @pytest.mark.asyncio
     async def test_root_html_is_static_no_token_embedded(self):

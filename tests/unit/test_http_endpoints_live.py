@@ -40,7 +40,7 @@ def _make_real_endpoints(host="127.0.0.1", metrics_token=None):
         "task_seconds_ema": 90.0, "engine": "funasr", "pool_size": 2,
     }
     db = MagicMock()
-    db.get_cache_stats = AsyncMock(return_value={"total_cached": 0, "hits": 0, "misses": 0, "projected_serves": 0})
+    db.get_cache_stats = AsyncMock(return_value={"total_count": 0, "today_count": 0, "projected_serves": 0})
     cfg = MagicMock()
     cfg.observability.metrics_enabled = True
     cfg.observability.metrics_token = metrics_token

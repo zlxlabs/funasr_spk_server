@@ -116,7 +116,11 @@ class QwenASREngine:
         # 1. Prefill
         self.ctx.clear_kv_cache()
         t_pre_start = time.time()
-        self.ctx.decode(batch)
+        decode_rc = self.ctx.decode(batch)
+        if decode_rc != 0:
+            raise RuntimeError(
+                f"QWEN3-GGUF-DECODE-FAILED: prefill decode returned {decode_rc}"
+            )
         prefill_time = time.time() - t_pre_start
         
         # 2. Generation Loop（使用新采样器和随机种子）
@@ -135,8 +139,11 @@ class QwenASREngine:
             if last_sampled_token in [self.model.eos_token, self.ID_IM_END]:
                 break
             
-            if self.ctx.decode_token(last_sampled_token) != 0:
-                    break
+            decode_rc = self.ctx.decode_token(last_sampled_token)
+            if decode_rc != 0:
+                raise RuntimeError(
+                    f"QWEN3-GGUF-DECODE-FAILED: token decode returned {decode_rc}"
+                )
             
             display_queue.append(last_sampled_token)
             if len(display_queue) > rollback_num:
@@ -196,11 +203,12 @@ class QwenASREngine:
         for i in range(4):
             res = self._decode(full_embd, prefix_text, rollback_num, is_last_chunk, temperature, streaming=streaming)
             if not res.is_aborted:
-                break
+                return res
             temperature += 0.3
-            res.text += "====解码有误，强制熔断===="
-            print(f"\n\n[!] 触发重试 (Temp -> {temperature:.1f})\n")
-        return res 
+        raise RuntimeError(
+            "QWEN3-GGUF-DECODE-ABORTED: repeated decode circuit breaker "
+            "after 4 attempts"
+        )
 
     def _print_stats(self, stats: dict, audio_duration: float, t_total: float):
         """打印转录过程的性能统计指标"""
@@ -226,7 +234,8 @@ class QwenASREngine:
         start_second: float = 0.0,
         duration: float = 0.0,
         temperature: float = 0.4,
-        rollback_num: int = 5
+        rollback_num: int = 5,
+        streaming: bool = False,
     ) -> TranscribeResult:
         """运行完整转录流水线 (从文件加载音频)"""
         from .audio import load_audio
@@ -239,7 +248,8 @@ class QwenASREngine:
             chunk_size_sec=self.config.chunk_size,
             memory_chunks=self.config.memory_num,
             temperature=temperature,
-            rollback_num=rollback_num
+            rollback_num=rollback_num,
+            streaming=streaming,
         )
 
     def asr(
@@ -250,11 +260,14 @@ class QwenASREngine:
         chunk_size_sec: float = 40.0,
         memory_chunks: int = 2,
         temperature: float = 0.4,
-        rollback_num: int = 5
+        rollback_num: int = 5,
+        streaming: bool = False,
     ) -> TranscribeResult:
         """运行完整转录流水线 (三级流水线：i+1 预取, i 识别, i-1 对齐)"""
         # 语言归一化与校验
-        if language:
+        if language is not None and str(language).strip().lower() in ("", "auto", "none"):
+            language = None
+        elif language:
             language = normalize_language_name(language)
             validate_language(language)
 
@@ -302,7 +315,15 @@ class QwenASREngine:
             full_embd = self._build_prompt_embd(combined_audio, prefix_text, context, language)
             
             # 带熔断加温重试的解码调用
-            res = self._safe_decode(full_embd, prefix_text, rollback_num, was_last, temperature)
+            res = self._safe_decode(
+                full_embd, prefix_text, rollback_num, was_last, temperature,
+                streaming=streaming,
+            )
+
+            if res.is_aborted:
+                raise RuntimeError(
+                    "QWEN3-GGUF-DECODE-ABORTED: decoder returned an aborted result"
+                )
 
             # 更新记忆与统计
             all_segments[i].text = res.text

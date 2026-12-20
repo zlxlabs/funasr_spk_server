@@ -178,6 +178,13 @@ def _load_audio_file(audio_file: str, start_second: Optional[float] = None, dura
     return load_audio(audio_file, start_second=start_second, duration=duration)
 
 
+def _normalize_language(language: Optional[str]) -> Optional[str]:
+    """把自动检测哨兵归一为 vendor 约定的 None。"""
+    if language is None or str(language).strip().lower() in ("", "auto", "none"):
+        return None
+    return language
+
+
 def _run_asr_loaded_audio(
     audio,
     engine,
@@ -197,10 +204,11 @@ def _run_asr_loaded_audio(
     result = engine.asr(
         audio=audio,
         context=context,
-        language=language,
+        language=_normalize_language(language),
         chunk_size_sec=getattr(cfg, "chunk_size", 40.0),
         memory_chunks=getattr(cfg, "memory_num", 1),
         temperature=temperature,
+        streaming=False,
     )
     elapsed = time.time() - t0
 
