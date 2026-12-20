@@ -34,22 +34,32 @@ bootstrap_cached_python() {
     exit 127
   fi
 
-  temporary="$(mktemp -d "$cache_base/.gate-venv.XXXXXX")"
-  trap 'rm -rf "${temporary:-}"' EXIT
-  uv venv "$temporary" --python python3
-  # Install torch first from the CPU-only index so requirements.txt cannot pull CUDA wheels.
-  uv pip install --python "$temporary/bin/python" \
+  temporary_venv="$(mktemp -d "$cache_base/.gate-venv.XXXXXX")"
+  temporary_requirements="$(mktemp "$cache_base/.requirements.XXXXXX")"
+  trap 'rm -rf "${temporary_venv:-}"; rm -f "${temporary_requirements:-}"' EXIT
+  printf '%s\n' "gate-quality bootstrap: creating venv" >&2
+  uv venv "$temporary_venv" --python python3
+  # Install CPU-only torch first; the explicit +cpu versions prevent CUDA wheels.
+  printf '%s\n' "gate-quality bootstrap: installing cpu torch" >&2
+  uv pip install --python "$temporary_venv/bin/python" \
     --index-url https://download.pytorch.org/whl/cpu \
     --extra-index-url https://pypi.org/simple \
-    torch==2.8.0 torchaudio==2.8.0
-  uv pip install --python "$temporary/bin/python" \
+    torch==2.8.0+cpu torchaudio==2.8.0+cpu
+  grep -Ev '^(torch|torchaudio)([=<>!~]|$)' "$ROOT/requirements.txt" > "$temporary_requirements"
+  printf '%s\n' "gate-quality bootstrap: installing requirements" >&2
+  uv pip install --python "$temporary_venv/bin/python" \
     --index-url https://pypi.org/simple \
-    -r "$ROOT/requirements.txt"
+    --extra-index-url https://download.pytorch.org/whl/cpu \
+    --index-strategy unsafe-best-match \
+    -r "$temporary_requirements"
   rm -rf "$cache_dir"
-  mv "$temporary" "$cache_dir"
-  temporary=""
+  mv "$temporary_venv" "$cache_dir"
+  temporary_venv=""
+  rm -f "$temporary_requirements"
+  temporary_requirements=""
   trap - EXIT
   PYTHON="$cache_dir/bin/python"
+  printf '%s\n' "gate-quality bootstrap: ready $cache_dir" >&2
 }
 
 select_python() {
