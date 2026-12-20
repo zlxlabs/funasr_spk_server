@@ -18,7 +18,7 @@ bootstrap_cached_python() {
   local requirements_hash cache_base cache_dir lock_file temporary
   requirements_hash="$(sha256sum "$ROOT/requirements.txt" | awk '{print substr($1, 1, 12)}')"
   cache_base="${XDG_CACHE_HOME:-${HOME:?HOME is required}/.cache}/funasr-spk-server"
-  cache_dir="$cache_base/gate-venv-$requirements_hash"
+  cache_dir="$cache_base/gate-venv-py312-$requirements_hash"
   lock_file="$cache_base/.gate-venv.lock"
   mkdir -p "$cache_base"
   exec 9>"$lock_file"
@@ -39,7 +39,7 @@ bootstrap_cached_python() {
   temporary_overrides="$(mktemp "$cache_base/.overrides.XXXXXX")"
   trap 'rm -rf "${temporary_venv:-}"; rm -f "${temporary_requirements:-}" "${temporary_overrides:-}"' EXIT
   printf '%s\n' "gate-quality bootstrap: creating venv" >&2
-  uv venv "$temporary_venv" --python python3
+  uv venv "$temporary_venv" --python 3.12
   # Install CPU-only torch first; the explicit +cpu versions prevent CUDA wheels.
   printf '%s\n' "gate-quality bootstrap: installing cpu torch" >&2
   uv pip install --python "$temporary_venv/bin/python" \
