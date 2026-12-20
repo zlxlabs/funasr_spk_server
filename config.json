@@ -22,10 +22,7 @@
       ".ogg",
       ".opus",
       ".webm"
-    ],
-
-    "connection_timeout_seconds": 300,
-    "heartbeat_interval_seconds": 60
+    ]
   },
 
   "qwen3": {
@@ -82,9 +79,6 @@
     "_comment_max_queue_size": "队列上限=准入控制。此处 config.json 显式值 150 按优先级生效；FUNASR_PROFILE 或 FUNASR_MAX_QUEUE_SIZE 可在更高优先级覆盖，不与代码默认值擅自统一。异步客户端应在 task_queued/upload_complete 后用 task_status_batch 轮询，queue_full 按 retry_after 退避重试。",
 
     "concurrency_mode": "pool",
-
-    "task_timeout_minutes": 30,
-    "_comment_task_timeout_minutes": "可通过环境变量覆盖: FUNASR_TASK_TIMEOUT_MINUTES",
 
     "_comment_queue_resilience": "高负载队列健壮性字段(默认见 config.py，可 env 覆盖): task_retention_ttl_seconds(终态任务保留TTL=轮询窗), task_max_retained(self.tasks硬上限), task_max_processing_seconds(看门狗卡死阈值), upload_session_ttl_seconds/upload_session_max_count(分片session防泄漏)。详见 docs/开发/2026-06-16-高负载队列机制-止血修复计划.md",
 

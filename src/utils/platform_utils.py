@@ -62,7 +62,7 @@ def setup_platform_specific_env():
     
     if platform_info["is_macos"]:
         # macOS 特定优化
-        if "M1" in platform_info["machine"] or "M2" in platform_info["machine"]:
+        if platform_info["machine"].lower() in {"arm64", "aarch64"}:
             # Apple Silicon 优化
             os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.0")
         
@@ -82,30 +82,6 @@ def setup_platform_specific_env():
     if platform_info["is_docker"]:
         os.environ.setdefault("PYTHONUNBUFFERED", "1")
         os.environ.setdefault("PYTHONPATH", "/app")
-
-
-def get_platform_specific_config() -> Dict[str, Any]:
-    """获取平台特定的配置调整"""
-    platform_info = get_platform_info()
-    config_overrides = {}
-    
-    if platform_info["is_macos"]:
-        # macOS 可能需要减少并发数以避免内存压力
-        config_overrides.update({
-            "transcription": {
-                "max_concurrent_tasks": min(get_optimal_worker_count(), 4)
-            }
-        })
-        
-    elif platform_info["is_docker"]:
-        # Docker 环境配置
-        config_overrides.update({
-            "server": {
-                "host": "0.0.0.0"  # Docker 需要绑定到所有接口
-            }
-        })
-    
-    return config_overrides
 
 
 def check_system_requirements() -> bool:
