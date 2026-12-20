@@ -152,19 +152,26 @@ class TaskManager:
         """启动任务管理器"""
         if self.is_running:
             return
-        
+
         self.is_running = True
         self.processing_tasks = 0
-        
-        # 启动工作线程
-        for i in range(config.transcription.max_concurrent_tasks):
+        effective_concurrency = self._effective_concurrency()
+        configured_concurrency = config.transcription.max_concurrent_tasks
+        if effective_concurrency != configured_concurrency:
+            logger.warning(
+                "任务消费者数与有效并发不一致，按有效并发启动: "
+                f"configured={configured_concurrency}, effective={effective_concurrency}"
+            )
+
+        # 启动工作线程：消费者数不得超过实际引擎池容量，避免任务提前进入 PROCESSING。
+        for i in range(effective_concurrency):
             worker = asyncio.create_task(self._worker(i))
             self.workers.append(worker)
-        
+
         # 启动后台维护循环（self.tasks 内存清理 + processing 看门狗）
         self._maintenance_task = asyncio.create_task(self._maintenance_loop())
 
-        logger.info(f"任务管理器已启动，{config.transcription.max_concurrent_tasks}个工作线程，队列最大容量: {config.transcription.max_queue_size}")
+        logger.info(f"任务管理器已启动，{effective_concurrency}个工作线程，队列最大容量: {config.transcription.max_queue_size}")
 
     async def stop(self):
         """停止任务管理器"""
@@ -406,15 +413,18 @@ class TaskManager:
             )
 
     def _effective_concurrency(self) -> int:
-        """有效并发度（队列排空速率代理）。
+        """返回消费者配置与实际引擎池容量中的较小值。"""
+        configured = int(config.transcription.max_concurrent_tasks)
+        if config.transcription.default_engine != "qwen3":
+            return max(1, configured)
 
-        qwen3 真实并发 = qwen3_pool_size（worker 阻塞在池上）；funasr = max_concurrent_tasks。
-        """
-        if config.transcription.default_engine == "qwen3":
-            c = config.transcription.qwen3_pool_size
-        else:
-            c = config.transcription.max_concurrent_tasks
-        return max(1, int(c))
+        from src.core.qwen3_pool_transcriber import get_qwen3_pool_transcriber
+
+        pool = get_qwen3_pool_transcriber()
+        pool_capacity = getattr(pool, "pool_size", None)
+        if pool_capacity is None:
+            pool_capacity = pool._pool.pool_size
+        return max(1, min(configured, int(pool_capacity)))
 
     def _compute_retry_after(self) -> int:
         """队列满时的建议重试秒数：约等于"一个队列槽位释放"的时间。
