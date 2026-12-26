@@ -68,15 +68,16 @@ def test_build_session_happy(tmp_path):
 
 
 def _patch_ctc(monkeypatch, word_results):
-    """在 sys.modules 注入轻量 ctc_forced_aligner 替身, 让 align_window 返回 word_results."""
-    fake_ctc = types.SimpleNamespace(
-        generate_emissions=lambda *a, **k: ("EMIT", 20),
-        preprocess_text=lambda *a, **k: (["t"], ["text"]),
-        get_alignments=lambda *a, **k: ("SEG", "SCORES", "blk"),
-        get_spans=lambda *a, **k: ["SPAN"],
-        postprocess_results=lambda *a, **k: word_results,
+    """patch ctc_forced_aligner 五步函数, 让 align_window 返回 word_results."""
+    import ctc_forced_aligner as ctc
+
+    monkeypatch.setattr(ctc, "generate_emissions", lambda *a, **k: ("EMIT", 20))
+    monkeypatch.setattr(
+        ctc, "preprocess_text", lambda *a, **k: (["t"], ["text"])
     )
-    monkeypatch.setitem(sys.modules, "ctc_forced_aligner", fake_ctc)
+    monkeypatch.setattr(ctc, "get_alignments", lambda *a, **k: ("SEG", "SCORES", "blk"))
+    monkeypatch.setattr(ctc, "get_spans", lambda *a, **k: ["SPAN"])
+    monkeypatch.setattr(ctc, "postprocess_results", lambda *a, **k: word_results)
 
 
 def test_align_window_happy(monkeypatch):

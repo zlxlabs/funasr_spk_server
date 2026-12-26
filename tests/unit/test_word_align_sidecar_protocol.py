@@ -156,30 +156,20 @@ def test_serve_idle_ttl_exits():
     assert built["n"] == 0
 
 
-def test_serve_handles_request_then_idle_exits(monkeypatch):
+def test_serve_handles_request_then_idle_exits():
     """serve 在后台线程跑: 连上发一个请求拿到结果, 之后 idle TTL 退出."""
     sock_path = _short_sock("req")
     aligner = _FakeAligner(words=[{"text": "甲", "start": 0.0, "end": 0.2, "score": -1.0}])
-    ready = threading.Event()
-    orig_listen = socket.socket.listen
-
-    def _notify_listen(self, backlog=0):
-        result = orig_listen(self, backlog)
-        if self.family == socket.AF_UNIX and self.getsockname() == sock_path:
-            ready.set()
-        return result
-
-    monkeypatch.setattr(socket.socket, "listen", _notify_listen)
 
     t = threading.Thread(
         target=sc.serve,
         kwargs=dict(sock_path=sock_path, aligner_factory=lambda: aligner,
-                    audio_loader=lambda p: object(), idle_ttl_sec=0.12),
+                    audio_loader=lambda p: object(), idle_ttl_sec=0.5),
         daemon=True,
     )
     t.start()
-    # 等 listen 完成的 ready 事件, 替代 20ms wait_for_socket 轮询
-    assert ready.wait(timeout=2.0) is True
+    # 等 socket 就绪
+    assert sc.wait_for_socket(sock_path, timeout=2.0) is True
 
     conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     conn.connect(sock_path)
