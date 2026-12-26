@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 import src.core.config as config_module
 from src.core.config import Config, FunASRConfig
+import src.core.file_based_process_pool as pool_module
 from src.core.file_based_process_pool import FileBasedProcessPool
 from src.core.funasr_perf_config import (
     FunASRPerfConfigMixin,
@@ -25,6 +26,12 @@ from src.core.funasr_perf_config import (
     should_worker_reuse,
 )
 from src.core import worker_process as wp
+
+
+@pytest.fixture(autouse=True)
+def fast_pool_polling(monkeypatch):
+    monkeypatch.setattr(pool_module, "_READY_POLL_INTERVAL_SEC", 0.01)
+    monkeypatch.setattr(pool_module, "_RESULT_POLL_INTERVAL_SEC", 0.01)
 
 
 @pytest.fixture
