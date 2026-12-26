@@ -3,24 +3,23 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from types import SimpleNamespace
 
 import pytest
 import websockets
 from loguru import logger
 
-_original_notification_enabled = os.environ.get("FUNASR_NOTIFICATION_ENABLED")
-os.environ["FUNASR_NOTIFICATION_ENABLED"] = "false"
-import src.main as server_main
-if _original_notification_enabled is None:
-    os.environ.pop("FUNASR_NOTIFICATION_ENABLED", None)
-else:
-    os.environ["FUNASR_NOTIFICATION_ENABLED"] = _original_notification_enabled
+
+@pytest.fixture
+def server_main(monkeypatch):
+    """按需导入 src.main，消除收集期 env 修改与导入副作用。"""
+    monkeypatch.setenv("FUNASR_NOTIFICATION_ENABLED", "false")
+    import src.main as mod
+    return mod
 
 
 @pytest.mark.asyncio
-async def test_live_server_passes_websocket_path_to_real_handler(monkeypatch):
+async def test_live_server_passes_websocket_path_to_real_handler(monkeypatch, server_main):
     """真实 handler 经 websockets.serve 接入时应收到连接欢迎消息。"""
     monkeypatch.setattr(server_main.config.server, "host", "127.0.0.1")
     monkeypatch.setattr(server_main.config.server, "port", 0)
@@ -53,7 +52,7 @@ async def test_live_server_passes_websocket_path_to_real_handler(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_live_server_rejects_over_limit_and_releases_slot(monkeypatch):
+async def test_live_server_rejects_over_limit_and_releases_slot(monkeypatch, server_main):
     """启动真实随机端口服务，验证拒绝码、断连归还名额和可观测日志。"""
     monkeypatch.setattr(server_main.config.server, "host", "127.0.0.1")
     monkeypatch.setattr(server_main.config.server, "port", 0)

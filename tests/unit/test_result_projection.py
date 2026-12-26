@@ -10,7 +10,9 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import shutil
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiosqlite
@@ -176,11 +178,19 @@ class TestCacheHitMetadata:
 # ==================== 出口 1: get_cached_result ====================
 
 
+@pytest.fixture(scope="module")
+def _empty_db_template(tmp_path_factory):
+    """模块内只跑一次真实 init_db()，产出干净空模板 DB 并已关闭连接。"""
+    template_path = tmp_path_factory.mktemp("result_projection_db") / "template.db"
+    asyncio.run(DatabaseManager(db_path=str(template_path)).init_db())
+    return template_path
+
+
 @pytest.fixture
-async def db(tmp_path):
-    d = DatabaseManager(db_path=str(tmp_path / "t.db"))
-    await d.init_db()
-    return d
+def db(_empty_db_template, tmp_path):
+    target = tmp_path / "t.db"
+    shutil.copyfile(_empty_db_template, target)
+    return DatabaseManager(db_path=str(target))
 
 
 class TestCachedProjection:
@@ -352,6 +362,7 @@ class TestCachedProjection:
         await db.save_result(make_diarized_result("h-xeng-fa"), raw_result=None, engine="funasr")
         cached = await db.get_cached_result("h-xeng-fa", engine="qwen3", options=SPK)
         assert cached is None
+
     @pytest.mark.asyncio
     async def test_different_engine_query_misses_qwen3_row(self, db):
         """切换到 FunASR 后不能返回 Qwen3 旧缓存。"""

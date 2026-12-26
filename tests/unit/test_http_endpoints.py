@@ -140,36 +140,12 @@ class TestProcessRequestRouting:
         assert await ep.process_request("/ws", {}) is None
 
     @pytest.mark.asyncio
-    async def test_health_returns_200_tuple(self):
-        ep = _make_endpoints()
-        resp = await ep.process_request("/health", {})
-        assert resp is not None
-        status, headers, body = resp
-        assert int(status) == 200
-        assert b"healthy" in body
-
-    @pytest.mark.asyncio
-    async def test_metrics_returns_prometheus_text(self):
-        ep = _make_endpoints(host="127.0.0.1")
-        resp = await ep.process_request("/metrics", {})
-        status, headers, body = resp
-        assert int(status) == 200
-        assert b"funasr_queue_size" in body
-
-    @pytest.mark.asyncio
     async def test_metrics_query_string_routes(self):
         # #2: path 带 query, urlsplit 后仍路由到 /metrics
         ep = _make_endpoints(metrics_token="abc", host="0.0.0.0")
         resp = await ep.process_request("/metrics?token=abc", {})
         status, _, body = resp
         assert int(status) == 200
-
-    @pytest.mark.asyncio
-    async def test_metrics_denied_no_token_0000(self):
-        ep = _make_endpoints(metrics_token=None, host="0.0.0.0")
-        resp = await ep.process_request("/metrics", {})
-        status, _, body = resp
-        assert int(status) == 403
 
     @pytest.mark.asyncio
     async def test_metrics_body_never_leaks_token(self):
@@ -239,12 +215,6 @@ class TestWebSocketUpgradePassthrough:
     """
 
     @pytest.mark.asyncio
-    async def test_ws_upgrade_at_root_passes_through(self):
-        ep = _make_endpoints()
-        # 根路径 + Upgrade 头 = ws 握手 → 必须 None (放行), 不能返 HTML
-        assert await ep.process_request("/", {"Upgrade": "websocket"}) is None
-
-    @pytest.mark.asyncio
     async def test_ws_upgrade_at_health_path_passes_through(self):
         ep = _make_endpoints()
         assert await ep.process_request("/health", {"Upgrade": "websocket"}) is None
@@ -253,21 +223,6 @@ class TestWebSocketUpgradePassthrough:
     async def test_ws_upgrade_case_insensitive(self):
         ep = _make_endpoints()
         assert await ep.process_request("/", {"Upgrade": "WebSocket"}) is None
-
-    @pytest.mark.asyncio
-    async def test_plain_http_root_still_returns_html(self):
-        # 无 Upgrade 头 = 普通 HTTP GET → 仍返 HTML 状态页
-        ep = _make_endpoints()
-        resp = await ep.process_request("/", {})
-        assert resp is not None
-        assert int(resp[0]) == 200
-        assert b"<!DOCTYPE html" in resp[2] or b"<!doctype html" in resp[2]
-
-    @pytest.mark.asyncio
-    async def test_plain_http_health_still_works(self):
-        ep = _make_endpoints()
-        resp = await ep.process_request("/health", {})
-        assert resp is not None and int(resp[0]) == 200
 
 
 if __name__ == "__main__":

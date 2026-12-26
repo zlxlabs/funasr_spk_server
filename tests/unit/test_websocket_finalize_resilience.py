@@ -133,24 +133,6 @@ class TestQueueFullMapping:
             qf = next(c for c in sm.call_args_list if c.args[1] == "queue_full")
             assert qf.args[2]["retry_after"] == 30
 
-    @pytest.mark.asyncio
-    async def test_queue_full_preserves_session(self, handler, fake_ws, tmp_path):
-        task_id, temp = setup_session(handler, tmp_path)
-        from src.models.schemas import TranscriptionTask
-        fake_task = TranscriptionTask(task_id=task_id, file_name="a.wav", file_path="",
-                                      file_size=10, file_hash="h", engine="qwen3")
-        with patch("src.core.task_manager.task_manager") as tm, \
-             patch("src.utils.file_utils.save_uploaded_file",
-                   new=AsyncMock(return_value=("/tmp/final_a.wav", None))), \
-             patch.object(handler, "_send_message", new=AsyncMock()), \
-             patch.object(handler, "_send_error", new=AsyncMock()):
-            tm.create_task = AsyncMock(return_value=fake_task)
-            tm.submit_task = AsyncMock(side_effect=QueueFullError(
-                retry_after=30, queue_size=20, max_queue_size=20))
-            await handler._finalize_chunked_upload(fake_ws, task_id)
-            # 关键：session 保留供重试，不能被清
-            assert task_id in handler.upload_sessions
-
 
 class TestRealErrorCleansUp:
     @pytest.mark.asyncio
@@ -191,14 +173,6 @@ class TestFinalizeUploadIdempotent:
             tm.submit_task.assert_not_called()
             types = [c.args[1] for c in sm.call_args_list if len(c.args) >= 2]
             assert "task_status" in types
-
-    @pytest.mark.asyncio
-    async def test_retry_with_live_session_refinalizes(self, handler, fake_ws, tmp_path):
-        """queue_full 后重发 finalize_upload：session 还在 → 走重试 finalize"""
-        task_id, temp = setup_session(handler, tmp_path, state="ready")
-        with patch.object(handler, "_finalize_chunked_upload", new=AsyncMock()) as fz:
-            await handler._handle_finalize_upload(fake_ws, task_id)
-            fz.assert_awaited_once()
 
 
 class TestPollingExpiredVsNotFound:

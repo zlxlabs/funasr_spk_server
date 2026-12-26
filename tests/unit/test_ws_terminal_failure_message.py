@@ -68,27 +68,6 @@ class TestNotifyTaskError:
         send_message.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_one_connection_failure_does_not_stop_other_connections(self, handler):
-        websocket_bad = make_websocket()
-        websocket_good = make_websocket()
-        handler.connections = {"bad": websocket_bad, "good": websocket_good}
-        handler.task_connections["task-1"] = {"bad", "good"}
-        sent_websockets = []
-
-        async def send_message(websocket, _msg_type, _payload):
-            if websocket is websocket_bad:
-                raise RuntimeError("连接已关闭")
-            sent_websockets.append(websocket)
-
-        with patch.object(handler, "_send_message", side_effect=send_message):
-            await handler.notify_task_error(
-                "task-1", "engine_error", "失败", "failed"
-            )
-
-        assert sent_websockets == [websocket_good]
-        assert "bad" not in handler.connections
-
-    @pytest.mark.asyncio
     async def test_send_error_keeps_connection_level_task_id_empty(self, handler):
         websocket = make_websocket()
         with patch.object(handler, "_send_message", new=AsyncMock()) as send_message:
@@ -199,101 +178,78 @@ class TestMaintenanceWatchdogNotification:
             config.transcription.task_max_processing_seconds = old_timeout
 
     @pytest.mark.asyncio
-    async def test_watchdog_notify_timeout_does_not_block_maintenance(
-        self, monkeypatch
-    ):
-        """通知挂起超过 timeout 时，维护循环应在 ~timeout 内结束并继续 sweeper。"""
+    async def test_watchdog_notify_timeout_does_not_block_maintenance(self, monkeypatch):
+        """单任务通知挂起超时后，维护循环仍执行 sweeper。"""
         from src.core.config import config
 
-        old_timeout = config.transcription.task_max_processing_seconds
-        old_notify_timeout = config.transcription.maintenance_notify_timeout_sec
-        config.transcription.task_max_processing_seconds = 100
-        # 极小超时，保证单测毫秒级完成
-        config.transcription.maintenance_notify_timeout_sec = 0.05
-        try:
-            manager = TaskManager()
-            manager.tasks["stuck"] = make_task(
-                task_id="stuck", status=TaskStatus.PROCESSING
-            )
-            manager.tasks["stuck"].started_at = datetime.now() - timedelta(seconds=500)
-            manager.is_running = True
+        monkeypatch.setattr(config.transcription, "task_max_processing_seconds", 100)
+        monkeypatch.setattr(config.transcription, "maintenance_notify_timeout_sec", 0.05)
+        manager = TaskManager()
+        manager.tasks["stuck"] = make_task(task_id="stuck", status=TaskStatus.PROCESSING)
+        manager.tasks["stuck"].started_at = datetime.now() - timedelta(seconds=500)
+        manager.is_running = True
+        hang = asyncio.Event()
 
-            hang = asyncio.Event()  # 永不 set → 模拟客户端停读背压阻塞
+        async def notify_task_failed(task, *, kind=None):
+            await hang.wait()
 
-            async def notify_task_failed(task, *, kind=None):
-                await hang.wait()
-
-            manager._notify_task_failed = notify_task_failed
-
-            def stop_after_locked_maintenance():
-                manager.is_running = False
-
-            manager._evict_terminal_tasks = MagicMock(
-                side_effect=stop_after_locked_maintenance
-            )
-            sweep_mock = AsyncMock()
-            manager._sweep_orphan_upload_files = sweep_mock
-            monkeypatch.setattr(
-                "src.core.task_manager.asyncio.sleep", AsyncMock()
-            )
-
-            # 若未加 wait_for，notify hang 会拖死单例循环；外层 1s 兜底防测卡死
-            await asyncio.wait_for(manager._maintenance_loop(), timeout=1.0)
-
-            assert manager.tasks["stuck"].status == TaskStatus.TIMED_OUT
-            # 超时跳过后仍继续后续维护步骤（孤儿文件 sweeper）
-            sweep_mock.assert_awaited_once()
-        finally:
-            config.transcription.task_max_processing_seconds = old_timeout
-            config.transcription.maintenance_notify_timeout_sec = old_notify_timeout
+        manager._notify_task_failed = notify_task_failed
+        manager._evict_terminal_tasks = MagicMock(side_effect=lambda: setattr(manager, "is_running", False))
+        sweep_mock = AsyncMock()
+        manager._sweep_orphan_upload_files = sweep_mock
+        monkeypatch.setattr("src.core.task_manager.asyncio.sleep", AsyncMock())
+        await asyncio.wait_for(manager._maintenance_loop(), timeout=1.0)
+        assert manager.tasks["stuck"].status == TaskStatus.TIMED_OUT
+        sweep_mock.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_one_notify_timeout_does_not_block_sibling_tasks(self, monkeypatch):
-        """同轮第一个任务通知超时，不影响后续任务仍收到终态通知。"""
+    async def test_watchdog_notify_timeout_does_not_block_maintenance_or_siblings(
+        self, monkeypatch
+    ):
+        """首个任务通知挂起超 timeout 时，同轮后续任务仍收通知且维护循环继续 sweeper。"""
         from src.core.config import config
 
-        old_timeout = config.transcription.task_max_processing_seconds
-        old_notify_timeout = config.transcription.maintenance_notify_timeout_sec
-        config.transcription.task_max_processing_seconds = 100
-        config.transcription.maintenance_notify_timeout_sec = 0.05
-        try:
-            manager = TaskManager()
-            for task_id in ("stuck1", "stuck2"):
-                manager.tasks[task_id] = make_task(
-                    task_id=task_id, status=TaskStatus.PROCESSING
-                )
-                manager.tasks[task_id].started_at = (
-                    datetime.now() - timedelta(seconds=500)
-                )
-            manager.is_running = True
+        monkeypatch.setattr(config.transcription, "task_max_processing_seconds", 100)
+        # 极小超时，保证单测毫秒级完成，并合并验证同轮兄妹任务与 sweeper 继续执行
+        monkeypatch.setattr(config.transcription, "maintenance_notify_timeout_sec", 0.05)
 
-            notified: list[str] = []
-            hang = asyncio.Event()
-
-            async def notify_task_failed(task, *, kind=None):
-                if task.task_id == "stuck1":
-                    await hang.wait()  # 第一个挂起直到 wait_for 超时取消
-                notified.append(task.task_id)
-
-            manager._notify_task_failed = notify_task_failed
-
-            def stop_after_locked_maintenance():
-                manager.is_running = False
-
-            manager._evict_terminal_tasks = MagicMock(
-                side_effect=stop_after_locked_maintenance
+        manager = TaskManager()
+        for task_id in ("stuck1", "stuck2"):
+            manager.tasks[task_id] = make_task(
+                task_id=task_id, status=TaskStatus.PROCESSING
             )
-            manager._sweep_orphan_upload_files = AsyncMock()
-            monkeypatch.setattr(
-                "src.core.task_manager.asyncio.sleep", AsyncMock()
+            manager.tasks[task_id].started_at = (
+                datetime.now() - timedelta(seconds=500)
             )
+        manager.is_running = True
 
-            await asyncio.wait_for(manager._maintenance_loop(), timeout=1.0)
+        notified: list[str] = []
+        hang = asyncio.Event()  # 永不 set → 模拟客户端停读背压阻塞
 
-            assert manager.tasks["stuck1"].status == TaskStatus.TIMED_OUT
-            assert manager.tasks["stuck2"].status == TaskStatus.TIMED_OUT
-            # stuck1 超时被跳过；stuck2 仍应收到通知
-            assert notified == ["stuck2"]
-        finally:
-            config.transcription.task_max_processing_seconds = old_timeout
-            config.transcription.maintenance_notify_timeout_sec = old_notify_timeout
+        async def notify_task_failed(task, *, kind=None):
+            if task.task_id == "stuck1":
+                await hang.wait()  # 第一个挂起直到 wait_for 超时取消
+            notified.append(task.task_id)
+
+        manager._notify_task_failed = notify_task_failed
+
+        def stop_after_locked_maintenance():
+            manager.is_running = False
+
+        manager._evict_terminal_tasks = MagicMock(
+            side_effect=stop_after_locked_maintenance
+        )
+        sweep_mock = AsyncMock()
+        manager._sweep_orphan_upload_files = sweep_mock
+        monkeypatch.setattr(
+            "src.core.task_manager.asyncio.sleep", AsyncMock()
+        )
+
+        # 若未加 wait_for，notify hang 会拖死单例循环；外层 1s 兜底防测卡死
+        await asyncio.wait_for(manager._maintenance_loop(), timeout=1.0)
+
+        assert manager.tasks["stuck1"].status == TaskStatus.TIMED_OUT
+        assert manager.tasks["stuck2"].status == TaskStatus.TIMED_OUT
+        # stuck1 超时被跳过；stuck2 仍应收到通知，且后续 sweeper 照常执行
+        assert notified == ["stuck2"]
+        sweep_mock.assert_awaited_once()

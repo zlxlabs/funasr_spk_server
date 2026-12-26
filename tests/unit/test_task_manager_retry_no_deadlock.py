@@ -19,7 +19,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from contextlib import ExitStack, contextmanager
 from typing import Dict, List
 from unittest.mock import AsyncMock, patch
@@ -129,31 +128,59 @@ async def _submit(mgr: TaskManager, task_id: str, tmp_path):
     await mgr.submit_task(task_id, str(audio))
 
 
+class _TerminalEvents:
+    """包装真实的 mgr._process_task，任务进入终态时触发 asyncio.Event。"""
+
+    def __init__(self, mgr: TaskManager):
+        self._mgr = mgr
+        self._orig_process_task = mgr._process_task
+        self._events: Dict[str, asyncio.Event] = {}
+
+    def event_for(self, task_id: str) -> asyncio.Event:
+        ev = self._events.get(task_id)
+        if ev is None:
+            ev = asyncio.Event()
+            self._events[task_id] = ev
+        task = self._mgr.get_task(task_id)
+        if task is not None and task.status in TERMINAL_STATUSES:
+            ev.set()
+        return ev
+
+    async def process_task(self, task_id: str) -> bool:
+        try:
+            return await self._orig_process_task(task_id)
+        finally:
+            task = self._mgr.get_task(task_id)
+            if task is not None and task.status in TERMINAL_STATUSES:
+                self.event_for(task_id).set()
+
+
 @contextmanager
 def _patched(mgr: TaskManager, fake):
     """只替身最外层模型调用（转写器）; 缓存层与 websocket 通知层隔离。"""
+    observer = _TerminalEvents(mgr)
     with patch("src.core.transcriber_dispatch.resolve_transcriber", return_value=fake), \
          patch("src.core.task_manager.db_manager") as db:
         db.get_cached_result = AsyncMock(return_value=None)
         db.save_result = AsyncMock()
         with ExitStack() as stack:
+            stack.enter_context(patch.object(mgr, "_process_task", side_effect=observer.process_task))
             for name in ("_notify_task_progress", "_notify_task_complete",
                          "_notify_task_failed", "_send_wework_notification"):
                 stack.enter_context(patch.object(mgr, name, new=AsyncMock()))
-            yield
+            yield observer
 
 
-async def _wait_terminal(mgr: TaskManager, task_ids: List[str], timeout: float) -> bool:
+async def _wait_terminal(events: _TerminalEvents, task_ids: List[str], timeout: float) -> bool:
     """等待所有任务到终态; 超时返回 False（= 疑似卡死）。"""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if all(
-            (t := mgr.get_task(tid)) is not None and t.status in TERMINAL_STATUSES
-            for tid in task_ids
-        ):
-            return True
-        await asyncio.sleep(0.02)
-    return False
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*(events.event_for(tid).wait() for tid in task_ids)),
+            timeout=timeout,
+        )
+        return True
+    except asyncio.TimeoutError:
+        return False
 
 
 def _manager(cfg_guard, fake) -> tuple:
@@ -182,7 +209,7 @@ async def test_retryable_failure_with_full_queue_does_not_deadlock_workers(cfg_g
     )
     mgr, spy = _manager(cfg_guard, fake)
 
-    with _patched(mgr, fake):
+    with _patched(mgr, fake) as events:
         await mgr.start()
         try:
             await _submit(mgr, "A", tmp_path)
@@ -199,7 +226,7 @@ async def test_retryable_failure_with_full_queue_does_not_deadlock_workers(cfg_g
             # 放行失败: 两个 worker 同时进入重试分支
             fake.gate.set()
 
-            reached = await _wait_terminal(mgr, ["A", "B"], timeout=DEADLOCK_TIMEOUT)
+            reached = await _wait_terminal(events, ["A", "B"], timeout=DEADLOCK_TIMEOUT)
             assert reached, (
                 "可重试失败后任务未在 "
                 f"{DEADLOCK_TIMEOUT}s 内到达终态 —— worker 疑似卡死在有界队列 put 上"
@@ -228,18 +255,18 @@ async def test_workers_keep_serving_new_tasks_after_retry_storm(cfg_guard, tmp_p
     fake = _FakeTranscriber(failing={"A": "transient engine failure"})
     mgr, spy = _manager(cfg_guard, fake)
 
-    with _patched(mgr, fake):
+    with _patched(mgr, fake) as events:
         await mgr.start()
         try:
             await _submit(mgr, "A", tmp_path)
-            assert await _wait_terminal(mgr, ["A"], timeout=DEADLOCK_TIMEOUT)
+            assert await _wait_terminal(events, ["A"], timeout=DEADLOCK_TIMEOUT)
             assert mgr.get_task("A").status is TaskStatus.FAILED
 
             # 腾出队列空间后提交新任务 → 应正常完成（说明 worker 仍活着）
             while not spy.empty():
                 spy.get_nowait()
             await _submit(mgr, "C", tmp_path)
-            assert await _wait_terminal(mgr, ["C"], timeout=DEADLOCK_TIMEOUT), (
+            assert await _wait_terminal(events, ["C"], timeout=DEADLOCK_TIMEOUT), (
                 "重试风暴后新任务未在 "
                 f"{DEADLOCK_TIMEOUT}s 内到达终态 —— worker 可能已卡死"
             )
@@ -259,11 +286,11 @@ async def test_retry_count_limit_still_enforced(cfg_guard, tmp_path):
     fake = _FakeTranscriber(failing={"A": "transient engine failure"})
     mgr, _spy = _manager(cfg_guard, fake)
 
-    with _patched(mgr, fake):
+    with _patched(mgr, fake) as events:
         await mgr.start()
         try:
             await _submit(mgr, "A", tmp_path)
-            assert await _wait_terminal(mgr, ["A"], timeout=DEADLOCK_TIMEOUT)
+            assert await _wait_terminal(events, ["A"], timeout=DEADLOCK_TIMEOUT)
         finally:
             await mgr.stop()
 
@@ -288,11 +315,11 @@ async def test_retry_is_logged_with_inline_marker(cfg_guard, tmp_path):
     records: List[str] = []
     sink = logger.add(records.append, level="WARNING", format="{message}")
     try:
-        with _patched(mgr, fake):
+        with _patched(mgr, fake) as events:
             await mgr.start()
             try:
                 await _submit(mgr, "A", tmp_path)
-                assert await _wait_terminal(mgr, ["A"], timeout=DEADLOCK_TIMEOUT)
+                assert await _wait_terminal(events, ["A"], timeout=DEADLOCK_TIMEOUT)
             finally:
                 await mgr.stop()
     finally:
@@ -322,11 +349,11 @@ async def test_model_error_retries_without_model_reset_hook(cfg_guard, tmp_path,
     fake = _FakeTranscriber(failing={"A": "VAD algorithm error"})
     mgr, _spy = _manager(cfg_guard, fake)
 
-    with _patched(mgr, fake):
+    with _patched(mgr, fake) as events:
         await mgr.start()
         try:
             await _submit(mgr, "A", tmp_path)
-            assert await _wait_terminal(mgr, ["A"], timeout=DEADLOCK_TIMEOUT)
+            assert await _wait_terminal(events, ["A"], timeout=DEADLOCK_TIMEOUT)
         finally:
             await mgr.stop()
 
