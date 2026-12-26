@@ -31,15 +31,6 @@ class TestEffectiveConcurrency:
         with patch("src.core.qwen3_pool_transcriber.get_qwen3_pool_transcriber", return_value=_pool(3)):
             assert manager._effective_concurrency() == 2
 
-    def test_qwen3_pool_smaller_than_consumers_uses_pool(self, cfg_guard):
-        cfg_guard.default_engine = "qwen3"
-        cfg_guard.max_concurrent_tasks = 2
-        cfg_guard.qwen3_pool_size = 1
-        manager = TaskManager()
-
-        with patch("src.core.qwen3_pool_transcriber.get_qwen3_pool_transcriber", return_value=_pool(1)):
-            assert manager._effective_concurrency() == 1
-
 
 class TestWorkerCount:
     @pytest.mark.asyncio

@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 from dataclasses import dataclass
 from typing import Optional
@@ -94,15 +93,6 @@ def load_state(path: str) -> dict:
         return data if isinstance(data, dict) else {}
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return {}
-
-
-def save_state(path: str, state: dict) -> None:
-    """落盘告警 state (建父目录)。"""
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
 
 
 def _make_alert(key: str, level: str, title: str, body: str) -> dict:
