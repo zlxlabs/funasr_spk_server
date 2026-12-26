@@ -97,10 +97,10 @@ async def smoke_env(tmp_path, monkeypatch):
     orig_upload = config.server.upload_dir
     orig_temp = config.server.temp_dir
     orig_delete_after = config.transcription.delete_after_transcription
-    config.database.path = str(db_path)
-    config.server.upload_dir = str(upload_dir)
-    config.server.temp_dir = str(temp_dir)
-    config.transcription.delete_after_transcription = False  # 留文件方便排错
+    monkeypatch.setattr(config.database, "path", str(db_path))
+    monkeypatch.setattr(config.server, "upload_dir", str(upload_dir))
+    monkeypatch.setattr(config.server, "temp_dir", str(temp_dir))
+    monkeypatch.setattr(config.transcription, "delete_after_transcription", False)
 
     # 3. 替换全局 db_manager 单例(注意: 必须同时改所有 import 了它的 module namespace,
     #    不只 db_mod, task_manager 顶层 `from src.core.database import db_manager`
@@ -111,8 +111,8 @@ async def smoke_env(tmp_path, monkeypatch):
     orig_db_mgr_in_tm_mod = tm_mod.db_manager
     new_db = DatabaseManager(db_path=str(db_path))
     await new_db.init_db()
-    db_mod.db_manager = new_db
-    tm_mod.db_manager = new_db
+    monkeypatch.setattr(db_mod, "db_manager", new_db)
+    monkeypatch.setattr(tm_mod, "db_manager", new_db)
 
     # 4. 独立 TaskManager (用 config 临时值, 启 worker)
     mgr = TaskManager()
@@ -121,7 +121,7 @@ async def smoke_env(tmp_path, monkeypatch):
 
     async def observed_process(task_id):
         result = await process_task(task_id)
-        if result:
+        if not result:
             completed.setdefault(task_id, asyncio.Event()).set()
         return result
 
