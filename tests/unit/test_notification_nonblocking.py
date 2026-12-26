@@ -63,31 +63,28 @@ async def _submit(manager: TaskManager, task_id: str, tmp_path):
 async def test_completed_webhook_does_not_block_worker_and_is_eventually_sent(
     monkeypatch, tmp_path
 ):
-    """两秒 webhook 在途期间，单 worker 必须已开始处理队列中的下一个任务。"""
+    """在途 webhook 被事件卡住期间，单 worker 必须已开始处理队列中的下一个任务。"""
     transcription = config.transcription
-    old_concurrency = transcription.max_concurrent_tasks
-    old_queue_size = transcription.max_queue_size
-    old_delete_after = transcription.delete_after_transcription
     notification = config.notification
-    old_enabled = notification.enabled
-    old_webhook_url = notification.webhook_url
-    transcription.max_concurrent_tasks = 1
-    transcription.max_queue_size = 4
-    transcription.delete_after_transcription = False
+    monkeypatch.setattr(transcription, "max_concurrent_tasks", 1)
+    monkeypatch.setattr(transcription, "max_queue_size", 4)
+    monkeypatch.setattr(transcription, "delete_after_transcription", False)
     monkeypatch.setattr(notification, "enabled", True)
     monkeypatch.setattr(notification, "webhook_url", "https://example.invalid/webhook")
 
     transcriber = _ImmediateTranscriber()
-    webhook_started = asyncio.Event()
-    both_notifications_finished = asyncio.Event()
+    first_hook_entered = asyncio.Event()
+    release_webhooks = asyncio.Event()
+    all_sent = asyncio.Event()
     sent_events: list[str] = []
 
-    async def slow_webhook(task, event_type):
-        webhook_started.set()
-        await asyncio.sleep(2)
+    async def gated_webhook(task, event_type):
+        if task.task_id == "first":
+            first_hook_entered.set()
+        await release_webhooks.wait()
         sent_events.append(task.task_id)
         if len(sent_events) == 2:
-            both_notifications_finished.set()
+            all_sent.set()
 
     manager = TaskManager()
     fake_ws_handler = SimpleNamespace(
@@ -104,7 +101,7 @@ async def test_completed_webhook_does_not_block_worker_and_is_eventually_sent(
             return_value=transcriber,
         ), patch("src.core.task_manager.db_manager") as database, patch(
             "src.utils.notification.send_wework_notification",
-            new=slow_webhook,
+            new=gated_webhook,
         ):
             database.get_cached_result = AsyncMock(return_value=None)
             database.save_result = AsyncMock()
@@ -112,7 +109,7 @@ async def test_completed_webhook_does_not_block_worker_and_is_eventually_sent(
             await _submit(manager, "first", tmp_path)
             await _submit(manager, "second", tmp_path)
 
-            await asyncio.wait_for(webhook_started.wait(), timeout=1.0)
+            await asyncio.wait_for(first_hook_entered.wait(), timeout=1.0)
             started_at = time.monotonic()
             try:
                 await asyncio.wait_for(transcriber.second_started.wait(), timeout=0.5)
@@ -121,17 +118,14 @@ async def test_completed_webhook_does_not_block_worker_and_is_eventually_sent(
                 second_started_without_waiting = False
             elapsed = time.monotonic() - started_at
             assert second_started_without_waiting, (
-                "第二个任务直到 webhook 的两秒 sleep 结束后才开始，"
+                "第二个任务直到在途 webhook 被放行才开始，"
                 f"worker 被同步通知阻塞（等待 {elapsed:.3f}s）"
             )
             assert elapsed < 1.0
 
-            await asyncio.wait_for(both_notifications_finished.wait(), timeout=3.0)
+            release_webhooks.set()
+            await asyncio.wait_for(all_sent.wait(), timeout=3.0)
             assert sent_events == ["first", "second"]
     finally:
+        release_webhooks.set()
         await manager.stop()
-        transcription.max_concurrent_tasks = old_concurrency
-        transcription.max_queue_size = old_queue_size
-        transcription.delete_after_transcription = old_delete_after
-        notification.enabled = old_enabled
-        notification.webhook_url = old_webhook_url

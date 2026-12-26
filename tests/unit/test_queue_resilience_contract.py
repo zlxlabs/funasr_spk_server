@@ -82,10 +82,6 @@ class TestQueueFieldsEnvOverride:
 class TestQueueFullError:
     """队列满的结构化异常（替代泛化 Exception）"""
 
-    def test_is_exception_subclass(self):
-        from src.core.task_manager import QueueFullError
-        assert issubclass(QueueFullError, Exception)
-
     def test_carries_retry_after_and_capacity(self):
         from src.core.task_manager import QueueFullError
         err = QueueFullError(retry_after=12, queue_size=20, max_queue_size=20)

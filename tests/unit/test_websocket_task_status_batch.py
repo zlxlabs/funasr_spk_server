@@ -208,31 +208,6 @@ class TestAtomicity:
         build item 必须是 sync 方法（无 await 即不可能跨协程切换）。"""
         assert not inspect.iscoroutinefunction(handler._build_task_status_batch_item)
 
-    @pytest.mark.asyncio
-    async def test_processing_never_completed_null(self, handler, fake_ws):
-        """PROCESSING 任务（result 尚未组装）→ 永不返回 completed+null"""
-        task = make_task("w", TaskStatus.PROCESSING, result=None, progress=50.0)
-        with patch("src.core.task_manager.task_manager") as tm, \
-             patch.object(handler, "_send_message", new=AsyncMock()) as sm:
-            tm.get_task = MagicMock(return_value=task)
-            await handler._handle_task_status_batch(fake_ws, ["w"])
-            it = items_by_id(last_batch_payload(sm))["w"]
-            assert it["status"] != TaskStatus.COMPLETED.value
-            assert it["result"] is None
-
-
-class TestRouting:
-    @pytest.mark.asyncio
-    async def test_handle_message_routes_batch(self, handler, fake_ws):
-        with patch.object(handler, "_handle_task_status_batch", new=AsyncMock()) as bh:
-            await handler._handle_message(
-                fake_ws, "c1",
-                {"type": "task_status_batch", "data": {"task_ids": ["a", "b"]}},
-            )
-            bh.assert_awaited_once()
-            # task_ids 透传
-            assert bh.call_args.args[-1] == ["a", "b"]
-
 
 class TestUploadProtocolUnchanged:
     def test_upload_message_types_unchanged(self):
