@@ -256,6 +256,10 @@ def test_word_aligner_cpu_uses_default_batch(monkeypatch):
 
 
 def test_word_aligner_close_disposes_session(monkeypatch):
+    import gc
+
+    gc_calls = []
+    monkeypatch.setattr(gc, "collect", lambda *a, **k: gc_calls.append(1) or 0)
     monkeypatch.setattr(word_align, "build_alignment_session", lambda mp, pv: MagicMock())
     monkeypatch.setattr(word_align, "_build_tokenizer", lambda: MagicMock())
     monkeypatch.setattr(
@@ -267,6 +271,8 @@ def test_word_aligner_close_disposes_session(monkeypatch):
     assert aligner._session is not None
     aligner.close()
     assert aligner._session is None
+    assert aligner._tokenizer is None
+    assert len(gc_calls) == 1
 
 
 # ==================== WordAligner 单例 ====================

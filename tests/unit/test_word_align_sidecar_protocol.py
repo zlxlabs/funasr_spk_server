@@ -150,8 +150,8 @@ def test_serve_idle_ttl_exits():
         built["n"] += 1
         return _FakeAligner()
 
-    # idle_ttl 极短, 无客户端连接 → 立即超时退出
-    sc.serve(sock_path, aligner_factory=factory, audio_loader=lambda p: object(), idle_ttl_sec=0.2)
+    # idle_ttl 极短, 无客户端连接 → 快速超时退出
+    sc.serve(sock_path, aligner_factory=factory, audio_loader=lambda p: object(), idle_ttl_sec=0.03)
     # 无请求 → aligner 从未 build (lazy)
     assert built["n"] == 0
 

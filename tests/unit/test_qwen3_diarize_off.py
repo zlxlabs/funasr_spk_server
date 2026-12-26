@@ -47,6 +47,15 @@ def _stub_decode(monkeypatch):
         lambda _path: MagicMock(samples=[]),
     )
 
+    def _stub_ffmpeg_speech_regions(*_args, **_kwargs):
+        # 假 WAV (b"\x00") 非 VAD 用例: 直接复现 ffmpeg 失败回退路径，免起 11 次子进程
+        raise RuntimeError("stubbed fake wav: ffmpeg disabled")
+
+    monkeypatch.setattr(
+        "src.core.qwen3_transcriber.ffmpeg_speech_regions",
+        _stub_ffmpeg_speech_regions,
+    )
+
 
 @pytest.fixture
 def transcriber():

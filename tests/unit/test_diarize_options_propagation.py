@@ -14,11 +14,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from pydantic import BaseModel, Field
 
 from src.models.schemas import (
     FileUploadRequest,
@@ -58,33 +56,7 @@ def test_transcribe_options_model_dump_roundtrip():
     assert restored.word_align is False
 
 
-# ==================== 部署假设: 老 server 忽略未知 diarize ====================
-
-
-class _OldFileUploadRequest(BaseModel):
-    """diarize 落地前的 FileUploadRequest 形状复刻 (老 server 部署假设)"""
-    file_name: str
-    file_size: int
-    file_hash: str
-    force_refresh: bool = False
-    output_format: str = "json"
-    engine: Optional[str] = None
-    language: Optional[str] = None
-
-    model_config = {"protected_namespaces": ()}
-
-
-def test_old_server_ignores_unknown_diarize_field():
-    """老 server Pydantic (默认 extra=ignore) 收到带 diarize 的 payload 不报错且无此属性.
-
-    这是「server 先升级、客户端后启用字段」部署顺序的前提; 若此测试挂了
-    (例如有人把 model_config 改成 extra='forbid'), 部署顺序约束随之失效.
-    """
-    payload = {
-        "file_name": "a.wav", "file_size": 1, "file_hash": "h", "diarize": False,
-    }
-    req = _OldFileUploadRequest(**payload)
-    assert not hasattr(req, "diarize")
+# ==================== 部署假设: extra=ignore 兼容未知字段 ====================
 
 
 def test_current_schema_extra_ignore_semantics():

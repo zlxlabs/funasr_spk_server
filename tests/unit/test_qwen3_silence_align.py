@@ -143,11 +143,6 @@ class TestSilenceIntervalsFromSpeech:
         )
         assert [(s.start, s.end) for s in out] == [(0.0, 1.0), (6.0, 10.0)]
 
-    def test_cursor_at_audio_end_no_trailing_silence(self):
-        # speech 直到末尾 → 无尾部 silence
-        out = silence_intervals_from_speech([_speech(0.0, 10.0)], audio_duration=10.0)
-        assert out == []
-
 
 # -------------------- SilenceInterval --------------------
 

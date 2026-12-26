@@ -164,6 +164,7 @@ class TestExactLengthCudaTitaNetBatching:
             audio, pairs, ranges, serial_sess, min_samples, len(audio), max_workers=1,
         )
 
+        assert pairs_batched == pairs[:-1]
         assert pairs_batched == pairs_serial
         assert len(embs_batched) == 45  # 40 + 3 + 2 (过短段剔除)
         for eb, es in zip(embs_batched, embs_serial):
