@@ -38,9 +38,12 @@ def test_encode_pcm16_wav_bytes_and_strip_asr_tags():
     assert strip_qwen3_asr_tags("") == ""
 
 
-def test_vllm_chat_engine_concurrent_ordered_with_context_and_concurrency_cap(tmp_path):
+def test_vllm_chat_engine_concurrent_ordered_with_context_and_concurrency_cap(tmp_path, monkeypatch):
     """并发发多 chunk 到 mock /v1/chat/completions: 保序、透传 context、限流不超并发上限."""
+    from types import SimpleNamespace
+
     import soundfile as sf
+    from src.core.qwen3 import asr_vllm
     from src.core.qwen3.asr_vllm import VllmAsrEngine, run_asr_vllm
 
     # 写 65s 音频 + chunk_sec=30s → 切成 3~4 段
@@ -53,9 +56,36 @@ def test_vllm_chat_engine_concurrent_ordered_with_context_and_concurrency_cap(tm
     peak_in_flight = 0
     seen_payloads: list[dict] = []
     call_idx = 0
+    both_entered = asyncio.Event()
+    second_finished = asyncio.Event()
+    third_entered_while_pair_active = False
+    completion_order: list[int] = []
+    _timeout = 2.0
+    third_attempted = asyncio.Event()
+    third_acquired = asyncio.Event()
+    acquire_attempts = 0
+
+    class ObservedSemaphore(asyncio.Semaphore):
+        """只观察第三次获取，排队与放行仍由真实信号量执行。"""
+
+        async def acquire(self):
+            nonlocal acquire_attempts
+            acquire_attempts += 1
+            if acquire_attempts != 3:
+                return await super().acquire()
+            assert self.locked(), "第 3 个请求获取并发槽时必须被挡住"
+            # 回调运行前，真实 acquire() 已把当前任务排入等待队列并挂起。
+            asyncio.get_running_loop().call_soon(third_attempted.set)
+            acquired = await super().acquire()
+            third_acquired.set()
+            return acquired
+
+    monkeypatch.setattr(asr_vllm, "asyncio", SimpleNamespace(
+        Semaphore=ObservedSemaphore, gather=asyncio.gather, run=asyncio.run,
+    ))
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal in_flight, peak_in_flight, call_idx
+        nonlocal in_flight, peak_in_flight, call_idx, third_entered_while_pair_active
         assert request.url.path == "/v1/chat/completions"
         assert request.headers.get("authorization") == "Bearer secret-k"
         payload = json.loads(request.content.decode("utf-8"))
@@ -65,10 +95,24 @@ def test_vllm_chat_engine_concurrent_ordered_with_context_and_concurrency_cap(tm
 
         in_flight += 1
         peak_in_flight = max(peak_in_flight, in_flight)
+        if my_idx >= 2 and in_flight > 2:
+            third_entered_while_pair_active = True
         try:
-            # 故意让靠前请求更慢, 验证返回顺序严格按输入 chunk 排序而非完成先后
-            await asyncio.sleep(0.03 if my_idx == 0 else 0.005)
+            # 第 3 个请求实际排队后，再让第二个请求先完成，确定性验证限流与保序。
+            if my_idx == 0:
+                await asyncio.wait_for(both_entered.wait(), timeout=_timeout)
+                await asyncio.wait_for(second_finished.wait(), timeout=_timeout)
+            elif my_idx == 1:
+                both_entered.set()
+                await asyncio.wait_for(third_attempted.wait(), timeout=_timeout)
+                assert not third_acquired.is_set(), "前两个请求在途时第 3 个请求不得拿到并发槽"
+                assert not third_entered_while_pair_active, "前两个请求在途时第 3 个请求不得进入"
+                assert in_flight == 2, f"释放前前两个请求必须同时在途，实际 in_flight={in_flight}"
+            completion_order.append(my_idx)
         finally:
+            if my_idx == 1:
+                both_entered.set()
+                second_finished.set()
             in_flight -= 1
 
         return httpx.Response(
@@ -97,7 +141,10 @@ def test_vllm_chat_engine_concurrent_ordered_with_context_and_concurrency_cap(tm
     )
     assert res.backend == "vllm"
     assert len(res.chunks) >= 3
-    assert peak_in_flight <= 2
+    assert third_acquired.is_set(), "排队的第 3 个请求最终必须拿到并发槽"
+    assert peak_in_flight == 2
+    assert not third_entered_while_pair_active
+    assert completion_order.index(1) < completion_order.index(0)
     assert [c.text for c in res.chunks] == [f"第{i}段文本" for i in range(len(res.chunks))]
     assert res.text == "".join(f"第{i}段文本" for i in range(len(res.chunks)))
     # 验证 context 进入 system message 且 audio_url 为 data:audio/wav;base64
@@ -305,9 +352,20 @@ def test_vllm_4xx_error_preserves_server_diagnostic(tmp_path):
     assert "terms exceed model context window" in str(exc.value)
 
 
-def test_vllm_transient_503_retries_once_and_persistent_500_fails_loud(tmp_path):
+def test_vllm_transient_503_retries_once_and_persistent_500_fails_loud(tmp_path, monkeypatch):
     import soundfile as sf
+    from types import SimpleNamespace
+    from src.core.qwen3 import asr_vllm
     from src.core.qwen3.asr_vllm import VLLM_REQUEST_FAILED, VllmAsrEngine, run_asr_vllm
+
+    sleeps = []
+
+    async def record_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asr_vllm, "asyncio", SimpleNamespace(
+        sleep=record_sleep, Semaphore=asyncio.Semaphore, gather=asyncio.gather, run=asyncio.run
+    ))
 
     wav_path = tmp_path / "s.wav"
     sf.write(str(wav_path), np.zeros(16000 * 2, dtype=np.float32), 16000)
@@ -343,6 +401,7 @@ def test_vllm_transient_503_retries_once_and_persistent_500_fails_loud(tmp_path)
     )
     with pytest.raises(RuntimeError, match=VLLM_REQUEST_FAILED):
         run_asr_vllm(str(wav_path), eng_bad, language="auto")
+    assert sleeps == [0.2, 0.2]
 
 
 def test_vllm_config_env_override_validation_and_cache_recipe(monkeypatch):

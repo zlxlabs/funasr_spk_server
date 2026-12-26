@@ -16,11 +16,50 @@ base 实现中 executor 惰性创建与 run_and_close 摘取无锁, 并发首次
 from __future__ import annotations
 
 import concurrent.futures
-import queue
 import threading
 
 import src.core.qwen3.mlx_config as mlx_config_mod
 from src.core.qwen3.mlx_config import MlxThreadExecutor
+
+
+class _ContentionLock:
+    """委托真实 Lock，在 nonblocking acquire 失败时发争用与放行事件。"""
+
+    def __init__(
+        self,
+        lock: threading.Lock,
+        contended: threading.Event,
+        gate_done: threading.Event,
+    ):
+        self._lock = lock
+        self._contended = contended
+        self._gate_done = gate_done
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if blocking and timeout == -1:
+            if self._lock.acquire(blocking=False):
+                return True
+            self._contended.set()
+            self._gate_done.set()
+            return self._lock.acquire()
+        if timeout == -1:
+            got = self._lock.acquire(blocking=blocking)
+        else:
+            got = self._lock.acquire(blocking=blocking, timeout=timeout)
+        if not got:
+            self._contended.set()
+            self._gate_done.set()
+        return got
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self) -> bool:
+        self.acquire()
+        return True
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.release()
 
 
 class TestMlxThreadExecutorInitRace:
@@ -33,74 +72,43 @@ class TestMlxThreadExecutorInitRace:
         线程 ident 全一致 (单线程亲和); 构造参数与生产一致 (max_workers=1,
         thread_name_prefix="qwen3-mlx"); run_and_close 后正常释放.
         """
-        # fake 池状态: 构造计数 / 实例收集 / 构造闸门
-        state = {"count": 0, "instances": []}
+        state = {"count": 0, "instances": [], "args": []}
         state_lock = threading.Lock()
-        first_entered = threading.Event()  # 第一个线程已进构造
-        release = threading.Event()  # 放行构造闸门
+        first_entered = threading.Event()
+        contended = threading.Event()
+        gate_done = threading.Event()
+        release = threading.Event()
         _timeout = 5
+        real_executor_cls = concurrent.futures.ThreadPoolExecutor
 
-        class _GatePool:
-            """构造带闸门的 fake 单线程池 — 拉长构造窗口暴露无锁竞态.
+        def _gated_executor(*args, **kwargs):
+            pool = real_executor_cls(*args, **kwargs)
+            max_workers = kwargs.get("max_workers", args[0] if args else None)
+            prefix = kwargs.get("thread_name_prefix", "")
+            with state_lock:
+                state["count"] += 1
+                state["instances"].append(pool)
+                state["args"].append((max_workers, prefix))
+                entered_no = state["count"]
+            if entered_no == 1:
+                first_entered.set()
+                release.wait(timeout=_timeout)
+            else:
+                # base 无锁路径: 第二个进入者立即放行闸门并唤醒主线程
+                gate_done.set()
+                release.set()
+            return pool
 
-            不继承 ThreadPoolExecutor: 用一个真实 worker 线程 + 队列实现
-            submit/shutdown 最小协议, 让 ident 断言有意义且无真池泄漏.
-            """
-
-            def __init__(self, *args, **kwargs):
-                self.max_workers = kwargs.get("max_workers", args[0] if args else None)
-                self.thread_name_prefix = kwargs.get("thread_name_prefix", "")
-                with state_lock:
-                    state["count"] += 1
-                    state["instances"].append(self)
-                    entered_no = state["count"]
-                if entered_no == 1:
-                    # 第一个进入者: 通知主线程后阻塞等待 — 此刻被测代码的
-                    # "检查 None → 写回" 窗口被拉开 (写回发生在构造返回后)
-                    first_entered.set()
-                    release.wait(timeout=_timeout)
-                else:
-                    # base 无锁路径: 第二个进入者放行闸门 (此刻它已通过
-                    # None 检查, 证明竞态真实发生)
-                    release.set()
-                self._queue: queue.SimpleQueue = queue.SimpleQueue()
-                self._thread = threading.Thread(
-                    target=self._drain,
-                    name=f"{self.thread_name_prefix}-fake",
-                    daemon=True,
-                )
-                self._thread.start()
-
-            def _drain(self) -> None:
-                """worker 线程主循环: 串行执行 submit 的 fn (None 哨兵退出)."""
-                while True:
-                    item = self._queue.get()
-                    if item is None:
-                        return
-                    fn, fut = item
-                    try:
-                        fut.set_result(fn())
-                    except BaseException as exc:  # 原样回传给 result()
-                        fut.set_exception(exc)
-
-            def submit(self, fn, *args, **kwargs):
-                fut = concurrent.futures.Future()
-                self._queue.put((lambda: fn(*args, **kwargs), fut))
-                return fut
-
-            def shutdown(self, wait: bool = True) -> None:
-                self._queue.put(None)
-
-        monkeypatch.setattr(mlx_config_mod, "ThreadPoolExecutor", _GatePool)
+        monkeypatch.setattr(mlx_config_mod, "ThreadPoolExecutor", _gated_executor)
 
         mlx_exec = MlxThreadExecutor()
+        mlx_exec._lock = _ContentionLock(mlx_exec._lock, contended, gate_done)
         caller_count = 4
         barrier = threading.Barrier(caller_count)
         results: list = []
         results_lock = threading.Lock()
 
         def access_executor() -> None:
-            """每个调用方: Barrier 齐聚后同时首次访问 executor 并记录实例与 ident."""
             barrier.wait()
             pool = mlx_exec.executor
             worker_ident = pool.submit(threading.get_ident).result()
@@ -115,19 +123,18 @@ class TestMlxThreadExecutorInitRace:
             for thread in threads:
                 thread.start()
             assert first_entered.wait(timeout=_timeout), "至少一个线程必须进入构造"
-            # 修复后: 第二个进入者不存在 → 等待超时 (闸门仍由下一行放行);
-            # base 无锁: 第二个进入者立即 set → 提前返回。返回值不参与断言,
-            # 构造计数断言才是红绿分界。
-            release.wait(timeout=2)
-            release.set()  # 双保险放行, 防修复路径下第一个进入者挂死
+            # 修复后由锁争用事件立即唤醒；base 无锁由第二个构造进入者立即唤醒，均不等超时。
+            assert gate_done.wait(timeout=_timeout), "既未观察到锁争用也未观察到并发构造"
+            release.set()
             for thread in threads:
                 thread.join(timeout=_timeout)
         finally:
-            # 回收所有 fake 池 worker 线程 (含红验路径下多余实例), 不污染同进程后续测试
+            release.set()
             for pool in state["instances"]:
-                pool.shutdown()
+                pool.shutdown(wait=True)
 
         assert len(results) == caller_count, "全部调用方必须拿到执行器并完成 submit"
+        assert contended.is_set(), "未观察到 MlxThreadExecutor._lock 真实争用"
         assert state["count"] == 1, (
             f"并发首次访问创建了 {state['count']} 个 ThreadPoolExecutor "
             f"(期望 1 个): 惰性初始化竞态未锁死"
@@ -138,10 +145,8 @@ class TestMlxThreadExecutorInitRace:
         assert len(worker_idents) == 1, (
             f"工作线程 ident 不唯一 ({worker_idents}): 单线程亲和被破坏"
         )
-        the_pool = state["instances"][0]
-        assert the_pool.max_workers == 1, "构造参数必须保持单线程池"
-        assert the_pool.thread_name_prefix == "qwen3-mlx", (
-            "thread_name_prefix 供线程转储排查识别, 不得漂移"
+        assert state["args"][0] == (1, "qwen3-mlx"), (
+            f"构造参数漂移: {state['args'][0]} (期望 (1, 'qwen3-mlx'))"
         )
 
         mlx_exec.run_and_close(None)

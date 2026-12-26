@@ -170,62 +170,125 @@ class TestTranscribeBasics:
 
 class TestConcurrentDispatch:
     async def test_two_concurrent_tasks_dispatched_to_separate_tx(self):
-        """pool_size=2, 同时起 2 个 task, 各分发到不同 tx, 真并发"""
+        """pool_size=2, 同时起 2 个 task, 各分发到不同 tx, 事件证明真并发"""
         from src.core.qwen3_inproc_pool import Qwen3InProcPool
 
         built = []
+        entered: list[tuple[int, str]] = []
+        inflight = 0
+        max_inflight = 0
+        both_entered = asyncio.Event()
 
         def factory():
-            tx = _make_tx_mock(tx_id=len(built), sleep_sec=0.05)
+            tx_id = len(built)
+            tx = MagicMock()
+            tx.tx_id = tx_id
+            tx.initialize = AsyncMock(return_value=None)
+
+            async def _transcribe(audio_path, task_id, progress_callback=None, output_format="json", options=None):
+                nonlocal inflight, max_inflight
+                inflight += 1
+                max_inflight = max(max_inflight, inflight)
+                entered.append((tx_id, task_id))
+                if inflight == 2:
+                    both_entered.set()
+                try:
+                    await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+                    return _fake_json_result(task_id)
+                finally:
+                    inflight -= 1
+
+            tx.transcribe = AsyncMock(side_effect=_transcribe)
             built.append(tx)
             return tx
 
         pool = Qwen3InProcPool(pool_size=2, transcriber_factory=factory)
         await pool.initialize()
 
-        results = await asyncio.gather(
-            pool.transcribe("a.wav", "t1"),
-            pool.transcribe("b.wav", "t2"),
-        )
+        try:
+            results = await asyncio.gather(
+                pool.transcribe("a.wav", "t1"),
+                pool.transcribe("b.wav", "t2"),
+            )
+        finally:
+            both_entered.set()
+
         assert len(results) == 2
+        assert max_inflight == 2
+        assert {tx_id for tx_id, _ in entered} == {0, 1}
         # 两个 tx 各被调一次 (任一 task 不会 acquire 同一个 tx)
         for tx in built:
             tx.transcribe.assert_awaited_once()
 
     async def test_overflow_task_queues_until_slot_available(self):
-        """pool_size=2 + 3 并发 task: 第 3 个等到 1 个完成才 acquire.
-
-        通过测时序 (sleep_sec 控制) 验证: 头 2 个 task ~ T+sleep 完成,
-        第 3 个 task ~ T+2*sleep 完成. 用 await 顺序差异验证排队行为.
-        """
+        """pool_size=2 + 3 并发 task: 第 3 个等到前 2 个之一完成后才进入."""
         from src.core.qwen3_inproc_pool import Qwen3InProcPool
 
-        # 每个 tx 跑一个 task 用 100ms
         built = []
+        entered_order: list[str] = []
+        finished_order: list[str] = []
+        inflight = 0
+        max_inflight = 0
+        first_two_entered = asyncio.Event()
+        release_first_wave = asyncio.Event()
+        third_entered = asyncio.Event()
+        finished_before_third = 0
 
         def factory():
-            tx = _make_tx_mock(tx_id=len(built), sleep_sec=0.1)
+            tx_id = len(built)
+            tx = MagicMock()
+            tx.tx_id = tx_id
+            tx.initialize = AsyncMock(return_value=None)
+
+            async def _transcribe(audio_path, task_id, progress_callback=None, output_format="json", options=None):
+                nonlocal inflight, max_inflight, finished_before_third
+                inflight += 1
+                max_inflight = max(max_inflight, inflight)
+                entered_order.append(task_id)
+                is_first_wave = len(entered_order) <= 2
+                if is_first_wave and inflight == 2:
+                    first_two_entered.set()
+                elif not is_first_wave:
+                    finished_before_third = len(finished_order)
+                    third_entered.set()
+                try:
+                    if is_first_wave:
+                        await asyncio.wait_for(release_first_wave.wait(), timeout=2.0)
+                    return _fake_json_result(task_id)
+                finally:
+                    inflight -= 1
+                    finished_order.append(task_id)
+
+            tx.transcribe = AsyncMock(side_effect=_transcribe)
             built.append(tx)
             return tx
 
         pool = Qwen3InProcPool(pool_size=2, transcriber_factory=factory)
         await pool.initialize()
 
-        loop_start = asyncio.get_event_loop().time()
-        complete_times: dict[str, float] = {}
+        tasks = [
+            asyncio.create_task(pool.transcribe(f"{tid}.wav", tid))
+            for tid in ("t1", "t2", "t3")
+        ]
+        try:
+            await asyncio.wait_for(first_two_entered.wait(), timeout=2.0)
+            await asyncio.sleep(0)
+            assert not third_entered.is_set(), "前 2 个占满 slot 时第 3 个不应进入"
+            assert len(entered_order) == 2
+            assert max_inflight == 2
+            release_first_wave.set()
+            await asyncio.gather(*tasks)
+        finally:
+            release_first_wave.set()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
-        async def run_one(task_id: str):
-            await pool.transcribe(f"{task_id}.wav", task_id)
-            complete_times[task_id] = asyncio.get_event_loop().time() - loop_start
-
-        await asyncio.gather(run_one("t1"), run_one("t2"), run_one("t3"))
-
-        # 头 2 个 (t1+t2) 并发, ~100ms 完成 (允许 0.18 上限有点宽容值)
-        early_finishers = sorted(complete_times.values())[:2]
-        late_finisher = sorted(complete_times.values())[2]
-        assert all(t < 0.18 for t in early_finishers), f"早完成的应 <180ms, got {early_finishers}"
-        # 第 3 个等到前一个完成才开始, 应该 >= 0.18s (100ms + 100ms - 一点 overlap)
-        assert late_finisher >= 0.18, f"第 3 个应排队 ~200ms, got {late_finisher}"
+        assert third_entered.is_set()
+        assert len(entered_order) == 3
+        assert max_inflight == 2, f"并发数不得超过 pool_size=2, got {max_inflight}"
+        assert finished_before_third >= 1, "第 3 个任务必须在至少一个先行任务完成后才进入"
 
 
 # ==================== 异常 / 边界 ====================
