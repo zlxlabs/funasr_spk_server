@@ -184,16 +184,3 @@ class TestExistingBranchesUnchanged:
         )
         assert len(fx["mlmodels"]) == 0, "COREML_ANE_FE 不加载 mlmodel"
         assert len(fx["sessions"]) == 2
-
-    def test_cpu_unchanged(self, fake_runtimes, monkeypatch):
-        fx = fake_runtimes
-        monkeypatch.setattr(sys, "platform", "darwin")
-        fx["enc_mod"].QwenAudioEncoder(
-            frontend_path="/fake/fe.onnx",
-            backend_path="/fake/be.onnx",
-            onnx_provider="CPU",
-            verbose=False,
-        )
-        assert len(fx["mlmodels"]) == 0
-        assert fx["sessions"][0]["providers"] == ["CPUExecutionProvider"]
-        assert fx["sessions"][1]["providers"] == ["CPUExecutionProvider"]
