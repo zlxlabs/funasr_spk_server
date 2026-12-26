@@ -53,6 +53,8 @@ def test_vllm_chat_engine_concurrent_ordered_with_context_and_concurrency_cap(tm
     peak_in_flight = 0
     seen_payloads: list[dict] = []
     call_idx = 0
+    second_finished = asyncio.Event()
+    completion_order = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
         nonlocal in_flight, peak_in_flight, call_idx
@@ -66,8 +68,12 @@ def test_vllm_chat_engine_concurrent_ordered_with_context_and_concurrency_cap(tm
         in_flight += 1
         peak_in_flight = max(peak_in_flight, in_flight)
         try:
-            # 故意让靠前请求更慢, 验证返回顺序严格按输入 chunk 排序而非完成先后
-            await asyncio.sleep(0.03 if my_idx == 0 else 0.005)
+            # 第二个请求先完成，确定性检验返回顺序与完成顺序无关。
+            if my_idx == 0:
+                await second_finished.wait()
+            completion_order.append(my_idx)
+            if my_idx == 1:
+                second_finished.set()
         finally:
             in_flight -= 1
 
@@ -97,7 +103,8 @@ def test_vllm_chat_engine_concurrent_ordered_with_context_and_concurrency_cap(tm
     )
     assert res.backend == "vllm"
     assert len(res.chunks) >= 3
-    assert peak_in_flight <= 2
+    assert peak_in_flight == 2
+    assert completion_order.index(1) < completion_order.index(0)
     assert [c.text for c in res.chunks] == [f"第{i}段文本" for i in range(len(res.chunks))]
     assert res.text == "".join(f"第{i}段文本" for i in range(len(res.chunks)))
     # 验证 context 进入 system message 且 audio_url 为 data:audio/wav;base64
@@ -305,9 +312,20 @@ def test_vllm_4xx_error_preserves_server_diagnostic(tmp_path):
     assert "terms exceed model context window" in str(exc.value)
 
 
-def test_vllm_transient_503_retries_once_and_persistent_500_fails_loud(tmp_path):
+def test_vllm_transient_503_retries_once_and_persistent_500_fails_loud(tmp_path, monkeypatch):
     import soundfile as sf
+    from types import SimpleNamespace
+    from src.core.qwen3 import asr_vllm
     from src.core.qwen3.asr_vllm import VLLM_REQUEST_FAILED, VllmAsrEngine, run_asr_vllm
+
+    sleeps = []
+
+    async def record_sleep(delay):
+        sleeps.append(delay)
+
+    monkeypatch.setattr(asr_vllm, "asyncio", SimpleNamespace(
+        sleep=record_sleep, Semaphore=asyncio.Semaphore, gather=asyncio.gather, run=asyncio.run
+    ))
 
     wav_path = tmp_path / "s.wav"
     sf.write(str(wav_path), np.zeros(16000 * 2, dtype=np.float32), 16000)
@@ -343,6 +361,7 @@ def test_vllm_transient_503_retries_once_and_persistent_500_fails_loud(tmp_path)
     )
     with pytest.raises(RuntimeError, match=VLLM_REQUEST_FAILED):
         run_asr_vllm(str(wav_path), eng_bad, language="auto")
+    assert sleeps == [0.2, 0.2]
 
 
 def test_vllm_config_env_override_validation_and_cache_recipe(monkeypatch):
