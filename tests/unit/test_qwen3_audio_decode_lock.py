@@ -139,14 +139,20 @@ class _RecordingLock:
 
 
 class _ConcurrencyProbe:
-    """记录 stub 在途并发数: 首个进入者等锁争用或并发重叠事件后放行."""
+    """记录单个解码边界的在途并发数: 首个进入者置 entered 并在独立 gate 上等争用/重叠."""
 
-    def __init__(self, gate: threading.Event | None = None, timeout: float = 5.0):
+    def __init__(
+        self,
+        gate: threading.Event | None = None,
+        entered: threading.Event | None = None,
+        timeout: float = 5.0,
+    ):
         self._lock = threading.Lock()
         self._inflight = 0
         self.max_inflight = 0
         self._first_entered = False
         self._gate = gate
+        self._entered = entered
         self._timeout = timeout
 
     def enter(self) -> None:
@@ -162,10 +168,50 @@ class _ConcurrencyProbe:
             self._gate.set()
         try:
             if should_wait:
+                if self._entered is not None:
+                    self._entered.set()
                 self._gate.wait(timeout=self._timeout)
         finally:
             with self._lock:
                 self._inflight -= 1
+
+
+def _run_boundary_contention(fn, n_contenders: int = 7):
+    """先让首个线程停在目标解码边界，再单起第 2 个线程触发纯净争用/重叠，避免其余线程在其它边界互撞提前开闸."""
+    def _launch(entered: threading.Event, gate: threading.Event):
+        errors: list[BaseException | None] = [None] * (1 + n_contenders)
+
+        def run_one(idx: int) -> None:
+            try:
+                fn()
+            except BaseException as exc:  # 线程内异常回收, 由主线程断言
+                errors[idx] = exc
+
+        first = threading.Thread(target=run_one, args=(0,), daemon=True)
+        contenders = [
+            threading.Thread(target=run_one, args=(i + 1,), daemon=True)
+            for i in range(n_contenders)
+        ]
+        try:
+            first.start()
+            assert entered.wait(timeout=5.0), "首个线程未进入目标解码边界"
+            if contenders:
+                # 先只启动 1 个争用者，确保只有它能与 first 在目标边界发生锁争用或并发重叠
+                contenders[0].start()
+                assert gate.wait(timeout=5.0), "第 2 个线程既未触发锁争用也未与首个线程重叠"
+                for t in contenders[1:]:
+                    t.start()
+            first.join(10)
+            for t in contenders:
+                t.join(10)
+        finally:
+            gate.set()
+            first.join(5)
+            for t in contenders:
+                t.join(5)
+        return errors
+
+    return _launch
 
 
 class TestDecodeLockConcurrency:
@@ -309,40 +355,47 @@ class TestVendorLoadAudioNumpyLock:
     def test_vendor_load_audio_numpy_serializes_libsndfile(
         self, monkeypatch, tmp_path
     ) -> None:
-        """多线程 vendor load_audio_numpy: sf.info+sf.read 段最大在途并发恒为 1."""
+        """多线程 vendor load_audio_numpy: sf.info 与 sf.read 各自独立边界窗口, 并发恒为 1."""
         vendor_audio = _import_vendor_audio()
-
-        contended = threading.Event()
-        gate = threading.Event()
-        probe = _ConcurrencyProbe(gate=gate)
-        monkeypatch.setattr(
-            vendor_audio,
-            "_DECODE_LOCK",
-            _RecordingLock(vendor_audio._DECODE_LOCK, contended, gate),
-        )
+        real_lock = vendor_audio._DECODE_LOCK
         real_info, real_read = audio_io.sf.info, audio_io.sf.read
-
-        def probing_info(*args, **kwargs):
-            probe.enter()
-            return real_info(*args, **kwargs)
-
-        def probing_read(*args, **kwargs):
-            probe.enter()
-            return real_read(*args, **kwargs)
-
-        monkeypatch.setattr(audio_io.sf, "info", probing_info)
-        monkeypatch.setattr(audio_io.sf, "read", probing_read)
         path = _write_wav(tmp_path)
-        try:
-            _, errors = _run_concurrently(lambda: vendor_audio.load_audio_numpy(str(path)))
-        finally:
-            gate.set()
 
-        assert not any(errors), errors
-        assert probe.max_inflight == 1, (
-            f"vendor libsndfile 段被并发进入 {probe.max_inflight} 次 — 共用锁未覆盖"
-        )
-        assert contended.is_set(), "未观察到 vendor _DECODE_LOCK 真实争用"
+        # 为 sf.info 与 sf.read 分别创建全新的 Event/gate 与探针，防止首次争用提前打开后续边界窗口
+        for boundary in ("sf.info", "sf.read"):
+            entered = threading.Event()
+            contended = threading.Event()
+            gate = threading.Event()
+            probe = _ConcurrencyProbe(gate=gate, entered=entered)
+            monkeypatch.setattr(
+                vendor_audio,
+                "_DECODE_LOCK",
+                _RecordingLock(real_lock, contended, gate),
+            )
+
+            if boundary == "sf.info":
+                def probing_info(*args, _p=probe, **kwargs):
+                    _p.enter()
+                    return real_info(*args, **kwargs)
+
+                monkeypatch.setattr(audio_io.sf, "info", probing_info)
+                monkeypatch.setattr(audio_io.sf, "read", real_read)
+            else:
+                def probing_read(*args, _p=probe, **kwargs):
+                    _p.enter()
+                    return real_read(*args, **kwargs)
+
+                monkeypatch.setattr(audio_io.sf, "info", real_info)
+                monkeypatch.setattr(audio_io.sf, "read", probing_read)
+
+            launcher = _run_boundary_contention(lambda: vendor_audio.load_audio_numpy(str(path)))
+            errors = launcher(entered, gate)
+
+            assert not any(errors), f"{boundary} 并发执行出错: {errors}"
+            assert probe.max_inflight == 1, (
+                f"vendor {boundary} 段被并发进入 {probe.max_inflight} 次 — 共用锁未覆盖"
+            )
+            assert contended.is_set(), f"未观察到 vendor {boundary} 的 _DECODE_LOCK 真实争用"
 
     def test_vendor_and_audio_io_share_one_gate(self, monkeypatch, tmp_path) -> None:
         """跨模块互斥: audio_io 解码持锁期间, vendor 的 sf.info 必须被挡在锁外."""
