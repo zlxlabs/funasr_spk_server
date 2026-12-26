@@ -215,6 +215,30 @@ class TestABASmoothing:
         assert out[1]["speaker"] == "0"
         assert stats["changed"] == 1
 
+    def test_high_density_short_question_not_changed(self) -> None:
+        """A-B-A 中带问号的非空短疑问句即使满足高密度条件也不得改写说话人; 纯问号仍按噪声平滑."""
+        from src.core.qwen3.postprocess import aba_smoothing
+
+        for text, dur in [("嗯？", 0.3), ("对？", 0.4), ("是吗？", 0.5), ("嗯?", 0.3)]:
+            segments = [
+                _seg(0.0, 2.0, "0", "前"),
+                _seg(2.0, 2.0 + dur, "1", text),
+                _seg(2.0 + dur, 5.0, "0", "后"),
+            ]
+            out, stats = aba_smoothing(segments, max_mid_sec=1.5)
+            assert out[1]["speaker"] == "1", text
+            assert stats["changed"] == 0, text
+
+        for punct in ["?", "？"]:
+            segments = [
+                _seg(0.0, 2.0, "0", "前"),
+                _seg(2.0, 2.2, "1", punct),
+                _seg(2.2, 5.0, "0", "后"),
+            ]
+            out, stats = aba_smoothing(segments, max_mid_sec=1.5)
+            assert out[1]["speaker"] == "0", punct
+            assert stats["changed"] == 1, punct
+
 
 class TestMergeConsecutiveSameSpeaker:
     """merge_consecutive_same_speaker: 相邻同 speaker + 小 gap 合并."""

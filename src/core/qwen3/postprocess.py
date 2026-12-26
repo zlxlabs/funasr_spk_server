@@ -8,9 +8,12 @@ from __future__ import annotations
 import re
 
 
+_STRIP_PUNCT_RE = re.compile(r"[\s，。！？；：、…—~,.!?;:\"'“”‘’（）()]+")
+
+
 def is_backchannel(text: str) -> bool:
     """识别纯附和词及标点噪声，不把否定或疑问句当成附和。"""
-    core = re.sub(r"[\s，。！？；：、…—~,.!?;:\"'“”‘’（）()]+", "", text or "")
+    core = _STRIP_PUNCT_RE.sub("", text or "")
     if not core:
         return True
     if "?" in text or "？" in text:
@@ -120,6 +123,10 @@ def aba_smoothing(
         if dur > max_mid_sec:
             continue
         text = (b.get("text") or "").strip()
+        core = _STRIP_PUNCT_RE.sub("", text)
+        # 非空文本含中英文问号视为疑问句，禁止被 backchannel 或高密度短段分支改写说话人
+        if core and ("?" in text or "？" in text):
+            continue
         cps = (len(text) / dur) if dur > 0 else 0
         # 接受: backchannel / 极短高密度切碎 (<=1.0s 且 cps>=5)
         if is_backchannel(text) or (dur <= 1.0 and cps >= 5):
