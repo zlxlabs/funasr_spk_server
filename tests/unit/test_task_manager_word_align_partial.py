@@ -55,3 +55,44 @@ async def test_partial_word_align_metadata_and_cache_are_demoted(tmp_path):
     assert task.result.metadata["word_align_failed_windows"] == 1
     assert task.result.metadata["word_align"] is False
     assert mock_db.save_result.await_args.kwargs["engine"] == "qwen3"
+
+
+@pytest.mark.asyncio
+async def test_partial_words_are_not_persisted_in_no_wa_cache(tmp_path):
+    import json
+    import sqlite3
+    from src.core.database import DatabaseManager
+    from src.core.task_manager import TaskManager
+    from src.models.schemas import TranscriptionResult, TranscriptionSegment, TranscriptionTask
+
+    db = DatabaseManager(str(tmp_path / "cache.db"))
+    await db.init_db()
+    mgr = TaskManager()
+    task = TranscriptionTask(task_id="partial", file_name="x.wav", file_path=str(tmp_path / "x.wav"),
+                             file_size=1, file_hash="hash", engine="qwen3", output_format="json")
+    task.options.word_align = True
+    mgr.tasks[task.task_id] = task
+    (tmp_path / "x.wav").write_bytes(b"x")
+    result = TranscriptionResult(task_id=task.task_id, file_name="x.wav", file_hash=task.file_hash,
+        duration=2, segments=[TranscriptionSegment(start_time=0, end_time=1, text="你",
+        speaker="Speaker1", words=[{"text": "你", "start": 0.1, "end": 0.2}]),
+        TranscriptionSegment(start_time=1, end_time=2, text="好", speaker="Speaker1")],
+        speakers=["Speaker1"], processing_time=0.1)
+    transcriber = MagicMock()
+    transcriber.transcribe = AsyncMock(return_value=(result, {"word_align": {"partial": True}}))
+    with patch("src.core.transcriber_dispatch.resolve_transcriber", return_value=transcriber), \
+         patch("src.core.task_manager.db_manager", db), \
+         patch.object(mgr, "_notify_task_progress", new=AsyncMock()), \
+         patch.object(mgr, "_notify_task_complete", new=AsyncMock()):
+        await mgr._process_task(task.task_id)
+
+    with sqlite3.connect(db.db_path) as conn:
+        rows = conn.execute("SELECT engine, result FROM transcription_cache").fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] == "qwen3"
+    assert all(segment.get("words") is None for segment in json.loads(rows[0][1])["segments"])
+    cached = await db.get_cached_result(task.file_hash, engine="qwen3")
+    assert cached is not None
+    assert all(segment.words is None for segment in cached.segments)
+    assert task.result.segments[0].words
+    assert result.segments[0].words
