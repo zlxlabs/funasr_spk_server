@@ -453,8 +453,17 @@ class TestFileBasedPoolHotReuse:
         )
         pool._calculate_timeout = MagicMock(return_value=5)
         await pool.initialize()
-        first_pid = pool.worker_processes[0].pid
+        first_proc = pool.worker_processes[0]
+        first_pid = first_proc.pid
+        finish_release = pool._finish_worker_lease_release
 
+        async def finish_after_exit(lease, force, replenish, reusable=False):
+            # 结果文件先于退出发布；确保生产代码的 poll 观察到真实退出。
+            if lease.process is first_proc and reusable:
+                await asyncio.to_thread(first_proc.wait, timeout=10)
+            await finish_release(lease, force, replenish, reusable)
+
+        monkeypatch.setattr(pool, "_finish_worker_lease_release", finish_after_exit)
         warnings = []
         sink_id = logger.add(warnings.append, level="WARNING", format="{message}")
         try:
@@ -463,11 +472,9 @@ class TestFileBasedPoolHotReuse:
             res1 = await pool.generate_with_pool(str(a1))
             assert res1["worker_pid"] == first_pid
 
-            for _ in range(100):
-                proc = pool.worker_processes[0] if pool.worker_processes else None
-                if proc is not None and proc.poll() is None and proc.pid != first_pid:
-                    break
-                await asyncio.sleep(0.02)
+            replenish_task = pool._worker_replenish_tasks.get(0)
+            if replenish_task is not None:
+                await asyncio.wait_for(replenish_task, timeout=30)
 
             assert any("POOL-HOT-WORKER-DIED" in msg and f"worker_pid={first_pid}" in msg for msg in warnings)
             assert pool.worker_processes[0] is not None
