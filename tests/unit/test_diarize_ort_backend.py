@@ -266,7 +266,11 @@ def test_compute_titanet_embedding_selects_embs_output_not_logits():
 
     sess.run.side_effect = fake_run
 
-    emb = compute_titanet_embedding(np.random.RandomState(0).randn(8000).astype(np.float32), sess)
+    with patch(
+        "src.core.qwen3.diarize_ort.compute_titanet_log_mel",
+        return_value=np.zeros((80, 10), dtype=np.float32),
+    ):
+        emb = compute_titanet_embedding(np.zeros(8000, dtype=np.float32), sess)
     assert emb.shape == (192,), f"应取 192 维 embs 输出, got {emb.shape}"
 
 
@@ -409,10 +413,11 @@ def test_run_diarization_ort_cuda_survives_slot_permutation_across_chunks(tmp_pa
 # ==================== run_diarization_dispatched ====================
 
 
-def test_dispatch_default_routes_to_sherpa_on_mac():
+def test_dispatch_default_routes_to_sherpa_on_mac(monkeypatch):
     """无 env override 时 Mac 上应该路由到 sherpa."""
     import sys
 
+    monkeypatch.delenv("FUNASR_QWEN3_DIARIZE_BACKEND", raising=False)
     from src.core.qwen3 import diarize as diarize_mod
 
     with patch.object(sys, "platform", "darwin"), patch.object(
@@ -532,6 +537,9 @@ def test_run_diarization_ort_cuda_threads_custom_step_samples_through_pipeline(t
     ), patch(
         "src.core.qwen3.diarize_ort._get_titanet_session",
         return_value=_make_fake_titanet_session(np.ones(192, dtype=np.float32)),
+    ), patch(
+        "src.core.qwen3.diarize_ort.compute_titanet_log_mel",
+        return_value=np.zeros((80, 10), dtype=np.float32),
     ), p_spf, p_pairs, p_grid:
         turns = run_diarization_ort_cuda(
             audio_path,
@@ -566,6 +574,9 @@ def test_run_diarization_ort_cuda_default_step_samples_stays_16000(tmp_path):
     ), patch(
         "src.core.qwen3.diarize_ort._get_titanet_session",
         return_value=_make_fake_titanet_session(np.ones(192, dtype=np.float32)),
+    ), patch(
+        "src.core.qwen3.diarize_ort.compute_titanet_log_mel",
+        return_value=np.zeros((80, 10), dtype=np.float32),
     ), p_spf, p_pairs, p_grid:
         turns = run_diarization_ort_cuda(
             audio_path,
@@ -742,11 +753,6 @@ def _install_fake_ort_factory(monkeypatch, seg_mock_box: dict, emb_mock_box: dic
     """替身 onnxruntime.InferenceSession: 按 model_path 返回 pyannote / TitaNet mock,
     并记录构造实参 (providers / sess_options)."""
     import onnxruntime
-
-    from tests.unit.test_diarize_ort_backend import (
-        _make_fake_pyannote_session,
-        _make_fake_titanet_session,
-    )
 
     constructed = []
     emb_vec = np.ones(192, dtype=np.float32)
