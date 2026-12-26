@@ -20,6 +20,8 @@ _PROVIDER_NAMES = {
     "coreml_ane_fe",
     "coreml_ane_full",
 }
+_SAFE_PROVIDER_NAMES = _PROVIDER_NAMES | {"dml", "coreml", "coreml_execution"}
+_RUNTIME_OVERRIDES = {"cpu", "cuda", "mac_ane"}
 
 
 def describe_doctor_artifact(path: object) -> dict[str, object]:
@@ -139,11 +141,20 @@ def doctor_config_snapshot(config: "Config") -> dict[str, object]:
         name: inspect_doctor_directory_target(path)
         for name, path in config.config_directory_targets()
     }
+    safe_provider = configured_provider if configured_provider in _SAFE_PROVIDER_NAMES else "unknown"
+    raw_runtime_override = os.getenv("FUNASR_RUNTIME", "").strip().lower()
+    runtime_override = (
+        ""
+        if not raw_runtime_override
+        else raw_runtime_override
+        if raw_runtime_override in _RUNTIME_OVERRIDES
+        else "unknown"
+    )
     return {
         "engine": config.transcription.default_engine,
         "asr_backend": asr_backend,
-        "provider": configured_provider,
-        "runtime_override": os.getenv("FUNASR_RUNTIME", "").strip().lower(),
+        "provider": safe_provider,
+        "runtime_override": runtime_override,
         "artifacts": {
             "qwen": qwen_artifacts,
             "word_align": describe_doctor_artifact(config.qwen3.word_align_model_path),
@@ -231,7 +242,7 @@ def build_doctor_report(
                 configured_provider, runtime, platform_name, available
             )
             configured_value = _normalize_provider(configured_provider)
-            safe_configured = configured_value if configured_value in _PROVIDER_NAMES | {"dml", "coreml", "coreml_execution"} else "unknown"
+            safe_configured = configured_value if configured_value in _SAFE_PROVIDER_NAMES else "unknown"
             if unsupported:
                 errors.append("unsupported_provider")
             if not _provider_available(target, available):
