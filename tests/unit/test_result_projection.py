@@ -357,6 +357,13 @@ class TestCachedProjection:
         assert cached.speakers == []
 
     @pytest.mark.asyncio
+    async def test_different_engine_query_misses_funasr_row(self, db):
+        """切换引擎后不能返回 FunASR 旧缓存。"""
+        await db.save_result(make_diarized_result("h-xeng-fa"), raw_result=None, engine="funasr")
+        cached = await db.get_cached_result("h-xeng-fa", engine="qwen3", options=SPK)
+        assert cached is None
+
+    @pytest.mark.asyncio
     async def test_different_engine_query_misses_qwen3_row(self, db):
         """切换到 FunASR 后不能返回 Qwen3 旧缓存。"""
         await db.save_result(make_diarized_result("h-xeng-q"), raw_result=None, engine="qwen3")

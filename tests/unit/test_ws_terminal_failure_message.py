@@ -178,6 +178,31 @@ class TestMaintenanceWatchdogNotification:
             config.transcription.task_max_processing_seconds = old_timeout
 
     @pytest.mark.asyncio
+    async def test_watchdog_notify_timeout_does_not_block_maintenance(self, monkeypatch):
+        """单任务通知挂起超时后，维护循环仍执行 sweeper。"""
+        from src.core.config import config
+
+        monkeypatch.setattr(config.transcription, "task_max_processing_seconds", 100)
+        monkeypatch.setattr(config.transcription, "maintenance_notify_timeout_sec", 0.05)
+        manager = TaskManager()
+        manager.tasks["stuck"] = make_task(task_id="stuck", status=TaskStatus.PROCESSING)
+        manager.tasks["stuck"].started_at = datetime.now() - timedelta(seconds=500)
+        manager.is_running = True
+        hang = asyncio.Event()
+
+        async def notify_task_failed(task, *, kind=None):
+            await hang.wait()
+
+        manager._notify_task_failed = notify_task_failed
+        manager._evict_terminal_tasks = MagicMock(side_effect=lambda: setattr(manager, "is_running", False))
+        sweep_mock = AsyncMock()
+        manager._sweep_orphan_upload_files = sweep_mock
+        monkeypatch.setattr("src.core.task_manager.asyncio.sleep", AsyncMock())
+        await asyncio.wait_for(manager._maintenance_loop(), timeout=1.0)
+        assert manager.tasks["stuck"].status == TaskStatus.TIMED_OUT
+        sweep_mock.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_watchdog_notify_timeout_does_not_block_maintenance_or_siblings(
         self, monkeypatch
     ):
