@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -65,42 +64,31 @@ async def test_transcribe_runs_cluster_merge_off_loop_and_keeps_loop_scheduling(
     transcriber = _transcriber()
     _install_outer_stubs(monkeypatch, transcriber)
 
+    loop = asyncio.get_running_loop()
     loop_thread_id = threading.get_ident()
-    merge_started = threading.Event()
-    merge_finished = threading.Event()
+    loop_progressed = threading.Event()
     observed_thread_ids = []
-    loop_ticks_during_merge = 0
+    loop_progressed_during_merge = False
 
     def slow_cluster_merge(turns, _audio_path, _cfg, *, extractor_fn=None, audio_16k=None):
+        nonlocal loop_progressed_during_merge
         observed_thread_ids.append(threading.get_ident())
-        merge_started.set()
-        try:
-            time.sleep(0.08)
-        finally:
-            merge_finished.set()
+        # 在工作线程内向事件循环投递回调并等待；若误在主循环同步执行，wait 会超时返回 False
+        loop.call_soon_threadsafe(loop_progressed.set)
+        loop_progressed_during_merge = loop_progressed.wait(timeout=2.0)
         return turns, []
 
     monkeypatch.setattr(module, "apply_cluster_centroid_merge_to_turns", slow_cluster_merge)
 
-    async def count_loop_ticks_during_merge():
-        nonlocal loop_ticks_during_merge
-        while not merge_started.is_set():
-            await asyncio.sleep(0)
-        while not merge_finished.is_set():
-            loop_ticks_during_merge += 1
-            await asyncio.sleep(0.001)
-
-    ticker = asyncio.create_task(count_loop_ticks_during_merge())
     await transcriber.transcribe(
         str(audio),
         "cluster-offloop",
         options=TranscribeOptions(diarize=True, word_align=False),
     )
-    await ticker
 
     assert observed_thread_ids, "transcribe 必须实际调用 cluster_merge"
     assert observed_thread_ids[0] != loop_thread_id
-    assert loop_ticks_during_merge > 0, "cluster_merge 执行期间事件循环应继续调度协程"
+    assert loop_progressed_during_merge, "cluster_merge 执行期间事件循环应继续调度回调"
 
 
 @pytest.mark.asyncio

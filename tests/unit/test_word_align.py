@@ -68,16 +68,15 @@ def test_build_session_happy(tmp_path):
 
 
 def _patch_ctc(monkeypatch, word_results):
-    """patch ctc_forced_aligner 五步函数, 让 align_window 返回 word_results."""
-    import ctc_forced_aligner as ctc
-
-    monkeypatch.setattr(ctc, "generate_emissions", lambda *a, **k: ("EMIT", 20))
-    monkeypatch.setattr(
-        ctc, "preprocess_text", lambda *a, **k: (["t"], ["text"])
+    """在 sys.modules 注入轻量 ctc_forced_aligner 替身, 让 align_window 返回 word_results."""
+    fake_ctc = types.SimpleNamespace(
+        generate_emissions=lambda *a, **k: ("EMIT", 20),
+        preprocess_text=lambda *a, **k: (["t"], ["text"]),
+        get_alignments=lambda *a, **k: ("SEG", "SCORES", "blk"),
+        get_spans=lambda *a, **k: ["SPAN"],
+        postprocess_results=lambda *a, **k: word_results,
     )
-    monkeypatch.setattr(ctc, "get_alignments", lambda *a, **k: ("SEG", "SCORES", "blk"))
-    monkeypatch.setattr(ctc, "get_spans", lambda *a, **k: ["SPAN"])
-    monkeypatch.setattr(ctc, "postprocess_results", lambda *a, **k: word_results)
+    monkeypatch.setitem(sys.modules, "ctc_forced_aligner", fake_ctc)
 
 
 def test_align_window_happy(monkeypatch):
@@ -256,6 +255,10 @@ def test_word_aligner_cpu_uses_default_batch(monkeypatch):
 
 
 def test_word_aligner_close_disposes_session(monkeypatch):
+    import gc
+
+    gc_calls = []
+    monkeypatch.setattr(gc, "collect", lambda *a, **k: gc_calls.append(1) or 0)
     monkeypatch.setattr(word_align, "build_alignment_session", lambda mp, pv: MagicMock())
     monkeypatch.setattr(word_align, "_build_tokenizer", lambda: MagicMock())
     monkeypatch.setattr(
@@ -267,6 +270,8 @@ def test_word_aligner_close_disposes_session(monkeypatch):
     assert aligner._session is not None
     aligner.close()
     assert aligner._session is None
+    assert aligner._tokenizer is None
+    assert len(gc_calls) == 1
 
 
 # ==================== WordAligner 单例 ====================

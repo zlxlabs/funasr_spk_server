@@ -122,28 +122,29 @@ class TestExactLengthCudaTitaNetBatching:
 
     def test_cuda_exact_length_batching_matches_serial_order_values_and_caps_batch_size(self):
         rng = np.random.default_rng(7)
-        audio = rng.standard_normal(16000 * 30).astype(np.float32) * 0.2
+        audio = rng.standard_normal(16000 * 2).astype(np.float32) * 0.2
 
-        # 构造 40 个 10s 等长段 (>32 触发拆批) + 3 个 5s 等长段 + 2 个互异长度段 + 1 个过短段
+        # 构造 40 个 14400 样点等长段 (>B=4 触发拆批) + 3 个 13120 样点等长段
+        # + 2 个互异长度段 (8000 / 10400, 均 >4800 且 4 桶 mel 帧宽互异) + 1 个过短段
         pairs: list[tuple[int, int]] = []
         ranges: list[list[tuple[int, int]]] = []
         idx = 0
         # 穿插不同长度以验证输出顺序与输入 candidates 严格一致
         for k in range(40):
-            start = (k * 3000) % (16000 * 15)
+            start = (k * 400) % 16000
             pairs.append((idx, 0))
-            ranges.append([(start, start + 160000)])  # 10.0s -> 1001 frames
+            ranges.append([(start, start + 14400)])  # 0.90s -> 91 frames
             idx += 1
             if k in (1, 10, 25):
                 pairs.append((idx, 1))
-                ranges.append([(start, start + 80000)])  # 5.0s -> 501 frames
+                ranges.append([(start, start + 13120)])  # 0.82s -> 83 frames
                 idx += 1
         # 两个互异长度段
         pairs.append((idx, 0))
-        ranges.append([(0, 48000)])  # 3.0s
+        ranges.append([(0, 8000)])  # 0.50s -> 51 frames
         idx += 1
         pairs.append((idx, 1))
-        ranges.append([(1000, 1000 + 64160)])  # 4.01s
+        ranges.append([(1000, 1000 + 10400)])  # 0.65s -> 66 frames
         idx += 1
         # 过短段 (<0.3s) 应被剔除
         pairs.append((idx, 2))
@@ -164,12 +165,13 @@ class TestExactLengthCudaTitaNetBatching:
             audio, pairs, ranges, serial_sess, min_samples, len(audio), max_workers=1,
         )
 
+        assert pairs_batched == pairs[:-1]
         assert pairs_batched == pairs_serial
         assert len(embs_batched) == 45  # 40 + 3 + 2 (过短段剔除)
         for eb, es in zip(embs_batched, embs_serial):
             np.testing.assert_allclose(eb, es, atol=1e-6)
 
-        # 确认确实发生批处理 (40 个 10s 同长按 B=4 拆成 10 批, 3 个 5s 合并为 1 批, 2 个独长各 1 批 = 13 次调用)
+        # 确认确实发生批处理 (40 个 14400 同长按 B=4 拆成 10 批, 3 个 13120 合并为 1 批, 2 个独长各 1 批 = 13 次调用)
         batch_sizes = sorted(shape[0] for shape, _ in cuda_sess.seen_calls)
         assert max(batch_sizes) == diarize_ort.TITANET_CUDA_EXACT_BATCH_SIZE == 4
         assert batch_sizes == [1, 1, 3] + [4] * 10
