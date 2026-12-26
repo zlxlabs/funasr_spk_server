@@ -16,15 +16,10 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _reset_runtime_cache():
-    """每个 test 跑前后清掉 module-level cache, 防止 cross-test 污染."""
-    import importlib
-
-    if "src.core.runtime" in sys.modules:
-        importlib.reload(sys.modules["src.core.runtime"])
-    yield
-    if "src.core.runtime" in sys.modules:
-        importlib.reload(sys.modules["src.core.runtime"])
+def _isolate_runtime_env(monkeypatch):
+    """隔离进程环境变量，避免外部 FUNASR_RUNTIME / DIARIZE_BACKEND 污染单测断言."""
+    monkeypatch.delenv("FUNASR_RUNTIME", raising=False)
+    monkeypatch.delenv("FUNASR_QWEN3_DIARIZE_BACKEND", raising=False)
 
 
 def test_detect_runtime_returns_mac_on_darwin():

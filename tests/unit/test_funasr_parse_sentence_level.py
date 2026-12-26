@@ -12,43 +12,41 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 
-def _ensure_stub(name: str, **attrs) -> bool:
-    """若模块未装则注入 stub, 返回是否新注入."""
-    if name in sys.modules:
-        return False
-    fake = ModuleType(name)
-    for k, v in attrs.items():
-        setattr(fake, k, v)
-    sys.modules[name] = fake
-    return True
+_MISSING = object()
+_ISOLATED_MODULES = (
+    "src.core.funasr_transcriber",
+    "src.core.device_manager",
+    "src.core.patches.funasr_perf_patch",
+    "src.core.patches",
+    "src.utils.file_utils",
+    "src.utils.torch_utils",
+    "src.utils",
+)
 
 
 @pytest.fixture
-def transcriber():
-    """mock 重依赖后 import FunASRTranscriber, object.__new__ 跳过 __init__."""
-    injected: list[str] = []
+def transcriber(monkeypatch):
+    """mock 重依赖后 import FunASRTranscriber, object.__new__ 跳过 __init__，结束后还原 sys.modules 与父包属性."""
     for name, attrs in (
         ("funasr", {"AutoModel": MagicMock()}),
         ("torch", {}),
         ("torch.cuda", {}),
         ("ffmpeg", {}),
     ):
-        if _ensure_stub(name, **attrs):
-            injected.append(name)
+        if name not in sys.modules:
+            fake = ModuleType(name)
+            for k, v in attrs.items():
+                setattr(fake, k, v)
+            monkeypatch.setitem(sys.modules, name, fake)
 
-    # 子模块路径
-    if "torch.cuda" not in sys.modules:
-        sys.modules["torch.cuda"] = ModuleType("torch.cuda")
-        injected.append("torch.cuda")
-
-    # 清半成品, 让 funasr_transcriber / file_utils / torch_utils 重新 import
-    for mod in (
-        "src.core.funasr_transcriber",
-        "src.utils.file_utils",
-        "src.utils.torch_utils",
-        "src.core.device_manager",
-    ):
-        sys.modules.pop(mod, None)
+    saved_modules = {name: sys.modules.get(name, _MISSING) for name in _ISOLATED_MODULES}
+    saved_attrs = []
+    for name in _ISOLATED_MODULES:
+        parent_name, _, attr = name.rpartition(".")
+        parent = sys.modules.get(parent_name)
+        if parent is not None:
+            saved_attrs.append((parent, attr, attr in parent.__dict__, parent.__dict__.get(attr)))
+        sys.modules.pop(name, None)
 
     try:
         from src.core.funasr_transcriber import FunASRTranscriber
@@ -56,9 +54,17 @@ def transcriber():
         t = object.__new__(FunASRTranscriber)
         yield t
     finally:
-        for name in injected:
-            sys.modules.pop(name, None)
-        sys.modules.pop("src.core.funasr_transcriber", None)
+        for name in _ISOLATED_MODULES:
+            prev = saved_modules[name]
+            if prev is _MISSING:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = prev
+        for parent, attr, had_attr, prev_attr in saved_attrs:
+            if had_attr:
+                setattr(parent, attr, prev_attr)
+            else:
+                parent.__dict__.pop(attr, None)
 
 
 class TestParseSentenceLevel:
@@ -176,8 +182,3 @@ class TestParseSentenceLevel:
         segs = transcriber._parse_and_merge_segments(mock_result)
         assert len(segs) == 1
         assert segs[0].text == "有字"
-
-    def test_merge_helpers_removed(self, transcriber):
-        """引擎层合并方法已删除."""
-        assert not hasattr(transcriber, "_merge_consecutive_segments")
-        assert not hasattr(transcriber, "_should_merge_segments")

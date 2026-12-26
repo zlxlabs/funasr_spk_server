@@ -32,9 +32,12 @@ def _fresh_result(task_id):
     ],
 )
 async def test_funasr_fresh_terms_matrix_effective_options_and_output(
-    tmp_path, terms, diarize, word_align,
+    tmp_path, monkeypatch, terms, diarize, word_align,
 ):
+    from src.core.config import config
     from src.core.task_manager import TaskManager
+
+    monkeypatch.setattr(config.transcription, "default_engine", "funasr")
 
     audio = tmp_path / "matrix.wav"
     audio.write_bytes(b"audio")
