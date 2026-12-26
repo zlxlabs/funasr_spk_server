@@ -18,6 +18,9 @@ class TestObservabilityDefaults:
     def test_default_metrics_token_is_none(self) -> None:
         assert ObservabilityConfig().metrics_token is None
 
+    def test_config_has_observability_section(self) -> None:
+        assert isinstance(Config().observability, ObservabilityConfig)
+
 
 class TestObservabilityEnvOverride:
     def test_env_override_metrics_enabled(self, monkeypatch, tmp_path) -> None:
