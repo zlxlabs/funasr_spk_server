@@ -38,9 +38,12 @@ def test_encode_pcm16_wav_bytes_and_strip_asr_tags():
     assert strip_qwen3_asr_tags("") == ""
 
 
-def test_vllm_chat_engine_concurrent_ordered_with_context_and_concurrency_cap(tmp_path):
+def test_vllm_chat_engine_concurrent_ordered_with_context_and_concurrency_cap(tmp_path, monkeypatch):
     """并发发多 chunk 到 mock /v1/chat/completions: 保序、透传 context、限流不超并发上限."""
+    from types import SimpleNamespace
+
     import soundfile as sf
+    from src.core.qwen3 import asr_vllm
     from src.core.qwen3.asr_vllm import VllmAsrEngine, run_asr_vllm
 
     # 写 65s 音频 + chunk_sec=30s → 切成 3~4 段
@@ -58,6 +61,28 @@ def test_vllm_chat_engine_concurrent_ordered_with_context_and_concurrency_cap(tm
     third_entered_while_pair_active = False
     completion_order: list[int] = []
     _timeout = 2.0
+    third_attempted = asyncio.Event()
+    third_acquired = asyncio.Event()
+    acquire_attempts = 0
+
+    class ObservedSemaphore(asyncio.Semaphore):
+        """只观察第三次获取，排队与放行仍由真实信号量执行。"""
+
+        async def acquire(self):
+            nonlocal acquire_attempts
+            acquire_attempts += 1
+            if acquire_attempts != 3:
+                return await super().acquire()
+            assert self.locked(), "第 3 个请求获取并发槽时必须被挡住"
+            # 回调运行前，真实 acquire() 已把当前任务排入等待队列并挂起。
+            asyncio.get_running_loop().call_soon(third_attempted.set)
+            acquired = await super().acquire()
+            third_acquired.set()
+            return acquired
+
+    monkeypatch.setattr(asr_vllm, "asyncio", SimpleNamespace(
+        Semaphore=ObservedSemaphore, gather=asyncio.gather, run=asyncio.run,
+    ))
 
     async def handler(request: httpx.Request) -> httpx.Response:
         nonlocal in_flight, peak_in_flight, call_idx, third_entered_while_pair_active
@@ -73,15 +98,14 @@ def test_vllm_chat_engine_concurrent_ordered_with_context_and_concurrency_cap(tm
         if my_idx >= 2 and in_flight > 2:
             third_entered_while_pair_active = True
         try:
-            # 前两个请求同时占用 2 个并发槽时让出多轮 loop，确保第 3 个请求被信号量挡住；
-            # 随后第二个请求先完成，确定性检验返回顺序与完成顺序无关。
+            # 第 3 个请求实际排队后，再让第二个请求先完成，确定性验证限流与保序。
             if my_idx == 0:
                 await asyncio.wait_for(both_entered.wait(), timeout=_timeout)
                 await asyncio.wait_for(second_finished.wait(), timeout=_timeout)
             elif my_idx == 1:
                 both_entered.set()
-                for _ in range(3):
-                    await asyncio.sleep(0)
+                await asyncio.wait_for(third_attempted.wait(), timeout=_timeout)
+                assert not third_acquired.is_set(), "前两个请求在途时第 3 个请求不得拿到并发槽"
                 assert not third_entered_while_pair_active, "前两个请求在途时第 3 个请求不得进入"
                 assert in_flight == 2, f"释放前前两个请求必须同时在途，实际 in_flight={in_flight}"
             completion_order.append(my_idx)
@@ -117,6 +141,7 @@ def test_vllm_chat_engine_concurrent_ordered_with_context_and_concurrency_cap(tm
     )
     assert res.backend == "vllm"
     assert len(res.chunks) >= 3
+    assert third_acquired.is_set(), "排队的第 3 个请求最终必须拿到并发槽"
     assert peak_in_flight == 2
     assert not third_entered_while_pair_active
     assert completion_order.index(1) < completion_order.index(0)
