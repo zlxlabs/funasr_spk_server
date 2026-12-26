@@ -38,20 +38,7 @@ pytestmark = [
 ]
 
 
-def _models_ready() -> bool:
-    from src.core.config import config
-    paths = [
-        Path(config.qwen3.asr_model_dir) / "qwen3_asr_encoder_frontend.onnx",
-        Path(config.qwen3.asr_model_dir) / "qwen3_asr_encoder_backend.onnx",
-        Path(config.qwen3.asr_model_dir) / "qwen3_asr_llm.gguf",
-    ]
-    return all(p.exists() for p in paths)
-
-
-pytestmark_models = pytest.mark.skipif(
-    not _models_ready(),
-    reason="Qwen3 ASR 模型权重未落地",
-)
+pytestmark.append(pytest.mark.usefixtures("require_qwen3_asr_models"))
 
 
 def _run_asr_once(audio_path: Path, onnx_provider: str) -> dict:

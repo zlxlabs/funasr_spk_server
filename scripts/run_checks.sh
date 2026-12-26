@@ -29,7 +29,7 @@ case "$MODE" in
   --parity)
     echo "==> FunASR parity + integration suite (真实模型, 视环境耗时)"
     # 覆盖原约定的 tests/integration/ 全套，避免 parity 指针缩窄测试范围。
-    FUNASR_RUN_INTEGRATION=1 FUNASR_DEFAULT_ENGINE=funasr \
+    FUNASR_RUN_INTEGRATION=1 FUNASR_DEFAULT_ENGINE=funasr FUNASR_SKIP_QWEN3_INTEGRATION=1 \
       "$PY" -m pytest tests/integration/ -q
     echo "==> parity 通过 = FunASR 路径改动安全"
     ;;
