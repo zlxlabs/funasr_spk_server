@@ -99,6 +99,7 @@ async def test_diarize_failure_waits_for_slow_asr_then_reraises(
     audio = tmp_path / "x.wav"
     audio.write_bytes(b"\x00")
     inflight = {"asr": 0}
+    inflight_at_done: dict[str, int] = {}
     asr_started = threading.Event()
     release_slow = threading.Event()
     failing_future_done = _install_failing_future_watcher(monkeypatch)
@@ -122,10 +123,12 @@ async def test_diarize_failure_waits_for_slow_asr_then_reraises(
     async def observe_and_release(task: asyncio.Task) -> None:
         try:
             await asyncio.wait_for(failing_future_done.wait(), timeout=5.0)
-            # 让出 loop，确保无 return_exceptions=True 时 gather 会立即结束 task
-            await asyncio.sleep(0)
-            assert task.done() is False, "慢支未结束前 transcribe 不得提前完成"
+            # 经过多轮真实 event loop 轮转后仍确认 transcribe 未提前完成且慢支仍在途
+            for _ in range(3):
+                await asyncio.sleep(0)
+                assert task.done() is False, "慢支未结束前 transcribe 不得提前完成"
             assert inflight["asr"] == 1, "放行前 ASR executor 线程必须仍在途"
+            release_slow.set()
         finally:
             release_slow.set()
 
@@ -141,6 +144,9 @@ async def test_diarize_failure_waits_for_slow_asr_then_reraises(
                     options=TranscribeOptions(diarize=True),
                 )
             )
+            transcribe_task.add_done_callback(
+                lambda _t: inflight_at_done.setdefault("asr", inflight["asr"])
+            )
             observer = asyncio.create_task(observe_and_release(transcribe_task))
             try:
                 with pytest.raises(BoomDiarize, match="diarize exploded"):
@@ -154,6 +160,7 @@ async def test_diarize_failure_waits_for_slow_asr_then_reraises(
     finally:
         logger.remove(sink)
 
+    assert inflight_at_done.get("asr") == 0, "transcribe 结束瞬间 ASR executor 线程必须已结束"
     assert inflight["asr"] == 0, "transcribe 抛出时 ASR executor 线程必须已经结束"
     assert "QWEN3-PARALLEL-BRANCH-FAILED" in _log_text(records)
 
@@ -166,6 +173,7 @@ async def test_asr_failure_waits_for_slow_diarize_then_reraises(
     audio = tmp_path / "x.wav"
     audio.write_bytes(b"\x00")
     inflight = {"diarize": 0}
+    inflight_at_done: dict[str, int] = {}
     diarize_started = threading.Event()
     release_slow = threading.Event()
     failing_future_done = _install_failing_future_watcher(monkeypatch)
@@ -188,9 +196,11 @@ async def test_asr_failure_waits_for_slow_diarize_then_reraises(
     async def observe_and_release(task: asyncio.Task) -> None:
         try:
             await asyncio.wait_for(failing_future_done.wait(), timeout=5.0)
-            await asyncio.sleep(0)
-            assert task.done() is False, "慢支未结束前 transcribe 不得提前完成"
+            for _ in range(3):
+                await asyncio.sleep(0)
+                assert task.done() is False, "慢支未结束前 transcribe 不得提前完成"
             assert inflight["diarize"] == 1, "放行前 diarize executor 线程必须仍在途"
+            release_slow.set()
         finally:
             release_slow.set()
 
@@ -206,6 +216,9 @@ async def test_asr_failure_waits_for_slow_diarize_then_reraises(
                     options=TranscribeOptions(diarize=True),
                 )
             )
+            transcribe_task.add_done_callback(
+                lambda _t: inflight_at_done.setdefault("diarize", inflight["diarize"])
+            )
             observer = asyncio.create_task(observe_and_release(transcribe_task))
             try:
                 with pytest.raises(BoomAsr, match="asr exploded"):
@@ -219,5 +232,6 @@ async def test_asr_failure_waits_for_slow_diarize_then_reraises(
     finally:
         logger.remove(sink)
 
+    assert inflight_at_done.get("diarize") == 0, "transcribe 结束瞬间 diarize executor 线程必须已结束"
     assert inflight["diarize"] == 0, "transcribe 抛出时 diarize executor 线程必须已经结束"
     assert "QWEN3-PARALLEL-BRANCH-FAILED" in _log_text(records)
