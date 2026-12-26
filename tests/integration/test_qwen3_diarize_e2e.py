@@ -27,27 +27,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _qwen3_models_ready() -> bool:
-    """检查 6 个核心模型文件是否落地"""
-    from src.core.config import config
-    paths = [
-        Path(config.qwen3.asr_model_dir) / "qwen3_asr_encoder_frontend.onnx",
-        Path(config.qwen3.asr_model_dir) / "qwen3_asr_encoder_backend.onnx",
-        Path(config.qwen3.asr_model_dir) / "qwen3_asr_llm.gguf",
-        Path(config.qwen3.segmentation_model),
-        Path(config.qwen3.embedding_model),
-    ]
-    return all(p.exists() for p in paths)
-
-
-pytestmark2 = pytest.mark.skipif(
-    not _qwen3_models_ready(),
-    reason="Qwen3 模型权重未落地, 跑 scripts/download_qwen3_models.sh 后再试",
-)
-
-
 @pytest.fixture(scope="session")
-def fresh_qwen3_transcriber():
+def fresh_qwen3_transcriber(require_qwen3_models):
     """重置单例 + 返回新 Qwen3DiarizeTranscriber(避免单例状态污染)"""
     from src.core.qwen3_transcriber import (
         get_qwen3_transcriber,

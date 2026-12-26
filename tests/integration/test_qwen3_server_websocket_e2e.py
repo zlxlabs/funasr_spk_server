@@ -55,24 +55,6 @@ pytestmark = [
 ]
 
 
-def _qwen3_models_ready() -> bool:
-    from src.core.config import config
-    paths = [
-        Path(config.qwen3.asr_model_dir) / "qwen3_asr_encoder_frontend.onnx",
-        Path(config.qwen3.asr_model_dir) / "qwen3_asr_encoder_backend.onnx",
-        Path(config.qwen3.asr_model_dir) / "qwen3_asr_llm.gguf",
-        Path(config.qwen3.segmentation_model),
-        Path(config.qwen3.embedding_model),
-    ]
-    return all(p.exists() for p in paths)
-
-
-pytestmark2 = pytest.mark.skipif(
-    not _qwen3_models_ready(),
-    reason="Qwen3 模型权重未落地, 跑 scripts/download_qwen3_models.sh 后再试",
-)
-
-
 def _free_port() -> int:
     """让 OS 分配一个空闲端口."""
     s = socket.socket()
@@ -106,7 +88,7 @@ def _file_hash_md5(path: Path) -> str:
 
 
 @pytest.fixture(scope="module")
-def server_subprocess(tmp_path_factory):
+def server_subprocess(tmp_path_factory, require_qwen3_models):
     """启 run_server.py 在临时 port + 临时 data/upload/temp 目录.
 
     module scope: 启动 server (含 Qwen3 模型 + 2 worker 加载 ~15-20s) 较贵,

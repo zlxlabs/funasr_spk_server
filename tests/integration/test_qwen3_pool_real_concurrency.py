@@ -36,29 +36,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _qwen3_models_ready() -> bool:
-    from src.core.config import config
-    paths = [
-        Path(config.qwen3.asr_model_dir) / "qwen3_asr_encoder_frontend.onnx",
-        Path(config.qwen3.asr_model_dir) / "qwen3_asr_encoder_backend.onnx",
-        Path(config.qwen3.asr_model_dir) / "qwen3_asr_llm.gguf",
-        Path(config.qwen3.segmentation_model),
-        Path(config.qwen3.embedding_model),
-    ]
-    return all(p.exists() for p in paths)
-
-
-pytestmark2 = pytest.mark.skipif(
-    not _qwen3_models_ready(),
-    reason="Qwen3 模型权重未落地, 跑 scripts/download_qwen3_models.sh 后再试",
-)
-
-
 # ==================== fixtures ====================
 
 
 @pytest.fixture
-async def real_qwen3_pool():
+async def real_qwen3_pool(require_qwen3_models):
     """启 N=2 Qwen3 池(真 worker subprocess, 真模型).
 
     注: scope=function 而非 module —— FileBasedProcessPool._management_lock 是 asyncio.Lock,

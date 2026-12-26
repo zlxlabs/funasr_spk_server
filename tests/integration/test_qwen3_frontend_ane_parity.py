@@ -38,22 +38,6 @@ pytestmark = [
 ]
 
 
-def _models_ready() -> bool:
-    from src.core.config import config
-    paths = [
-        Path(config.qwen3.asr_model_dir) / "qwen3_asr_encoder_frontend.onnx",
-        Path(config.qwen3.asr_model_dir) / "qwen3_asr_encoder_backend.onnx",
-        Path(config.qwen3.asr_model_dir) / "qwen3_asr_llm.gguf",
-    ]
-    return all(p.exists() for p in paths)
-
-
-pytestmark_models = pytest.mark.skipif(
-    not _models_ready(),
-    reason="Qwen3 ASR 模型权重未落地",
-)
-
-
 def _run_asr_once(audio_path: Path, onnx_provider: str) -> dict:
     """构造引擎跑一次 ASR, 返回关键字段; 用完即 gc 释放, 避免双引擎驻留"""
     from src.core.config import config
@@ -91,7 +75,7 @@ def _run_asr_once(audio_path: Path, onnx_provider: str) -> dict:
         gc.collect()
 
 
-@pytest.mark.usefixtures("podcast_audio")
+@pytest.mark.usefixtures("podcast_audio", "require_qwen3_asr_models")
 class TestFrontendAneParity:
     def test_asr_text_matches_cpu_baseline(self, podcast_audio: Path):
         """同 audio, CPU vs frontend ANE 的 ASR 输出主要字段应一致 (允许 < 1% chars diff)"""
