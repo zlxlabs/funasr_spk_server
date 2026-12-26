@@ -102,7 +102,17 @@ def test_send_failure_nonzero_and_state_not_recorded(monkeypatch, metrics_alert,
 
 def test_send_success_zero_and_state_recorded(monkeypatch, metrics_alert, alert_env):
     """mock send 成功 → 退出 0 且 state 记录; 发送时 state 还不能已记该告警。"""
-    state_path = alert_env
+    from src.observability.alerting import load_state
+
+    state_path = alert_env.parent / "missing" / "nested" / "state.json"
+    monkeypatch.setenv("FUNASR_ALERT_STATE_PATH", str(state_path))
+    monkeypatch.setattr(metrics_alert.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(metrics_alert, "probe_once", lambda *args, **kwargs: {
+        "reachable": False, "health_status": None,
+        "metrics": {"flat": {}, "labeled": {"funasr_errors_total": {"engine_error": 42.0}}},
+        "health_status_code": None, "metrics_status_code": 200,
+    })
+    assert not state_path.parent.exists()
     order: list[str] = []
 
     async def send_ok(title, content, msg_type="text"):
@@ -117,8 +127,10 @@ def test_send_success_zero_and_state_recorded(monkeypatch, metrics_alert, alert_
     assert rc == 0
     assert order == ["send"]
     assert state_path.exists()
-    state = json.loads(state_path.read_text(encoding="utf-8"))
-    assert "server_down" in state.get("active", {})
+    assert load_state(str(state_path)) == {
+        "active": {"server_down": {"since": 1000.0, "last_notified": 1000.0}},
+        "error_total_seen": 42.0,
+    }
 
 
 def test_notification_disabled_with_alert_nonzero(monkeypatch, metrics_alert, alert_env):
@@ -162,7 +174,7 @@ def test_selftest_rejects_disabled_alerting(monkeypatch, metrics_alert):
     sender.assert_not_called()
 
 
-
+def test_selftest_failure_nonzero(monkeypatch, metrics_alert):
     """--selftest 发送失败 → 非 0, SELFTEST-NOTIFICATION-FAILED。"""
     from unittest.mock import AsyncMock
     from src.core.config import config

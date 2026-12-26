@@ -11,7 +11,6 @@ from src.observability.alerting import (
     evaluate_alerts,
     build_probe,
     load_state,
-    save_state,
 )
 
 
@@ -49,16 +48,6 @@ def _probe(reachable=True, health_status="healthy", metrics_text=_METRICS_SAMPLE
 # ==================== parse_prometheus ====================
 
 class TestParsePrometheus:
-    def test_flat_gauge_parsed(self):
-        out = parse_prometheus(_METRICS_SAMPLE)
-        assert out["flat"]["funasr_queue_size"] == 18.0
-        assert out["flat"]["funasr_queue_max"] == 20.0
-
-    def test_labeled_counter_parsed(self):
-        out = parse_prometheus(_METRICS_SAMPLE)
-        assert out["labeled"]["funasr_errors_total"]["engine_error"] == 7.0
-        assert out["labeled"]["funasr_errors_total"]["queue_full"] == 3.0
-
     def test_comments_and_blank_skipped(self):
         out = parse_prometheus("# comment\n\nfunasr_x 1\n")
         assert out["flat"] == {"funasr_x": 1.0}
@@ -245,22 +234,10 @@ class TestStateIO:
     def test_load_missing_returns_empty(self, tmp_path):
         assert load_state(str(tmp_path / "nope.json")) == {}
 
-    def test_round_trip(self, tmp_path):
-        path = str(tmp_path / "state.json")
-        state = {"active": {"server_down": {"since": 1.0, "last_notified": 1.0}},
-                 "error_total_seen": 42.0}
-        save_state(path, state)
-        assert load_state(path) == state
-
     def test_load_corrupt_returns_empty(self, tmp_path):
         path = tmp_path / "bad.json"
         path.write_text("{not json")
         assert load_state(str(path)) == {}
-
-    def test_save_creates_parent_dir(self, tmp_path):
-        path = str(tmp_path / "sub" / "dir" / "state.json")
-        save_state(path, {"active": {}})
-        assert load_state(path) == {"active": {}}
 
 
 # ==================== 跨模块: 真渲染器 → 解析器 round-trip ====================
