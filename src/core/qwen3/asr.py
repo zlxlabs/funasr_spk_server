@@ -137,7 +137,7 @@ def build_engine_config(
     if encoder_backend_fn is None:
         encoder_backend_fn = (
             _DEFAULT_BACKEND_MLPACKAGE_FN
-            if onnx_provider == "COREML_ANE_FULL"
+            if onnx_provider == "COREML_ANE_FULL" and _sys.platform == "darwin"
             else _DEFAULT_BACKEND_ONNX_FN
         )
 

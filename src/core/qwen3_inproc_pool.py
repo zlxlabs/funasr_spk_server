@@ -54,6 +54,7 @@ class Qwen3InProcPool:
         self._available: Optional[asyncio.Queue] = None
         self._init_lock: Optional[asyncio.Lock] = None
         self._initialized = False
+        self._inflight: set[asyncio.Task] = set()
 
     async def initialize(self) -> None:
         """惰性构造 pool_size 个 transcriber 实例并 init.
@@ -95,32 +96,52 @@ class Qwen3InProcPool:
         assert self._available is not None  # 类型收窄, initialize() 后必非 None
 
         tx = await self._available.get()
-        try:
-            # Card A2: MLX 后端每次调度记一条统一内存遥测 (RSS + Metal active/cache),
-            # 供统一内存增长排查; gguf 后端零额外开销.
-            if getattr(tx, "asr_backend", "gguf") == "mlx":
-                from src.core.qwen3.asr_mlx import get_mlx_memory_stats
+        queue = self._available
 
-                stats = get_mlx_memory_stats()
-                rss_mb = psutil.Process().memory_info().rss / (1024 * 1024)
-                logger.info(
-                    f"[{task_id}] mlx 内存遥测: rss={rss_mb:.0f}MB "
-                    f"metal_active={stats.get('active_mb')}MB "
-                    f"metal_cache={stats.get('cache_mb')}MB"
-                )
-            # 异步音频格式准备 (与 worker 的同步入口同语义, 不得绕过, 且不阻塞 loop):
-            # 非支持格式转临时 .converted.wav 喂模型, 结果 file_name/file_hash 回填原始文件。
-            async with async_prepare_qwen3_audio_input(audio_path) as prepared:
-                result = await tx.transcribe(
-                    audio_path=prepared.actual_audio_path,
-                    task_id=task_id,
-                    progress_callback=progress_callback,
-                    output_format=output_format,
-                    options=options,
-                )
-                return apply_prepared_identity(result, prepared, output_format)
-        finally:
-            self._available.put_nowait(tx)
+        async def run():
+            try:
+                return await self._run_transcribe(tx, audio_path, task_id, progress_callback, output_format, options)
+            finally:
+                queue.put_nowait(tx)
+
+        task = asyncio.create_task(run())
+        self._inflight.add(task)
+
+        def finished(done):
+            self._inflight.discard(done)
+            if not done.cancelled():
+                exc = done.exception()
+                if exc is not None:
+                    logger.error(f"[Qwen3InProcPool] task={task_id} 运行失败: {exc!r}")
+
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
+    async def _run_transcribe(self, tx, audio_path, task_id, progress_callback, output_format, options):
+        """槽位持有期间执行音频准备及转录。"""
+        # Card A2: MLX 后端每次调度记一条统一内存遥测 (RSS + Metal active/cache),
+        # 供统一内存增长排查; gguf 后端零额外开销.
+        if getattr(tx, "asr_backend", "gguf") == "mlx":
+            from src.core.qwen3.asr_mlx import get_mlx_memory_stats
+
+            stats = get_mlx_memory_stats()
+            rss_mb = psutil.Process().memory_info().rss / (1024 * 1024)
+            logger.info(
+                f"[{task_id}] mlx 内存遥测: rss={rss_mb:.0f}MB "
+                f"metal_active={stats.get('active_mb')}MB "
+                f"metal_cache={stats.get('cache_mb')}MB"
+            )
+        # 异步音频格式准备 (与 worker 的同步入口同语义, 不得绕过, 且不阻塞 loop):
+        # 非支持格式转临时 .converted.wav 喂模型, 结果 file_name/file_hash 回填原始文件。
+        async with async_prepare_qwen3_audio_input(audio_path) as prepared:
+            result = await tx.transcribe(
+                audio_path=prepared.actual_audio_path,
+                task_id=task_id,
+                progress_callback=progress_callback,
+                output_format=output_format,
+                options=options,
+            )
+            return apply_prepared_identity(result, prepared, output_format)
 
     async def cleanup(self) -> None:
         """清空池并释放各 tx 资源 (幂等, 生命周期收口)。
@@ -135,6 +156,8 @@ class Qwen3InProcPool:
         if self._init_lock is None:
             self._init_lock = asyncio.Lock()
         async with self._init_lock:
+            if self._inflight:
+                await asyncio.gather(*self._inflight, return_exceptions=True)
             try:
                 for idx, tx in enumerate(self._txs):
                     tx_cleanup = getattr(tx, "cleanup", None)

@@ -92,6 +92,18 @@ class TestCoremlAneFeOnMacos:
 
 
 class TestCoremlAneFeFallback:
+    def test_linux_full_config_uses_onnx_backend(self, fake_ort_module, monkeypatch):
+        from src.core.qwen3.asr import build_engine_config
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        cfg = build_engine_config('/fake', onnx_provider='COREML_ANE_FULL')
+        assert cfg.encoder_backend_fn.endswith('.onnx')
+        _, sessions, enc_mod = fake_ort_module
+        enc_mod.QwenAudioEncoder(frontend_path='/fake/fe.onnx', backend_path=cfg.encoder_backend_fn,
+                                 onnx_provider=cfg.onnx_provider, verbose=False)
+        assert sessions[1]['model_path'].endswith('.onnx')
+        assert sessions[1]['providers'] == ['CPUExecutionProvider']
+
     def test_linux_fallback_cpu_only(self, fake_ort_module, monkeypatch):
         """非 macOS 平台, COREML_ANE_FE 自动 fallback 全 CPU"""
         fake_ort, sessions, enc_mod = fake_ort_module
@@ -130,12 +142,16 @@ class TestExistingBranchesUnchanged:
         fake_ort, sessions, enc_mod = fake_ort_module
         monkeypatch.setattr(sys, "platform", "darwin")
 
+        import src.core.vendor.qwen_asr_gguf.inference.coreml_runner as runner
+        mlmodels = []
+        monkeypatch.setattr(runner.CoreMLZeroCopyRunner, '__init__', lambda *args, **kwargs: mlmodels.append(args))
         enc_mod.QwenAudioEncoder(
             frontend_path="/fake/fe.onnx",
             backend_path="/fake/be.onnx",
             onnx_provider="CPU",
             verbose=False,
         )
+        assert len(mlmodels) == 0
 
         assert sessions[0]["providers"] == ["CPUExecutionProvider"]
         assert sessions[1]["providers"] == ["CPUExecutionProvider"]
