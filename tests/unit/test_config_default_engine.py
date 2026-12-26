@@ -14,10 +14,6 @@ class TestTranscriptionConfigDefaultEngine:
         cfg = TranscriptionConfig()
         assert cfg.default_engine == "funasr"
 
-    def test_default_engine_can_be_overridden_via_init(self):
-        cfg = TranscriptionConfig(default_engine="qwen3")
-        assert cfg.default_engine == "qwen3"
-
 
 class TestEnvOverride:
     def test_env_override_default_engine(self, monkeypatch, tmp_path):

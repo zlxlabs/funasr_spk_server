@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from src.models.schemas import FileUploadRequest, TranscriptionTask
+from src.models.schemas import FileUploadRequest
 from src.api.websocket_handler import WebSocketHandler
 
 
@@ -25,14 +25,6 @@ def test_file_upload_request_language_default_none():
 def test_file_upload_request_language_set():
     req = FileUploadRequest(file_name="a.wav", file_size=1, file_hash="h", language="eng")
     assert req.language == "eng"
-
-
-def test_transcription_task_language_default_none():
-    # 1a 重构后 language 收进嵌套 options (平铺字段已删, 见 test_transcribe_options.py)
-    task = TranscriptionTask(
-        task_id="t", file_name="a.wav", file_path="", file_size=1, file_hash="h"
-    )
-    assert task.options.language is None
 
 
 # ==================== task_manager.create_task ====================

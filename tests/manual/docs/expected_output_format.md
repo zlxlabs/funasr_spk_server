@@ -141,11 +141,9 @@ FunASR 模型返回的原始数据格式：
 运行以下命令验证合并功能：
 
 ```bash
-python tests/test_merge_function.py
+venv/bin/python -m pytest tests/unit/test_result_projection.py tests/unit/test_merge_segments_view.py -q
 ```
 
-期望结果：
-- 原始片段: 15 个
-- 合并后片段: 4 个
-- 合并率: 73%
-- 生成文件: `tests/output/merge_test_result.json`
+说明（原 `tests/manual/core/test_merge_function.py` 手工演示脚本及 `tests/output/merge_test_result.json` 已清理）：
+- `tests/unit/test_merge_segments_view.py`：覆盖同说话人相邻句合并视图（gap、说话人切换、max_span cap、单句超限保留、非单调/重叠边界、幂等性与不 mutate 输入）。
+- `tests/unit/test_result_projection.py`：覆盖 serve 投影层（FunASR JSON 合并视图、SRT 句级旁路、nospk 投影与缓存回退/不回写契约）。
