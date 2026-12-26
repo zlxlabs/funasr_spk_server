@@ -6,8 +6,8 @@ llama 上下文。本测试从公开入口 transcribe() 锁死：抛出原异常
 """
 from __future__ import annotations
 
+import asyncio
 import threading
-import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -71,13 +71,37 @@ def _log_text(records) -> str:
     return "".join(parts)
 
 
+def _install_failing_future_watcher(monkeypatch) -> asyncio.Event:
+    """监听 loop.run_in_executor 返回的 Future，任一以异常结束时置位事件。"""
+    loop = asyncio.get_running_loop()
+    real_run_in_executor = loop.run_in_executor
+    failing_future_done = asyncio.Event()
+
+    def _watching_run_in_executor(executor, func, *args):
+        fut = real_run_in_executor(executor, func, *args)
+
+        def _on_done(done_fut):
+            if not done_fut.cancelled() and done_fut.exception() is not None:
+                failing_future_done.set()
+
+        fut.add_done_callback(_on_done)
+        return fut
+
+    monkeypatch.setattr(loop, "run_in_executor", _watching_run_in_executor)
+    return failing_future_done
+
+
 @pytest.mark.asyncio
-async def test_diarize_failure_waits_for_slow_asr_then_reraises(transcriber, tmp_path):
+async def test_diarize_failure_waits_for_slow_asr_then_reraises(
+    transcriber, tmp_path, monkeypatch
+):
     """diarize 立即抛错时，transcribe 抛出原异常前 ASR 线程必须已经结束。"""
     audio = tmp_path / "x.wav"
     audio.write_bytes(b"\x00")
     inflight = {"asr": 0}
     asr_started = threading.Event()
+    release_slow = threading.Event()
+    failing_future_done = _install_failing_future_watcher(monkeypatch)
     records = []
     sink = logger.add(records.append, level="ERROR")
 
@@ -85,7 +109,7 @@ async def test_diarize_failure_waits_for_slow_asr_then_reraises(transcriber, tmp
         inflight["asr"] += 1
         asr_started.set()
         try:
-            time.sleep(0.5)
+            release_slow.wait(timeout=5.0)
             return _asr_ok()
         finally:
             inflight["asr"] -= 1
@@ -95,17 +119,38 @@ async def test_diarize_failure_waits_for_slow_asr_then_reraises(transcriber, tmp
         assert asr_started.wait(timeout=2.0), "ASR 线程未启动"
         raise BoomDiarize("diarize exploded")
 
+    async def observe_and_release(task: asyncio.Task) -> None:
+        try:
+            await asyncio.wait_for(failing_future_done.wait(), timeout=5.0)
+            # 让出 loop，确保无 return_exceptions=True 时 gather 会立即结束 task
+            await asyncio.sleep(0)
+            assert task.done() is False, "慢支未结束前 transcribe 不得提前完成"
+            assert inflight["asr"] == 1, "放行前 ASR executor 线程必须仍在途"
+        finally:
+            release_slow.set()
+
     try:
         with patch("src.core.qwen3_transcriber.run_asr", side_effect=slow_asr), \
              patch("src.core.qwen3_transcriber.run_diarization_dispatched", side_effect=boom_diarize), \
              patch("src.core.qwen3_transcriber.build_engine", return_value=object()):
-            with pytest.raises(BoomDiarize, match="diarize exploded"):
-                await transcriber.transcribe(
+            transcribe_task = asyncio.create_task(
+                transcriber.transcribe(
                     audio_path=str(audio),
                     task_id="t-orphan-asr",
                     output_format="json",
                     options=TranscribeOptions(diarize=True),
                 )
+            )
+            observer = asyncio.create_task(observe_and_release(transcribe_task))
+            try:
+                with pytest.raises(BoomDiarize, match="diarize exploded"):
+                    await transcribe_task
+                await observer
+            finally:
+                release_slow.set()
+                if not observer.done():
+                    observer.cancel()
+                await asyncio.gather(observer, return_exceptions=True)
     finally:
         logger.remove(sink)
 
@@ -114,12 +159,16 @@ async def test_diarize_failure_waits_for_slow_asr_then_reraises(transcriber, tmp
 
 
 @pytest.mark.asyncio
-async def test_asr_failure_waits_for_slow_diarize_then_reraises(transcriber, tmp_path):
+async def test_asr_failure_waits_for_slow_diarize_then_reraises(
+    transcriber, tmp_path, monkeypatch
+):
     """对称路径：ASR 立即抛错时，也必须等 diarize 结束再抛原异常。"""
     audio = tmp_path / "x.wav"
     audio.write_bytes(b"\x00")
     inflight = {"diarize": 0}
     diarize_started = threading.Event()
+    release_slow = threading.Event()
+    failing_future_done = _install_failing_future_watcher(monkeypatch)
     records = []
     sink = logger.add(records.append, level="ERROR")
 
@@ -131,22 +180,42 @@ async def test_asr_failure_waits_for_slow_diarize_then_reraises(transcriber, tmp
         inflight["diarize"] += 1
         diarize_started.set()
         try:
-            time.sleep(0.5)
+            release_slow.wait(timeout=5.0)
             return [{"start": 0.0, "end": 1.0, "speaker": 0}]
         finally:
             inflight["diarize"] -= 1
+
+    async def observe_and_release(task: asyncio.Task) -> None:
+        try:
+            await asyncio.wait_for(failing_future_done.wait(), timeout=5.0)
+            await asyncio.sleep(0)
+            assert task.done() is False, "慢支未结束前 transcribe 不得提前完成"
+            assert inflight["diarize"] == 1, "放行前 diarize executor 线程必须仍在途"
+        finally:
+            release_slow.set()
 
     try:
         with patch("src.core.qwen3_transcriber.run_asr", side_effect=boom_asr), \
              patch("src.core.qwen3_transcriber.run_diarization_dispatched", side_effect=slow_diarize), \
              patch("src.core.qwen3_transcriber.build_engine", return_value=object()):
-            with pytest.raises(BoomAsr, match="asr exploded"):
-                await transcriber.transcribe(
+            transcribe_task = asyncio.create_task(
+                transcriber.transcribe(
                     audio_path=str(audio),
                     task_id="t-orphan-diarize",
                     output_format="json",
                     options=TranscribeOptions(diarize=True),
                 )
+            )
+            observer = asyncio.create_task(observe_and_release(transcribe_task))
+            try:
+                with pytest.raises(BoomAsr, match="asr exploded"):
+                    await transcribe_task
+                await observer
+            finally:
+                release_slow.set()
+                if not observer.done():
+                    observer.cancel()
+                await asyncio.gather(observer, return_exceptions=True)
     finally:
         logger.remove(sink)
 
