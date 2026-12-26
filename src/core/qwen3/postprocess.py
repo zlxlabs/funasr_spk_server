@@ -8,43 +8,16 @@ from __future__ import annotations
 import re
 
 
-_BACKCHANNEL_TOKENS = {"对", "嗯嗯", "好的", "是的"}
-_PURE_PUNCT_RE = re.compile(r"^[，。！？!?,.\s]+$")
-_QUESTION_TAIL_RE = re.compile(r"(对吗|是吧|是不是|有没有|可以吗|好吗|是吗)$")
-
-
 def is_backchannel(text: str) -> bool:
-    """判断文本是否为 backchannel (空/单字短语气词/多字 backchannel/纯标点).
+    """识别纯附和词及标点噪声，不把否定或疑问句当成附和。"""
+    core = re.sub(r"[\s，。！？；：、…—~,.!?;:\"'“”‘’（）()]+", "", text or "")
+    return not core or (len(core) <= 4 and bool(re.fullmatch(
+        r"(?:对|嗯|啊|是|哦|噢|呃|额|好|行){1,3}[啊嗯哦呀的嘛]?", core
+    )))
 
-    Args:
-        text: segment 的 ASR 文本.
-    """
-    if not text:
-        return True
-    stripped = text.strip()
-    if stripped in _BACKCHANNEL_TOKENS:
-        return True
-    if _PURE_PUNCT_RE.match(text):
-        return True
-    return False
-
-
-_QUESTION_TAIL_MAX_LEN = 14
 
 # 单独调用 drop_tiny_segments 时保留历史 0.1 秒近邻吸附；完整 guard 则透传已有 merge_gap_sec。
 _TINY_SEGMENT_DEFAULT_MAX_GAP_SEC = 0.1
-
-
-def is_question_tail(text: str) -> bool:
-    """判断文本是否为短问句尾巴 (含 '对吗' / '是吧' 等 marker 且 ≤14 字).
-
-    Args:
-        text: segment 的 ASR 文本.
-    """
-    stripped = (text or "").strip()
-    if len(stripped) > _QUESTION_TAIL_MAX_LEN:
-        return False
-    return bool(_QUESTION_TAIL_RE.search(stripped))
 
 
 def drop_tiny_segments(
@@ -70,6 +43,7 @@ def drop_tiny_segments(
     for i, seg in enumerate(segments):
         if i in skip:
             continue
+        seg = dict(seg)
         dur = float(seg["end"]) - float(seg["start"])
         text = (seg.get("text") or "").strip()
         if dur >= min_sec or not text:
@@ -91,6 +65,8 @@ def drop_tiny_segments(
             float(seg["start"]) - float(prev_seg["end"]) <= max_gap_sec
         ):
             prev_seg["text"] = (prev_seg.get("text") or "") + (seg.get("text") or "")
+            if prev_seg.get("words") is not None or seg.get("words") is not None:
+                prev_seg["words"] = list(prev_seg.get("words") or []) + list(seg.get("words") or [])
             prev_seg["end"] = max(float(prev_seg["end"]), float(seg["end"]))
             merged_into_prev += 1
             dropped += 1
@@ -99,6 +75,8 @@ def drop_tiny_segments(
         ):
             new_next = dict(next_seg)
             new_next["text"] = (seg.get("text") or "") + (next_seg.get("text") or "")
+            if seg.get("words") is not None or next_seg.get("words") is not None:
+                new_next["words"] = list(seg.get("words") or []) + list(next_seg.get("words") or [])
             new_next["start"] = min(float(seg["start"]), float(next_seg["start"]))
             skip.add(i + 1)
             out.append(new_next)
