@@ -63,12 +63,12 @@ def _prepare_doctor_fixture(
     config_data,
     dotenv_text: str = "",
 ) -> Path:
-    """准备隔离 fixture 目录（硬链只读源码模板，保留独立配置与可写目录），不启动子进程。"""
+    """准备隔离 fixture 目录（从模板复制源码，保留独立配置与可写目录），不启动子进程。"""
     root = tmp_path / "fixture-repo"
     (root / "scripts").mkdir(parents=True, exist_ok=True)
-    # 使用硬链而非软链，确保 Path(__file__).resolve() 始终落在当前用例目录，不回读主仓或模板。
-    shutil.copytree(source_template / "src", root / "src", copy_function=os.link)
-    os.link(source_template / "scripts" / "doctor.py", root / "scripts" / "doctor.py")
+    # 直接从无 __pycache__ 的模板复制而非软链或硬链：保证跨文件系统可用，且 Path(__file__).resolve() 始终落在当前用例目录。
+    shutil.copytree(source_template / "src", root / "src")
+    shutil.copy2(source_template / "scripts" / "doctor.py", root / "scripts" / "doctor.py")
     if isinstance(config_data, bytes):
         (root / "config.json").write_bytes(config_data)
     elif isinstance(config_data, str):
@@ -302,7 +302,7 @@ def test_doctor_qwen_word_align_is_optional(word_align_artifact):
 
 
 def test_doctor_config_priority_matches_real_config(tmp_path, doctor_source_template):
-    """验证 JSON < profile < .env < 进程 env 四层互异值优先级，防止同值遮蔽假绿。"""
+    """验证 JSON < profile < .env < 进程 env 四层优先级及默认引擎冲突覆盖，防止同值遮蔽假绿。"""
     root = _prepare_doctor_fixture(
         tmp_path,
         doctor_source_template,
@@ -312,16 +312,27 @@ def test_doctor_config_priority_matches_real_config(tmp_path, doctor_source_temp
         },
         "FUNASR_PROFILE=cuda_dev\nFUNASR_QWEN3_ASR_ENCODER_PROVIDER=tensorrt\n",
     )
-    # 无进程 env 覆盖时：.env(tensorrt) 覆盖 profile(cuda) 与 JSON(cpu)，profile(qwen3) 覆盖 JSON(funasr)。
+    # 无进程 env 覆盖时：profile(qwen3) 覆盖 JSON(funasr)，.env(tensorrt) 覆盖 profile(cuda) 与 JSON(cpu)。
     dotenv_result = _run_fixture_doctor(root)
     dotenv_report = json.loads(dotenv_result.stdout)
     assert dotenv_report["engine"] == "qwen3"
     assert dotenv_report["provider"]["configured"] == "tensorrt"
 
-    # 有进程 env 覆盖时：进程 env(coreml_ane_fe) 覆盖 .env(tensorrt)、profile(cuda) 与 JSON(cpu)。
+    # 进程 env 与 .env/profile(mac_dev)/JSON 明确冲突：
+    # - default_engine: 进程 env(qwen3) 覆盖 .env(funasr)、profile mac_dev(funasr) 与 JSON(funasr)
+    # - asr_encoder_provider: 四层互异，进程 env(coreml_ane_fe) 覆盖 .env(tensorrt)、profile(coreml_ane_full) 与 JSON(cpu)
+    (root / ".env").write_text(
+        "FUNASR_PROFILE=mac_dev\n"
+        "FUNASR_DEFAULT_ENGINE=funasr\n"
+        "FUNASR_QWEN3_ASR_ENCODER_PROVIDER=tensorrt\n",
+        encoding="utf-8",
+    )
     env_result = _run_fixture_doctor(
         root,
-        {"FUNASR_QWEN3_ASR_ENCODER_PROVIDER": "coreml_ane_fe"},
+        {
+            "FUNASR_DEFAULT_ENGINE": "qwen3",
+            "FUNASR_QWEN3_ASR_ENCODER_PROVIDER": "coreml_ane_fe",
+        },
     )
     env_report = json.loads(env_result.stdout)
     assert env_report["engine"] == "qwen3"
