@@ -21,6 +21,7 @@ Qwen3PoolTranscriber — 主进程 wrapper, 通过 FileBasedProcessPool 调度 w
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -234,6 +235,58 @@ class TestProgressCallback:
 # ==================== heartbeat progress (避免 client recv timeout 30 min) ====================
 
 
+class _FakeHeartbeatClock:
+    """模块局部可控 Future 时钟：每次 sleep 挂起并置 entered，tick() 推进一拍。"""
+
+    def __init__(self):
+        self.loop = asyncio.get_running_loop()
+        self.delays: list[float] = []
+        self._waiter: asyncio.Future | None = None
+        self.entered = asyncio.Event()
+        self.cancelled_count = 0
+
+    async def sleep(self, delay: float):
+        self.delays.append(delay)
+        fut = self.loop.create_future()
+        self._waiter = fut
+        self.entered.set()
+        try:
+            await fut
+        except asyncio.CancelledError:
+            self.cancelled_count += 1
+            raise
+        finally:
+            if self._waiter is fut:
+                self._waiter = None
+
+    async def tick(self, count: int = 1):
+        for _ in range(count):
+            await asyncio.wait_for(self.entered.wait(), timeout=2.0)
+            self.entered.clear()
+            fut = self._waiter
+            assert fut is not None and not fut.done()
+            fut.set_result(None)
+            await asyncio.wait_for(self.entered.wait(), timeout=2.0)
+
+
+def _install_heartbeat_clock(monkeypatch) -> _FakeHeartbeatClock:
+    import src.core.qwen3_pool_transcriber as pool_mod
+
+    clock = _FakeHeartbeatClock()
+    monkeypatch.setattr(
+        pool_mod,
+        "asyncio",
+        SimpleNamespace(
+            sleep=clock.sleep,
+            create_task=asyncio.create_task,
+            CancelledError=asyncio.CancelledError,
+            iscoroutinefunction=asyncio.iscoroutinefunction,
+            Task=asyncio.Task,
+        ),
+    )
+    return clock
+
+
 class TestHeartbeatProgress:
     """长任务期间周期性发 progress_callback, 避免 client recv timeout.
 
@@ -243,14 +296,16 @@ class TestHeartbeatProgress:
     """
 
     @pytest.mark.asyncio
-    async def test_heartbeat_calls_callback_multiple_times_during_long_task(self):
-        """模拟 1 秒任务, 设 heartbeat 0.05s → callback 应至少被调 5+ 次 (除 0 / 100)"""
+    async def test_heartbeat_calls_callback_multiple_times_during_long_task(self, monkeypatch):
+        """通过模块内可控时钟推 31 tick → 覆盖 0→5→95 封顶→100 完整序列"""
         from src.core.qwen3_pool_transcriber import Qwen3PoolTranscriber
 
+        clock = _install_heartbeat_clock(monkeypatch)
+        pool_done = asyncio.Event()
         custom_pool = MagicMock()
 
         async def slow_pool_op(*args, **kwargs):
-            await asyncio.sleep(1.0)
+            await pool_done.wait()
             return _fake_json_result()
 
         custom_pool.generate_with_pool = AsyncMock(side_effect=slow_pool_op)
@@ -261,27 +316,39 @@ class TestHeartbeatProgress:
         async def progress(pct):
             calls.append(pct)
 
-        await wrapper.transcribe(
-            audio_path="/fake/a.wav", task_id="t-hb", progress_callback=progress
+        task = asyncio.create_task(
+            wrapper.transcribe(
+                audio_path="/fake/a.wav", task_id="t-hb", progress_callback=progress
+            )
         )
+        try:
+            await clock.tick(31)
+        finally:
+            pool_done.set()
+            await task
 
         # 至少 0%, 多次心跳, 100% (>=5 次)
         assert len(calls) >= 5, f"心跳次数应 >=5, 实际 {len(calls)}: {calls}"
-        assert 0 in calls, "应有 0% 起始"
-        assert 100 in calls, "应有 100% 完成"
-        # 心跳值在 (0, 100) 之间至少 3 次
+        assert calls[0] == 0, "应有 0% 起始"
+        assert calls[1] == 5, "首拍应立即发 5%"
+        assert calls[-1] == 100, "应有 100% 完成"
         heartbeat_values = [c for c in calls if 0 < c < 100]
-        assert len(heartbeat_values) >= 3, f"心跳中间值应 >=3 次, 实际 {heartbeat_values}"
+        assert len(heartbeat_values) >= 32, f"31 tick + 初始 5% 应 >=32 次, 实际 {heartbeat_values}"
+        assert heartbeat_values[-2:] == [95, 95], f"末两拍应封顶 95: {heartbeat_values[-4:]}"
+        assert len(clock.delays) >= 32
+        assert all(d == 0.05 for d in clock.delays)
 
     @pytest.mark.asyncio
-    async def test_heartbeat_progress_monotonically_increases_then_caps_at_95(self):
-        """心跳值应单调递增, 封顶 95 (避免比 100% 早)"""
+    async def test_heartbeat_progress_monotonically_increases_then_caps_at_95(self, monkeypatch):
+        """心跳值应单调递增, 推 >=31 tick 后封顶 95 (避免比 100% 早)"""
         from src.core.qwen3_pool_transcriber import Qwen3PoolTranscriber
 
+        clock = _install_heartbeat_clock(monkeypatch)
+        pool_done = asyncio.Event()
         custom_pool = MagicMock()
 
         async def slow(*args, **kwargs):
-            await asyncio.sleep(0.6)
+            await pool_done.wait()
             return _fake_json_result()
 
         custom_pool.generate_with_pool = AsyncMock(side_effect=slow)
@@ -292,20 +359,37 @@ class TestHeartbeatProgress:
         async def progress(pct):
             calls.append(pct)
 
-        await wrapper.transcribe(audio_path="/fake/a.wav", task_id="t", progress_callback=progress)
+        task = asyncio.create_task(
+            wrapper.transcribe(audio_path="/fake/a.wav", task_id="t", progress_callback=progress)
+        )
+        try:
+            await clock.tick(31)
+        finally:
+            pool_done.set()
+            await task
 
         # 0, [heartbeats monotonically increase capped at 95], 100
         heartbeat_values = [c for c in calls if 0 < c < 100]
+        assert calls[0] == 0
+        assert calls[-1] == 100
+        assert heartbeat_values[0] == 5
         assert all(v <= 95 for v in heartbeat_values), f"心跳值应封顶 95, got: {heartbeat_values}"
         assert heartbeat_values == sorted(heartbeat_values), f"心跳值应单调递增: {heartbeat_values}"
+        assert heartbeat_values[-2:] == [95, 95], f"封顶 95 未生效: {heartbeat_values[-4:]}"
 
     @pytest.mark.asyncio
-    async def test_heartbeat_stops_after_pool_completes(self):
+    async def test_heartbeat_stops_after_pool_completes(self, monkeypatch):
         """pool 完成后 heartbeat 必须立即 cancel, 不再产生额外 callback"""
         from src.core.qwen3_pool_transcriber import Qwen3PoolTranscriber
 
+        clock = _install_heartbeat_clock(monkeypatch)
         custom_pool = MagicMock()
-        custom_pool.generate_with_pool = AsyncMock(return_value=_fake_json_result())
+
+        async def wait_hb_then_finish(*args, **kwargs):
+            await asyncio.wait_for(clock.entered.wait(), timeout=2.0)
+            return _fake_json_result()
+
+        custom_pool.generate_with_pool = AsyncMock(side_effect=wait_hb_then_finish)
 
         wrapper = Qwen3PoolTranscriber(pool_size=2, pool=custom_pool, heartbeat_interval_seconds=0.05)
 
@@ -315,19 +399,21 @@ class TestHeartbeatProgress:
 
         await wrapper.transcribe(audio_path="/fake/a.wav", task_id="t", progress_callback=progress)
         snapshot = len(calls)
-        # transcribe 完成后等一会儿, callback 不应再被调
-        await asyncio.sleep(0.3)
+        assert clock.cancelled_count == 1, "transcribe 完成后 heartbeat 必须被 cancel"
+        assert clock._waiter is None, "heartbeat 不应再挂在 sleep 上"
+        await asyncio.sleep(0)
         assert len(calls) == snapshot, f"transcribe 完成后 heartbeat 仍在跑: 前 {snapshot}, 后 {len(calls)}"
 
     @pytest.mark.asyncio
-    async def test_heartbeat_stops_on_pool_error(self):
+    async def test_heartbeat_stops_on_pool_error(self, monkeypatch):
         """pool 抛错时 heartbeat 也必须 cancel"""
         from src.core.qwen3_pool_transcriber import Qwen3PoolTranscriber
 
+        clock = _install_heartbeat_clock(monkeypatch)
         custom_pool = MagicMock()
 
         async def fail_slow(*args, **kwargs):
-            await asyncio.sleep(0.2)
+            await asyncio.wait_for(clock.entered.wait(), timeout=2.0)
             raise RuntimeError("pool 炸了")
 
         custom_pool.generate_with_pool = AsyncMock(side_effect=fail_slow)
@@ -342,8 +428,9 @@ class TestHeartbeatProgress:
             await wrapper.transcribe(audio_path="/fake/a.wav", task_id="t", progress_callback=progress)
 
         snapshot = len(calls)
-        await asyncio.sleep(0.3)
-        # 错误也应停 heartbeat
+        assert clock.cancelled_count == 1, "pool 抛错后 heartbeat 必须被 cancel"
+        assert clock._waiter is None, "pool 抛错后 heartbeat 不应再挂在 sleep 上"
+        await asyncio.sleep(0)
         assert len(calls) == snapshot, "pool 抛错后 heartbeat 仍在跑"
 
     @pytest.mark.asyncio
@@ -410,6 +497,10 @@ class TestPoolExtraTaskFields:
         # mock worker 不存在(_launch 不会真跑)
         fake_proc = MagicMock()
         fake_proc.poll.return_value = None
+        fake_proc.wait.return_value = 0
+        fake_proc._worker_log_file = None
+        fake_proc._worker_private_dirs = ()
+        fake_proc.terminate.side_effect = lambda: setattr(fake_proc.poll, "return_value", 0)
         pool.worker_processes = [fake_proc]
         fake_proc.pid = 4321
 
@@ -451,6 +542,7 @@ class TestPoolExtraTaskFields:
             )
         finally:
             await watcher_task
+            await pool.cleanup()
 
         assert result == "OK"
         # 检查 task_data 包含 extra 字段
