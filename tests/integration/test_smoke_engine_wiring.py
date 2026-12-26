@@ -81,7 +81,8 @@ def _make_fake_transcriber(text: str = "冒烟测试文本", file_hash: str = "h
 # ==================== fixtures ====================
 
 @pytest.fixture
-async def smoke_env(tmp_path):
+async def smoke_env(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     """临时 db / dirs + 重置 db_manager + 起独立 TaskManager + cleanup"""
     # 1. 临时目录
     db_path = tmp_path / "smoke.db"
@@ -91,6 +92,7 @@ async def smoke_env(tmp_path):
     temp_dir.mkdir()
 
     # 2. 切 config 指向临时路径
+    orig_engine = config.transcription.default_engine
     orig_db_path = config.database.path
     orig_upload = config.server.upload_dir
     orig_temp = config.server.temp_dir
@@ -114,6 +116,17 @@ async def smoke_env(tmp_path):
 
     # 4. 独立 TaskManager (用 config 临时值, 启 worker)
     mgr = TaskManager()
+    completed = {}
+    process_task = mgr._process_task
+
+    async def observed_process(task_id):
+        result = await process_task(task_id)
+        if result:
+            completed.setdefault(task_id, asyncio.Event()).set()
+        return result
+
+    mgr._process_task = observed_process
+    mgr._smoke_completed = completed
     await mgr.start()
 
     # 5. 替换 task_manager 模块单例(其它模块 import 进来的也要同步替换)
@@ -127,6 +140,7 @@ async def smoke_env(tmp_path):
         tm_mod.task_manager = orig_tm
         db_mod.db_manager = orig_db_mgr_in_db_mod
         tm_mod.db_manager = orig_db_mgr_in_tm_mod
+        config.transcription.default_engine = orig_engine
         config.database.path = orig_db_path
         config.server.upload_dir = orig_upload
         config.server.temp_dir = orig_temp
@@ -150,16 +164,11 @@ def server_engine_qwen3():
 
 
 async def _wait_for_task(mgr, task_id, timeout=5.0):
-    """轮询等 task COMPLETED / FAILED, 防死等"""
-    interval = 0.05
-    elapsed = 0.0
-    while elapsed < timeout:
-        task = mgr.get_task(task_id)
-        if task and task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
-            return task
-        await asyncio.sleep(interval)
-        elapsed += interval
-    raise AssertionError(f"task {task_id} 未在 {timeout}s 内完成, 当前 status={task.status if task else 'None'}")
+    """等待真实 worker 完成，缓存命中可能已在提交时完成。"""
+    task = mgr.get_task(task_id)
+    if task.status not in (TaskStatus.COMPLETED, TaskStatus.FAILED):
+        await asyncio.wait_for(mgr._smoke_completed.setdefault(task_id, asyncio.Event()).wait(), timeout)
+    return mgr.get_task(task_id)
 
 
 # ==================== 测试用例 ====================
@@ -267,8 +276,7 @@ class TestSmokeCacheHit:
         此 test 显式记录现状: 若未来加 in-flight dedup, 此 assert 会红,
         作为 trigger 提醒维护者把断言改为 == 1.
 
-        触发 race 的关键: fake transcribe 含 await asyncio.sleep, 让两 task
-        真的并发 (而不是 A 跑完写 cache → B 才看 cache → 命中).
+        fake transcribe 等待两次提交完成，确保缓存查询先于写入。
         """
         mgr, db = smoke_env
         audio1 = tmp_path / "race-a.wav"
@@ -280,10 +288,11 @@ class TestSmokeCacheHit:
         fake = _make_fake_transcriber(text="并发同 hash", file_hash="h-race-1")
         orig = fake.transcribe
 
+        release = asyncio.Event()
+
         async def slow_counting_transcribe(*a, **kw):
             call_counter["n"] += 1
-            # 模拟真转录耗时, 让两 task 真的并发 (不是 A 完了 B 才开始)
-            await asyncio.sleep(0.2)
+            await release.wait()
             return await orig(*a, **kw)
         fake.transcribe = slow_counting_transcribe
 
@@ -301,6 +310,7 @@ class TestSmokeCacheHit:
                 mgr.submit_task("ts-race-1", str(audio1)),
                 mgr.submit_task("ts-race-2", str(audio2)),
             )
+            release.set()
             await _wait_for_task(mgr, "ts-race-1")
             await _wait_for_task(mgr, "ts-race-2")
 

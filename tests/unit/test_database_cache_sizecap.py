@@ -9,7 +9,7 @@ eng-review/codex 二审定案:
   cutoff 同日、时间更晚(应保留)的行。修:cutoff 用 `%Y-%m-%d %H:%M:%S`(空格)对齐 DB。
 """
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import aiosqlite
@@ -68,16 +68,31 @@ class TestTimestampRegression:
         db = DatabaseManager(db_path=tmp_db_path)
         await db.init_db()
 
-        cutoff_dt = datetime.now() - timedelta(days=30)
-        # 比 cutoff 新 1 秒 → 应保留。多数情况与 cutoff 同日, 正中 bug;
-        # 极小概率(cutoff 在 xx:xx:59)跨到次日, 此时仍应保留(更不该删), 测试不会假失败。
-        keep_dt = cutoff_dt + timedelta(seconds=1)
-        await _insert_row(tmp_db_path, "boundary_keep",
-                          created_at=_fmt(keep_dt), accessed_at=_fmt(keep_dt))
+        class FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                if tz is None:
+                    return cls(2026, 6, 1, 7)
+                assert tz == timezone.utc
+                return cls(2026, 6, 1, 12, tzinfo=timezone.utc)
+
+        monkeypatch.setattr("src.core.database.datetime", FrozenDateTime)
+        async with aiosqlite.connect(tmp_db_path) as conn:
+            await conn.executemany(
+                """INSERT INTO transcription_cache
+                   (file_hash, file_name, result, raw_result, duration, processing_time,
+                    engine, created_at, accessed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [(name, name + ".wav", "{}", "{}", 1.0, 0.1, "funasr", stamp, stamp)
+                 for name, stamp in (
+                     ("boundary_old", "2026-05-02 11:59:59"),
+                     ("boundary_equal", "2026-05-02 12:00:00"),
+                     ("boundary_keep", "2026-05-02 12:00:01"),
+                 )],
+            )
+            await conn.commit()
 
         await db.clean_old_cache()
-        assert "boundary_keep" in await _hashes(tmp_db_path), \
-            "cutoff 同日、时间更晚的行被误删 → 时间戳格式 bug 未修"
+        assert await _hashes(tmp_db_path) == {"boundary_equal", "boundary_keep"}
 
     @pytest.mark.asyncio
     async def test_ttl_deletes_old_keeps_new(self, tmp_db_path, monkeypatch):
