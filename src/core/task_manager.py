@@ -73,11 +73,6 @@ class ErrorKind(str, Enum):
         否则 QUEUE_FULL / TIMEOUT 会被误判可重试, 坑下一个 caller。"""
         return self in _RETRYABLE_KINDS
 
-    @property
-    def is_model(self) -> bool:
-        """模型相关错误：由统一重试路径恢复，不触发模型重建。"""
-        return self is ErrorKind.MODEL_ERROR
-
 
 # 可重试 kind(显式集合, codex #11 防取反误判)
 _RETRYABLE_KINDS = frozenset({ErrorKind.MODEL_ERROR, ErrorKind.ENGINE_ERROR})
@@ -830,8 +825,13 @@ class TaskManager:
                 if cache_allowed:
                     from src.core.database import cache_save_engine_for
                     save_tag = cache_save_engine_for(task, has_words)
+                    cache_result = transcription_result
+                    if word_align_partial:
+                        cache_result = transcription_result.model_copy(deep=True)
+                        for segment in cache_result.segments:
+                            segment.words = None
                     # 保存到缓存（先于投影, 同上）— funasr 存句级真值, 合并视图只在 serve 出口
-                    await db_manager.save_result(transcription_result, raw_result, engine=save_tag)
+                    await db_manager.save_result(cache_result, raw_result, engine=save_tag)
                 # word_align 失败原因 (fresh 出口回显 metadata.word_align_error, codex #11)
                 # funasr 的 raw_result 是 model.generate() 原始 list (非 dict), word_align 是
                 # qwen3 专属字段 → 仅 dict 形态才取, 否则 None (修生产事故: 'list' object has no attribute 'get')

@@ -35,11 +35,6 @@ class TestRetryable:
         assert ErrorKind.QUEUE_FULL.retryable is False
         assert ErrorKind.TIMEOUT.retryable is False
 
-    def test_is_model_only_for_model_error(self):
-        assert ErrorKind.MODEL_ERROR.is_model is True
-        assert ErrorKind.ENGINE_ERROR.is_model is False
-        assert ErrorKind.NON_RETRYABLE_INPUT.is_model is False
-
 
 class TestClassifyError:
     def test_queue_full_by_isinstance(self):
