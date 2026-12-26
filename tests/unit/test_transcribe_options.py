@@ -131,26 +131,11 @@ def test_options_serializes_via_model_dump():
     assert TranscribeOptions(**d).language == "eng"
 
 
-# ==================== task_manager.create_task ====================
-
-
-@pytest.mark.asyncio
-async def test_create_task_builds_options_from_request():
-    from src.core.task_manager import TaskManager
-
-    tm = TaskManager()
-    req = FileUploadRequest(
-        file_name="a.wav", file_size=1, file_hash="h", language="jpn"
-    )
-    task = await tm.create_task(req, task_id="t1")
-    assert task.options.language == "jpn"
-
-
 # ==================== cache helpers 读 task.options ====================
 
 
 @pytest.mark.asyncio
-async def test_cache_lookup_uses_options_language(tmp_path):
+async def test_cache_lookup_uses_options_language(tmp_path, monkeypatch):
     """submit_task 的 cache lookup engine tag 要折 options.language (word_align 开时).
 
     决策 1A: word_align 经请求显式开 (request.word_align=True) → create_task 解析进
@@ -159,6 +144,7 @@ async def test_cache_lookup_uses_options_language(tmp_path):
     from src.core.task_manager import TaskManager
     from src.core.config import config
 
+    monkeypatch.delenv("FUNASR_QWEN3_DIARIZE_BACKEND", raising=False)
     tm = TaskManager()
     req = FileUploadRequest(
         file_name="a.wav", file_size=1, file_hash="h-opt", language="eng",

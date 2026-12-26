@@ -137,14 +137,3 @@ class TestResolveTranscriberUnknownEngine:
             assert "definitely_not_a_real_engine" in str(exc.value)
         finally:
             config.transcription.default_engine = original
-
-
-# ==================== qwen3_transcriber 模块健壮性 ====================
-
-class TestQwen3TranscriberModule:
-    """qwen3_transcriber 模块基本健壮性 — 真实接口实现在 test_qwen3_transcriber.py 验"""
-
-    def test_qwen3_module_importable(self):
-        from src.core import qwen3_transcriber
-        assert hasattr(qwen3_transcriber, "get_qwen3_transcriber")
-        assert hasattr(qwen3_transcriber, "Qwen3DiarizeTranscriber")

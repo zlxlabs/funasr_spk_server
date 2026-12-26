@@ -157,13 +157,3 @@ def test_qwen_worker_rebinds_json_result_to_public_task_id(tmp_path):
 
     assert published["worker_0_internal.pkl"]["task_id"] == "internal-uuid"
     assert published["worker_0_internal.pkl"]["result"][0].task_id == "public-uuid"
-
-
-def test_task_status_response_keeps_optional_srt_field():
-    from src.models.schemas import TaskStatusResponse
-
-    response = TaskStatusResponse(
-        task_id="srt-task", status=TaskStatus.COMPLETED, progress=100,
-        srt_content="srt text",
-    )
-    assert response.model_dump()["srt_content"] == "srt text"

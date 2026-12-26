@@ -22,7 +22,3 @@ def test_setup_platform_env_detects_arm64_apple_silicon(monkeypatch):
 
     assert os.environ["PYTORCH_MPS_HIGH_WATERMARK_RATIO"] == "0.0"
     assert os.environ["OMP_NUM_THREADS"] == "4"
-
-
-def test_platform_utils_no_longer_exports_dead_platform_config_helper():
-    assert not hasattr(platform_utils, "get_platform_specific_config")

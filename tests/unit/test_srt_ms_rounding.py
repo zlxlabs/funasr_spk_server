@@ -10,6 +10,18 @@ from unittest.mock import MagicMock
 import pytest
 
 
+_MISSING = object()
+_ISOLATED_MODULES = (
+    "src.core.funasr_transcriber",
+    "src.core.device_manager",
+    "src.core.patches.funasr_perf_patch",
+    "src.core.patches",
+    "src.utils.file_utils",
+    "src.utils.torch_utils",
+    "src.utils",
+)
+
+
 @pytest.fixture
 def funasr_transcriber(monkeypatch):
     for name, attrs in (
@@ -21,18 +33,32 @@ def funasr_transcriber(monkeypatch):
         for key, value in attrs.items():
             setattr(module, key, value)
         monkeypatch.setitem(sys.modules, name, module)
-    for name in (
-        "src.core.funasr_transcriber",
-        "src.utils.file_utils",
-        "src.utils.torch_utils",
-        "src.core.device_manager",
-    ):
-        monkeypatch.delitem(sys.modules, name, raising=False)
 
-    from src.core.funasr_transcriber import FunASRTranscriber
+    saved_modules = {name: sys.modules.get(name, _MISSING) for name in _ISOLATED_MODULES}
+    saved_attrs = []
+    for name in _ISOLATED_MODULES:
+        parent_name, _, attr = name.rpartition(".")
+        parent = sys.modules.get(parent_name)
+        if parent is not None:
+            saved_attrs.append((parent, attr, attr in parent.__dict__, parent.__dict__.get(attr)))
+        sys.modules.pop(name, None)
 
-    yield object.__new__(FunASRTranscriber)
-    monkeypatch.delitem(sys.modules, "src.core.funasr_transcriber", raising=False)
+    try:
+        from src.core.funasr_transcriber import FunASRTranscriber
+
+        yield object.__new__(FunASRTranscriber)
+    finally:
+        for name in _ISOLATED_MODULES:
+            prev = saved_modules[name]
+            if prev is _MISSING:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = prev
+        for parent, attr, had_attr, prev_attr in saved_attrs:
+            if had_attr:
+                setattr(parent, attr, prev_attr)
+            else:
+                parent.__dict__.pop(attr, None)
 
 
 @pytest.fixture

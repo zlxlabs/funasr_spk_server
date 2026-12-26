@@ -12,19 +12,11 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-import torch
 from loguru import logger
 from pydantic import ValidationError
 
 import src.core.config as config_module
 from src.core.config import Config, FunASRConfig
-from src.core.patches.funasr_perf_patch import (
-    apply_funasr_perf_patches,
-    expand_jieba_word_punc_ids,
-    extract_batched_speaker_embeddings,
-    fast_ct_transformer_inference,
-    reset_funasr_perf_patches,
-)
 
 
 PUNC_LIST = ["<unk>", "_", "。", "，", "？", "、"]
@@ -92,6 +84,8 @@ def _ref_load_text(data_in, data_type="text"):
 
 
 def _ref_to_device(data, device):
+    import torch
+
     return {
         k: v.to(device) if isinstance(v, torch.Tensor) else v
         for k, v in data.items()
@@ -115,6 +109,8 @@ def _upstream_ct_inference_reference(
     device="cpu",
 ):
     """funasr 1.2.7 CTTransformer.inference 独立参考实现（逐元素索引 + 倒序 insert）。"""
+    import torch
+
     assert len(data_in) == 1
     text = _ref_load_text(data_in)[0]
     tokens = _ref_split_words(text, jieba_usr_dict=model.jieba_usr_dict)
@@ -243,6 +239,8 @@ class _FakeCTModel:
         self.inference_mode_states: list[bool] = []
 
     def punc_forward(self, text, text_lengths):
+        import torch
+
         self.inference_mode_states.append(torch.is_inference_mode_enabled())
         ids = text[0].tolist()
         logits = torch.full((len(ids), len(self.punc_list)), -10.0)
@@ -253,6 +251,8 @@ class _FakeCTModel:
 
 
 def _run_both(text: str, rule_fn, *, split_size: int = 20, jieba_usr_dict=None):
+    from src.core.patches.funasr_perf_patch import fast_ct_transformer_inference
+
     tok = _SimpleTokenizer()
     ref_model = _FakeCTModel(rule_fn, jieba_usr_dict=jieba_usr_dict)
     fast_model = _FakeCTModel(rule_fn, jieba_usr_dict=jieba_usr_dict)
@@ -290,7 +290,9 @@ def isolated_funasr_env(monkeypatch):
 @pytest.fixture(autouse=True)
 def _cleanup_funasr_patches():
     yield
-    reset_funasr_perf_patches()
+    patch_mod = sys.modules.get("src.core.patches.funasr_perf_patch")
+    if patch_mod is not None:
+        patch_mod.reset_funasr_perf_patches()
 
 
 class TestFunASRPerfPatchConfig:
@@ -334,6 +336,8 @@ class TestFunASRPerfPatchConfig:
 class TestFastCTTransformerInference:
     @pytest.mark.parametrize("split_size", [20, 100])
     def test_pure_chinese_multi_batch_bit_exact(self, split_size):
+        import torch
+
         text = "".join(f"今天天气真不错我们去散步吧第{i}句" for i in range(18))
 
         def rule_fn(idx, _tok_id, _total):
@@ -351,6 +355,8 @@ class TestFastCTTransformerInference:
         assert all(fast_model.inference_mode_states)
 
     def test_cache_pop_trigger_limit_comma_cut(self):
+        import torch
+
         # 250 个纯中文字符无句号/问号，必须在超 200 时按最后逗号截断
         text = "啊" * 250
 
@@ -365,6 +371,8 @@ class TestFastCTTransformerInference:
         assert "。" in fast_res[0]["text"]
 
     def test_mixed_zh_en_capitalization_spacing_and_punc_mapping(self):
+        import torch
+
         text = "hello world 今天好吗 how are you 很好"
         # tokens: ['hello', 'world', '今', '天', '好', '吗', 'how', 'are', 'you', '很', '好']
         punc_plan = [1, 3, 1, 1, 1, 4, 1, 1, 2, 1, 1]
@@ -388,6 +396,8 @@ class TestFastCTTransformerInference:
         ],
     )
     def test_end_of_sentence_all_four_branches(self, text, last_punc, expected_suffix, expected_last_id):
+        import torch
+
         def rule_fn(idx, _tok_id, total):
             return last_punc if idx == total - 1 else 1
 
@@ -398,6 +408,9 @@ class TestFastCTTransformerInference:
         assert int(fast_res[0]["punc_array"][-1]) == expected_last_id
 
     def test_jieba_usr_dict_linear_expansion_matches_upstream(self):
+        import torch
+        from src.core.patches.funasr_perf_patch import expand_jieba_word_punc_ids
+
         text = "机器学习hello深度学习world测试"
         usr_dict = ["机器学习", "深度学习"]
 
@@ -413,6 +426,9 @@ class TestFastCTTransformerInference:
         ]
 
     def test_empty_text_returns_empty_punc_array(self):
+        import torch
+        from src.core.patches.funasr_perf_patch import fast_ct_transformer_inference
+
         model = _FakeCTModel(lambda *_a: 1)
         res, meta = fast_ct_transformer_inference(
             model, ["   "], key=["empty-k"], tokenizer=_SimpleTokenizer(), **_CT_HELPER_KWARGS
@@ -425,6 +441,9 @@ class TestFastCTTransformerInference:
 
     def test_single_batch_sync_and_no_elementwise_indexing(self, monkeypatch):
         """验证每批仅一次 .tolist() 批量同步，且不对 punctuations 做逐元素 __getitem__。"""
+        import torch
+        from src.core.patches.funasr_perf_patch import fast_ct_transformer_inference
+
         sync_calls = {"tolist": 0, "getitem": 0}
 
         class _Spy1DTensor:
@@ -474,6 +493,9 @@ class TestFastCTTransformerInference:
 
 class TestBatchedSpeakerEmbeddings:
     def test_batched_extraction_matches_serial_and_strips_batch_size(self):
+        import torch
+        from src.core.patches.funasr_perf_patch import extract_batched_speaker_embeddings
+
         rng = np.random.default_rng(42)
         vad_chunks = [
             [rng.standard_normal(160).astype(np.float32) for _ in range(3)],
@@ -515,6 +537,9 @@ class TestBatchedSpeakerEmbeddings:
             assert torch.equal(batched[idx], expected)
 
     def test_empty_and_1d_embedding_boundaries(self):
+        import torch
+        from src.core.patches.funasr_perf_patch import extract_batched_speaker_embeddings
+
         class _Fake1DModel:
             spk_model = object()
 
@@ -572,6 +597,8 @@ class TestPatchLifecycleAndFailureVisibility:
         return ct_mod, am_mod, _OrigCT, _OrigAM, calls
 
     def test_disabled_skips_patching(self, monkeypatch):
+        from src.core.patches.funasr_perf_patch import apply_funasr_perf_patches
+
         _, _, ct_cls, am_cls, _ = self._install_fake_funasr_modules(monkeypatch)
         orig_ct = ct_cls.inference
         orig_am = am_cls.inference_with_vad
@@ -582,6 +609,11 @@ class TestPatchLifecycleAndFailureVisibility:
         assert am_cls.inference_with_vad is orig_am
 
     def test_idempotent_reapply_updates_config_and_reset_restores(self, monkeypatch):
+        from src.core.patches.funasr_perf_patch import (
+            apply_funasr_perf_patches,
+            reset_funasr_perf_patches,
+        )
+
         _, _, ct_cls, am_cls, calls = self._install_fake_funasr_modules(monkeypatch)
         orig_ct = ct_cls.inference
         orig_am = am_cls.inference_with_vad
@@ -616,6 +648,8 @@ class TestPatchLifecycleAndFailureVisibility:
         assert am_cls.inference_with_vad is orig_am
 
     def test_missing_upstream_logs_failure_visibility_and_degrades(self, monkeypatch):
+        from src.core.patches.funasr_perf_patch import apply_funasr_perf_patches
+
         # 故意不提供 CTTransformer 与 AutoModel 类，触发挂载失败可见性告警
         self._install_fake_funasr_modules(monkeypatch, with_ct=False, with_am=False)
         warnings: list[str] = []
@@ -631,6 +665,9 @@ class TestPatchLifecycleAndFailureVisibility:
 
     def test_patched_inference_with_vad_batches_spk_and_matches_serial(self, monkeypatch):
         """验证 AutoModel.inference_with_vad 补丁在多 VAD 段下跨段批量提 spk_embedding 且结果与串行一致。"""
+        import torch
+        from src.core.patches.funasr_perf_patch import apply_funasr_perf_patches
+
         _, am_mod, _, _, _ = self._install_fake_funasr_modules(monkeypatch)
 
         def _deep_update(dst, src):
