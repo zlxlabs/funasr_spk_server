@@ -23,7 +23,6 @@ import pytest
 from src.core.database import (
     build_qwen3_run_recipe,
     cache_allowed_for,
-    cache_lookup_params,
     cache_params,
     cache_params_for,
     compute_cache_engine,
@@ -147,25 +146,6 @@ class TestComputeCacheEngineRunRecipe:
         assert tag == "funasr"
 
 
-# ==================== cache_lookup_params strict ====================
-
-
-class TestCacheLookupParamsRunRecipe:
-    def test_run_recipe_tag_forces_strict_cross_engine(self):
-        engine = cache_lookup_params(
-            "qwen3", word_align_enabled=False, language=None,
-            word_align_language="chi", diarize=True, run_recipe="mlx-abc123def456",
-        )
-        assert engine == "qwen3+run:mlx-abc123def456"
-
-    def test_plain_tag_keeps_config_default(self):
-        engine = cache_lookup_params(
-            "qwen3", word_align_enabled=False, language=None,
-            word_align_language="chi", diarize=True,
-        )
-        assert engine == "qwen3"
-
-
 # ==================== cache_params / cache_params_for 自动透传 ====================
 
 
@@ -275,7 +255,7 @@ class TestRunRecipeRowsStrictIsolation:
             engine=f"qwen3+run:{recipe}",
         )
 
-        # 精确命中 (strict, 生产路径经 cache_lookup_params → allow_cross=False)
+        # 精确命中 (生产路径经 cache_params 精确查)
         hit = await db.get_cached_result(
             "hR", "json", engine=f"qwen3+run:{recipe}",
             options=TranscribeOptions(),

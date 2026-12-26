@@ -14,7 +14,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from src.core.database import (
-    cache_lookup_params,
     cache_params,
     cache_params_for,
     compute_cache_engine,
@@ -88,25 +87,6 @@ class TestLanguageNormalization:
             word_align_language="chi", diarize=True,
         )
         assert tag == expected
-
-
-# ==================== strict 回退 (T-D #7) ====================
-
-
-class TestLookupStrictness:
-    def test_nospk_tag_forbids_cross_engine(self):
-        tag = cache_lookup_params(
-            "qwen3", word_align_enabled=False, language=None,
-            word_align_language="chi", diarize=False,
-        )
-        assert tag == "qwen3+nospk"
-
-    def test_plain_tag_keeps_config_default(self):
-        tag = cache_lookup_params(
-            "qwen3", word_align_enabled=False, language=None,
-            word_align_language="chi", diarize=True,
-        )
-        assert tag == "qwen3"
 
 
 # ==================== cache_params / cache_params_for 收拢入口 ====================

@@ -201,28 +201,6 @@ def compute_cache_engine(
     return tag
 
 
-def cache_lookup_params(
-    engine: str,
-    *,
-    word_align_enabled: bool,
-    language: Optional[str],
-    word_align_language: str,
-    diarize: bool = True,
-    output_format: str = "json",
-    run_recipe: Optional[str] = None,
-):
-    """返回精确缓存标签给 get_cached_result。"""
-    return compute_cache_engine(
-        engine,
-        word_align_enabled=word_align_enabled,
-        language=language,
-        word_align_language=word_align_language,
-        diarize=diarize,
-        output_format=output_format,
-        run_recipe=run_recipe,
-    )
-
-
 def cache_params(engine: str, options, output_format: str = "json") -> str:
     """返回查询与写入共用的精确缓存标签。
 
@@ -230,7 +208,7 @@ def cache_params(engine: str, options, output_format: str = "json") -> str:
     保证缓存严格按 (file_hash, engine_tag) 隔离。
     """
     run_recipe = _qwen3_effective_run_recipe(options) if engine == "qwen3" else None
-    return cache_lookup_params(
+    return compute_cache_engine(
         engine,
         word_align_enabled=options.word_align,
         language=options.language,

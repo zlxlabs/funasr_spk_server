@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pytest
 
-from src.core.database import compute_cache_engine, cache_lookup_params, cache_params
+from src.core.database import compute_cache_engine, cache_params
 from src.models.schemas import TranscribeOptions
 
 
@@ -168,17 +168,3 @@ class TestCacheSaveEngineDecisionB:
     def test_non_wa_request_unaffected(self):
         from src.core.database import cache_save_engine_for
         assert cache_save_engine_for(self._task(word_align=False), has_words=False) == "qwen3"
-
-
-class TestCacheLookupParams:
-    def test_word_align_tag_forces_strict_cross_engine(self):
-        engine = cache_lookup_params(
-            "qwen3", word_align_enabled=True, language="eng", word_align_language="chi"
-        )
-        assert engine == "qwen3+wa:eng"
-
-    def test_plain_engine_keeps_default_cross_engine(self):
-        engine = cache_lookup_params(
-            "qwen3", word_align_enabled=False, language=None, word_align_language="chi"
-        )
-        assert engine == "qwen3"
