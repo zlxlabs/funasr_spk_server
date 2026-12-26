@@ -43,15 +43,32 @@ def _run_doctor(cwd: Path, **env_overrides: str) -> subprocess.CompletedProcess[
     )
 
 
-def _doctor_fixture(tmp_path, config_data, dotenv_text="", process_env=None):
-    root = tmp_path / "fixture-repo"
-    (root / "scripts").mkdir(parents=True)
+@pytest.fixture(scope="module")
+def doctor_source_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """模块级只读源码模板，避免每个用例重复从主仓 copytree。"""
+    template = tmp_path_factory.mktemp("doctor-source-template")
+    (template / "scripts").mkdir()
     shutil.copytree(
         ROOT / "src",
-        root / "src",
+        template / "src",
         ignore=shutil.ignore_patterns("__pycache__"),
     )
-    shutil.copy(DOCTOR, root / "scripts" / "doctor.py")
+    shutil.copy(DOCTOR, template / "scripts" / "doctor.py")
+    return template
+
+
+def _prepare_doctor_fixture(
+    tmp_path: Path,
+    source_template: Path,
+    config_data,
+    dotenv_text: str = "",
+) -> Path:
+    """准备隔离 fixture 目录（从模板复制源码，保留独立配置与可写目录），不启动子进程。"""
+    root = tmp_path / "fixture-repo"
+    (root / "scripts").mkdir(parents=True, exist_ok=True)
+    # 直接从无 __pycache__ 的模板复制而非软链或硬链：保证跨文件系统可用，且 Path(__file__).resolve() 始终落在当前用例目录。
+    shutil.copytree(source_template / "src", root / "src")
+    shutil.copy2(source_template / "scripts" / "doctor.py", root / "scripts" / "doctor.py")
     if isinstance(config_data, bytes):
         (root / "config.json").write_bytes(config_data)
     elif isinstance(config_data, str):
@@ -59,6 +76,17 @@ def _doctor_fixture(tmp_path, config_data, dotenv_text="", process_env=None):
     else:
         (root / "config.json").write_text(json.dumps(config_data), encoding="utf-8")
     (root / ".env").write_text(dotenv_text, encoding="utf-8")
+    return root
+
+
+def _doctor_fixture(
+    tmp_path: Path,
+    source_template: Path,
+    config_data,
+    dotenv_text: str = "",
+    process_env=None,
+):
+    root = _prepare_doctor_fixture(tmp_path, source_template, config_data, dotenv_text)
     result = _run_fixture_doctor(root, process_env)
     return root, result
 
@@ -232,9 +260,10 @@ def test_doctor_provider_resolution_matches_qwen_supported_paths(
         assert report["errors"] == []
 
 
-def test_doctor_invalid_qwen_fields_are_fatal_even_for_funasr(tmp_path):
+def test_doctor_invalid_qwen_fields_are_fatal_even_for_funasr(tmp_path, doctor_source_template):
     _, result = _doctor_fixture(
         tmp_path,
+        doctor_source_template,
         {
             "transcription": {"default_engine": "funasr"},
             "qwen3": {"backend_mlpackage_units": "not-a-valid-unit"},
@@ -272,21 +301,48 @@ def test_doctor_qwen_word_align_is_optional(word_align_artifact):
     assert report["warnings"] == ["optional_word-align_unavailable"]
 
 
-def test_doctor_config_priority_matches_real_config(tmp_path):
-    _, result = _doctor_fixture(
+def test_doctor_config_priority_matches_real_config(tmp_path, doctor_source_template):
+    """验证 JSON < profile < .env < 进程 env 四层优先级及默认引擎冲突覆盖，防止同值遮蔽假绿。"""
+    root = _prepare_doctor_fixture(
         tmp_path,
-        {"transcription": {"default_engine": "funasr"}},
-        "FUNASR_PROFILE=cuda_dev\nFUNASR_DEFAULT_ENGINE=funasr\n",
-        {"FUNASR_DEFAULT_ENGINE": "qwen3"},
+        doctor_source_template,
+        {
+            "transcription": {"default_engine": "funasr"},
+            "qwen3": {"asr_encoder_provider": "cpu"},
+        },
+        "FUNASR_PROFILE=cuda_dev\nFUNASR_QWEN3_ASR_ENCODER_PROVIDER=tensorrt\n",
     )
-    report = json.loads(result.stdout)
-    assert report["engine"] == "qwen3"
-    assert report["provider"]["configured"] == "cuda"
+    # 无进程 env 覆盖时：profile(qwen3) 覆盖 JSON(funasr)，.env(tensorrt) 覆盖 profile(cuda) 与 JSON(cpu)。
+    dotenv_result = _run_fixture_doctor(root)
+    dotenv_report = json.loads(dotenv_result.stdout)
+    assert dotenv_report["engine"] == "qwen3"
+    assert dotenv_report["provider"]["configured"] == "tensorrt"
+
+    # 进程 env 与 .env/profile(mac_dev)/JSON 明确冲突：
+    # - default_engine: 进程 env(qwen3) 覆盖 .env(funasr)、profile mac_dev(funasr) 与 JSON(funasr)
+    # - asr_encoder_provider: 四层互异，进程 env(coreml_ane_fe) 覆盖 .env(tensorrt)、profile(coreml_ane_full) 与 JSON(cpu)
+    (root / ".env").write_text(
+        "FUNASR_PROFILE=mac_dev\n"
+        "FUNASR_DEFAULT_ENGINE=funasr\n"
+        "FUNASR_QWEN3_ASR_ENCODER_PROVIDER=tensorrt\n",
+        encoding="utf-8",
+    )
+    env_result = _run_fixture_doctor(
+        root,
+        {
+            "FUNASR_DEFAULT_ENGINE": "qwen3",
+            "FUNASR_QWEN3_ASR_ENCODER_PROVIDER": "coreml_ane_fe",
+        },
+    )
+    env_report = json.loads(env_result.stdout)
+    assert env_report["engine"] == "qwen3"
+    assert env_report["provider"]["configured"] == "coreml_ane_fe"
 
 
-def test_doctor_empty_qwen_provider_uses_real_config_value(tmp_path):
+def test_doctor_empty_qwen_provider_uses_real_config_value(tmp_path, doctor_source_template):
     _, result = _doctor_fixture(
         tmp_path,
+        doctor_source_template,
         {"transcription": {"default_engine": "qwen3"}},
         process_env={"FUNASR_QWEN3_ASR_ENCODER_PROVIDER": ""},
     )
@@ -303,8 +359,8 @@ def test_doctor_empty_qwen_provider_uses_real_config_value(tmp_path):
         {"transcription": {"default_engine": "qwen3"}, "qwen3": {"asr_model_dir": None}},
     ],
 )
-def test_doctor_invalid_config_returns_json_exit_two(tmp_path, config_data):
-    _, result = _doctor_fixture(tmp_path, config_data)
+def test_doctor_invalid_config_returns_json_exit_two(tmp_path, doctor_source_template, config_data):
+    _, result = _doctor_fixture(tmp_path, doctor_source_template, config_data)
     assert result.returncode == 2
     report = json.loads(result.stdout)
     assert len(result.stdout.splitlines()) == 1
@@ -313,17 +369,23 @@ def test_doctor_invalid_config_returns_json_exit_two(tmp_path, config_data):
     assert "Traceback" not in result.stderr
 
 
-def test_doctor_dotenv_profile_is_applied_in_subprocess(tmp_path):
-    _, result = _doctor_fixture(tmp_path, {}, "FUNASR_PROFILE=cuda_dev\n")
+def test_doctor_dotenv_profile_is_applied_in_subprocess(tmp_path, doctor_source_template):
+    _, result = _doctor_fixture(
+        tmp_path,
+        doctor_source_template,
+        {},
+        "FUNASR_PROFILE=cuda_dev\n",
+    )
     report = json.loads(result.stdout)
     assert report["engine"] == "qwen3"
     assert report["provider"]["configured"] == "cuda"
     assert result.returncode == 2
 
 
-def test_doctor_null_provider_is_overridden_by_profile(tmp_path):
+def test_doctor_null_provider_is_overridden_by_profile(tmp_path, doctor_source_template):
     _, result = _doctor_fixture(
         tmp_path,
+        doctor_source_template,
         {"qwen3": {"asr_encoder_provider": None}},
         "FUNASR_PROFILE=cuda_dev\n",
     )
@@ -468,8 +530,8 @@ def test_doctor_funasr_does_not_require_qwen_provider(tmp_path):
     assert report["provider"]["fallback_would_occur"] is False
 
 
-def test_doctor_invalid_utf8_config_is_safe_configuration_unavailable(tmp_path):
-    _, result = _doctor_fixture(tmp_path, b"{\xff")
+def test_doctor_invalid_utf8_config_is_safe_configuration_unavailable(tmp_path, doctor_source_template):
+    _, result = _doctor_fixture(tmp_path, doctor_source_template, b"{\xff")
     assert result.returncode == 2
     assert len(result.stdout.splitlines()) == 1
     report = json.loads(result.stdout)
@@ -479,8 +541,8 @@ def test_doctor_invalid_utf8_config_is_safe_configuration_unavailable(tmp_path):
     assert "Traceback" not in result.stderr
 
 
-def test_doctor_invalid_json_config_is_safe_configuration_unavailable(tmp_path):
-    _, result = _doctor_fixture(tmp_path, "{not-json")
+def test_doctor_invalid_json_config_is_safe_configuration_unavailable(tmp_path, doctor_source_template):
+    _, result = _doctor_fixture(tmp_path, doctor_source_template, "{not-json")
     assert result.returncode == 2
     report = json.loads(result.stdout)
     assert report["status"] == "error"
@@ -488,8 +550,8 @@ def test_doctor_invalid_json_config_is_safe_configuration_unavailable(tmp_path):
     assert "not-json" not in result.stdout + result.stderr
 
 
-def test_doctor_missing_config_is_safe_configuration_unavailable(tmp_path):
-    root, _ = _doctor_fixture(tmp_path, {})
+def test_doctor_missing_config_is_safe_configuration_unavailable(tmp_path, doctor_source_template):
+    root = _prepare_doctor_fixture(tmp_path, doctor_source_template, {})
     (root / "config.json").unlink()
     result = _run_fixture_doctor(root)
     assert result.returncode == 2
@@ -498,8 +560,8 @@ def test_doctor_missing_config_is_safe_configuration_unavailable(tmp_path):
     assert "configuration_unavailable" in report["errors"]
 
 
-def test_doctor_unreadable_config_is_safe_configuration_unavailable(tmp_path):
-    root, _ = _doctor_fixture(tmp_path, {})
+def test_doctor_unreadable_config_is_safe_configuration_unavailable(tmp_path, doctor_source_template):
+    root = _prepare_doctor_fixture(tmp_path, doctor_source_template, {})
     (root / "config.json").unlink()
     (root / "config.json").mkdir()
     result = _run_fixture_doctor(root)
@@ -509,9 +571,10 @@ def test_doctor_unreadable_config_is_safe_configuration_unavailable(tmp_path):
     assert "configuration_unavailable" in report["errors"]
 
 
-def test_doctor_real_config_rejects_transcription_type_error(tmp_path):
+def test_doctor_real_config_rejects_transcription_type_error(tmp_path, doctor_source_template):
     _, result = _doctor_fixture(
         tmp_path,
+        doctor_source_template,
         {"transcription": {"max_concurrent_tasks": "bad"}},
     )
     assert result.returncode == 2
@@ -521,9 +584,10 @@ def test_doctor_real_config_rejects_transcription_type_error(tmp_path):
     assert "bad" not in result.stdout + result.stderr
 
 
-def test_doctor_real_config_rejects_qwen_enum_error(tmp_path):
+def test_doctor_real_config_rejects_qwen_enum_error(tmp_path, doctor_source_template):
     _, result = _doctor_fixture(
         tmp_path,
+        doctor_source_template,
         {"qwen3": {"backend_mlpackage_units": "not-a-valid-unit"}},
     )
     assert result.returncode == 2
@@ -533,9 +597,10 @@ def test_doctor_real_config_rejects_qwen_enum_error(tmp_path):
     assert "not-a-valid-unit" not in result.stdout + result.stderr
 
 
-def test_doctor_real_config_rejects_qwen_type_error(tmp_path):
+def test_doctor_real_config_rejects_qwen_type_error(tmp_path, doctor_source_template):
     _, result = _doctor_fixture(
         tmp_path,
+        doctor_source_template,
         {"qwen3": {"num_threads": "not-an-integer"}},
     )
     assert result.returncode == 2
@@ -545,9 +610,10 @@ def test_doctor_real_config_rejects_qwen_type_error(tmp_path):
     assert "not-an-integer" not in result.stdout + result.stderr
 
 
-def test_doctor_env_repairs_lower_priority_bad_config_like_real_config(tmp_path):
+def test_doctor_env_repairs_lower_priority_bad_config_like_real_config(tmp_path, doctor_source_template):
     _, result = _doctor_fixture(
         tmp_path,
+        doctor_source_template,
         {"transcription": {"max_concurrent_tasks": "bad"}},
         process_env={"FUNASR_MAX_CONCURRENT_TASKS": "4"},
     )
@@ -557,21 +623,11 @@ def test_doctor_env_repairs_lower_priority_bad_config_like_real_config(tmp_path)
     assert "configuration_invalid" not in report["errors"]
 
 
-def test_doctor_rejects_invalid_inactive_section_like_real_config(tmp_path):
-    _, result = _doctor_fixture(
-        tmp_path,
-        {"qwen3": {"backend_mlpackage_units": "not-a-valid-unit"}},
-    )
-    report = json.loads(result.stdout)
-    assert result.returncode == 2
-    assert report["status"] == "error"
-    assert "configuration_invalid" in report["errors"]
-
-
-def test_doctor_probe_does_not_create_bytecode_or_directories(tmp_path):
-    root, _ = _doctor_fixture(tmp_path, {})
+def test_doctor_probe_does_not_create_bytecode_or_directories(tmp_path, doctor_source_template):
+    root = _prepare_doctor_fixture(tmp_path, doctor_source_template, {})
     before = sorted(path.relative_to(root).as_posix() for path in root.rglob("*"))
-    result = _run_doctor(root)
+    # _run_fixture_doctor 执行隔离副本 scripts/doctor.py 且取消继承 PYTHONDONTWRITEBYTECODE。
+    result = _run_fixture_doctor(root)
     after = sorted(path.relative_to(root).as_posix() for path in root.rglob("*"))
     assert result.returncode in {0, 1, 2}
     assert before == after
@@ -623,8 +679,8 @@ def test_probe_env_name_cannot_disable_normal_service_config(tmp_path, probe_sou
     assert "NoneType" not in result.stderr
 
 
-def test_doctor_directory_file_target_is_fatal_without_writing(tmp_path):
-    root, _ = _doctor_fixture(tmp_path, {})
+def test_doctor_directory_file_target_is_fatal_without_writing(tmp_path, doctor_source_template):
+    root = _prepare_doctor_fixture(tmp_path, doctor_source_template, {})
     target = root / "upload-file"
     target.write_text("not a directory", encoding="utf-8")
     result = _run_fixture_doctor(root, {"FUNASR_UPLOAD_DIR": str(target)})
@@ -634,8 +690,8 @@ def test_doctor_directory_file_target_is_fatal_without_writing(tmp_path):
     assert "upload-file" not in result.stdout
 
 
-def test_doctor_directory_file_ancestor_is_fatal_without_writing(tmp_path):
-    root, _ = _doctor_fixture(tmp_path, {})
+def test_doctor_directory_file_ancestor_is_fatal_without_writing(tmp_path, doctor_source_template):
+    root = _prepare_doctor_fixture(tmp_path, doctor_source_template, {})
     blocked = root / "blocked"
     blocked.write_text("not a directory", encoding="utf-8")
     result = _run_fixture_doctor(root, {"FUNASR_UPLOAD_DIR": str(blocked / "uploads")})
@@ -644,8 +700,8 @@ def test_doctor_directory_file_ancestor_is_fatal_without_writing(tmp_path):
     assert "directory_unavailable" in report["errors"]
 
 
-def test_doctor_directory_existing_and_creatable_targets_are_usable(tmp_path):
-    root, _ = _doctor_fixture(tmp_path, {})
+def test_doctor_directory_existing_and_creatable_targets_are_usable(tmp_path, doctor_source_template):
+    root = _prepare_doctor_fixture(tmp_path, doctor_source_template, {})
     existing = root / "existing"
     existing.mkdir()
     result = _run_fixture_doctor(
@@ -734,11 +790,12 @@ def test_doctor_directory_target_matrix_keeps_existing_and_ancestor_semantics(tm
     )
 
 
-def test_doctor_nul_directory_config_is_safe_probe_and_cli_error(tmp_path):
+def test_doctor_nul_directory_config_is_safe_probe_and_cli_error(tmp_path, doctor_source_template):
     secret = "doctor-nul-config-secret"
     bad_path = str(tmp_path / f"{secret}\x00target")
-    root, _ = _doctor_fixture(
+    root = _prepare_doctor_fixture(
         tmp_path,
+        doctor_source_template,
         {"server": {"temp_dir": bad_path}},
     )
 
@@ -759,10 +816,11 @@ def test_doctor_nul_directory_config_is_safe_probe_and_cli_error(tmp_path):
     assert bad_path not in doctor.stdout + doctor.stderr
 
 
-def test_probe_stdout_contains_artifact_metadata_but_no_raw_paths(tmp_path):
+def test_probe_stdout_contains_artifact_metadata_but_no_raw_paths(tmp_path, doctor_source_template):
     secret = "doctor-secret-ipc-path"
-    root, _ = _doctor_fixture(
+    root = _prepare_doctor_fixture(
         tmp_path,
+        doctor_source_template,
         {
             "transcription": {"default_engine": "qwen3"},
             "qwen3": {
@@ -782,15 +840,16 @@ def test_probe_stdout_contains_artifact_metadata_but_no_raw_paths(tmp_path):
     assert len(payload["directories"]) == 5
 
 
-def test_probe_coreml_backend_and_word_align_are_safe_metadata(tmp_path):
+def test_probe_coreml_backend_and_word_align_are_safe_metadata(tmp_path, doctor_source_template):
     root = tmp_path / "fixture-repo"
     model_dir = root / "qwen-model"
     model_dir.mkdir(parents=True)
     (model_dir / "qwen3_asr_encoder_backend.mlpackage").mkdir()
     word_align = root / "word-align.onnx"
     word_align.write_bytes(b"align")
-    root, _ = _doctor_fixture(
+    root = _prepare_doctor_fixture(
         tmp_path,
+        doctor_source_template,
         {
             "transcription": {"default_engine": "qwen3"},
             "qwen3": {
