@@ -11,9 +11,13 @@ import re
 def is_backchannel(text: str) -> bool:
     """识别纯附和词及标点噪声，不把否定或疑问句当成附和。"""
     core = re.sub(r"[\s，。！？；：、…—~,.!?;:\"'“”‘’（）()]+", "", text or "")
-    return not core or (len(core) <= 4 and bool(re.fullmatch(
+    if not core:
+        return True
+    if "?" in text or "？" in text:
+        return False
+    return len(core) <= 4 and bool(re.fullmatch(
         r"(?:对|嗯|啊|是|哦|噢|呃|额|好|行){1,3}[啊嗯哦呀的嘛]?", core
-    )))
+    ))
 
 
 # 单独调用 drop_tiny_segments 时保留历史 0.1 秒近邻吸附；完整 guard 则透传已有 merge_gap_sec。

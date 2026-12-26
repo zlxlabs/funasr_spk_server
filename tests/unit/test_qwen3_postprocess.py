@@ -18,6 +18,14 @@ class TestIsBackchannel:
         for text in ["不对", "对吗？", "好吗？", "不行"]:
             assert not is_backchannel(text), text
 
+    def test_question_marks_distinguish_noise_from_questions(self) -> None:
+        from src.core.qwen3.postprocess import is_backchannel
+
+        for text in ["嗯？", "对？", "是？", "好的？", "嗯?"]:
+            assert not is_backchannel(text), text
+        for text in ["?", "？"]:
+            assert is_backchannel(text), text
+
     def test_empty_text_is_backchannel(self) -> None:
         """空字符串视为 backchannel — 后续 ABA smoothing 会拿它当"虚位"段处理."""
         from src.core.qwen3.postprocess import is_backchannel
@@ -210,6 +218,16 @@ class TestABASmoothing:
 
 class TestMergeConsecutiveSameSpeaker:
     """merge_consecutive_same_speaker: 相邻同 speaker + 小 gap 合并."""
+
+    def test_four_consecutive_segments_merge_in_order(self) -> None:
+        from src.core.qwen3.postprocess import merge_consecutive_same_speaker
+
+        segments = [_seg(i, i + 1, "A", text) for i, text in enumerate(["一", "二", "三", "四"])]
+        out, merged = merge_consecutive_same_speaker(segments, max_span_sec=10)
+        assert merged == 3
+        assert len(out) == 1
+        assert out[0]["text"] == "一二三四"
+        assert (out[0]["start"], out[0]["end"]) == (0, 4.0)
 
     def test_merges_adjacent_same_speaker(self) -> None:
         """相邻同 speaker, gap=0, 应合并."""
