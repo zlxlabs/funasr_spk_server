@@ -12,7 +12,16 @@ from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
+import src.core.file_based_process_pool as pool_module
 from src.core.file_based_process_pool import FileBasedProcessPool, _TaskLease
+
+
+@pytest.fixture(autouse=True)
+def fast_pool_polling(request, monkeypatch):
+    """保留默认间隔的真实子进程 smoke，其余测试缩短池轮询。"""
+    if request.node.name != "test_real_subprocess_receives_argv_and_complete_task_bytes":
+        monkeypatch.setattr(pool_module, "_READY_POLL_INTERVAL_SEC", 0.01)
+        monkeypatch.setattr(pool_module, "_RESULT_POLL_INTERVAL_SEC", 0.01)
 
 
 FAKE_WORKER = Path(__file__).parents[1] / "fixtures/workers/fake_file_pool_worker.py"
@@ -164,9 +173,11 @@ async def test_missing_workers_are_replenished_in_parallel(tmp_path, monkeypatch
         active -= 1
 
     pool._spawn_worker = spawn
-    await pool._ensure_workers_alive()
-
-    assert peak_active == pool.pool_size
+    try:
+        await pool._ensure_workers_alive()
+        assert peak_active == pool.pool_size
+    finally:
+        await pool.cleanup()
 
 
 @pytest.mark.asyncio
@@ -185,9 +196,12 @@ async def test_health_replenishes_dead_slot_without_touching_busy_worker(tmp_pat
     pool._worker_tasks[0] = MagicMock()
     pool._spawn_worker = AsyncMock()
 
-    await pool._ensure_workers_alive()
-
-    pool._spawn_worker.assert_awaited_once_with(1)
+    try:
+        await pool._ensure_workers_alive()
+        pool._spawn_worker.assert_awaited_once_with(1)
+    finally:
+        pool._worker_tasks.clear()
+        await pool.cleanup()
 
 
 @pytest.mark.asyncio
@@ -204,15 +218,17 @@ async def test_ready_worker_is_not_blocked_by_missing_slot(tmp_path, monkeypatch
     pool.worker_processes = [dead_process, ready_process]
     pool._ensure_workers_alive = AsyncMock(side_effect=AssertionError("must not wait"))
 
-    lease = await pool._acquire_worker_lease(
-        "task-ready",
-        pool.task_dir / "worker_1_task-ready.task",
-        pool.task_dir / "worker_1_task-ready.pkl",
-        pool.task_dir / "task-ready.wav",
-    )
-
-    assert lease.worker_id == 1
-    pool._worker_tasks.clear()
+    try:
+        lease = await pool._acquire_worker_lease(
+            "task-ready",
+            pool.task_dir / "worker_1_task-ready.task",
+            pool.task_dir / "worker_1_task-ready.pkl",
+            pool.task_dir / "task-ready.wav",
+        )
+        assert lease.worker_id == 1
+    finally:
+        pool._worker_tasks.clear()
+        await pool.cleanup()
 
 
 @pytest.mark.asyncio

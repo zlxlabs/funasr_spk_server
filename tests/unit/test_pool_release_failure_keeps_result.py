@@ -14,6 +14,12 @@ from src.core import file_based_process_pool as pool_module
 from src.core.file_based_process_pool import FileBasedProcessPool
 
 
+@pytest.fixture(autouse=True)
+def fast_pool_polling(monkeypatch):
+    monkeypatch.setattr(pool_module, "_READY_POLL_INTERVAL_SEC", 0.01)
+    monkeypatch.setattr(pool_module, "_RESULT_POLL_INTERVAL_SEC", 0.01)
+
+
 FAKE_WORKER = Path(__file__).parents[1] / "fixtures/workers/fake_file_pool_worker.py"
 
 

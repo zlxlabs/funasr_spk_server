@@ -21,6 +21,8 @@ from loguru import logger
 from src.core.config import config as global_config
 
 
+_READY_POLL_INTERVAL_SEC = 0.5
+_RESULT_POLL_INTERVAL_SEC = 0.1
 _DARWIN_USER_DIR_CONFSTR = 65536
 _DARWIN_USER_TEMP_DIR_CONFSTR = 65537
 _DARWIN_USER_CACHE_DIR_CONFSTR = 65538
@@ -252,7 +254,7 @@ class FileBasedProcessPool:
             if exit_code is not None:
                 raise RuntimeError(f"工作进程 {worker_id} 在就绪前退出 (exit={exit_code})")
 
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(_READY_POLL_INTERVAL_SEC)
 
         raise TimeoutError(f"工作进程 {worker_id} 在 {timeout} 秒内未写入就绪标记")
 
@@ -710,7 +712,7 @@ class FileBasedProcessPool:
                     raise RuntimeError(f"worker {worker_id} exited (exit={exit_code})")
                 if not self.is_initialized or self._shutdown_requested:
                     raise RuntimeError("进程池正在关闭，任务未完成")
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(_RESULT_POLL_INTERVAL_SEC)
             raise TimeoutError(f"任务处理超时（{max_wait_time}秒）")
         except asyncio.CancelledError:
             if lease is not None:
@@ -850,6 +852,8 @@ class FileBasedProcessPool:
         try:
             if hasattr(self, "is_initialized") and self.is_initialized:
                 loop = asyncio.get_event_loop()
+                if loop.is_closed():
+                    return
                 if loop.is_running():
                     loop.create_task(self.cleanup())
                 else:
