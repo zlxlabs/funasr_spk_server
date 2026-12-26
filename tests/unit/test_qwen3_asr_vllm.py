@@ -53,11 +53,14 @@ def test_vllm_chat_engine_concurrent_ordered_with_context_and_concurrency_cap(tm
     peak_in_flight = 0
     seen_payloads: list[dict] = []
     call_idx = 0
+    both_entered = asyncio.Event()
     second_finished = asyncio.Event()
-    completion_order = []
+    third_entered_while_pair_active = False
+    completion_order: list[int] = []
+    _timeout = 2.0
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal in_flight, peak_in_flight, call_idx
+        nonlocal in_flight, peak_in_flight, call_idx, third_entered_while_pair_active
         assert request.url.path == "/v1/chat/completions"
         assert request.headers.get("authorization") == "Bearer secret-k"
         payload = json.loads(request.content.decode("utf-8"))
@@ -67,14 +70,25 @@ def test_vllm_chat_engine_concurrent_ordered_with_context_and_concurrency_cap(tm
 
         in_flight += 1
         peak_in_flight = max(peak_in_flight, in_flight)
+        if my_idx >= 2 and in_flight > 2:
+            third_entered_while_pair_active = True
         try:
-            # 第二个请求先完成，确定性检验返回顺序与完成顺序无关。
+            # 前两个请求同时占用 2 个并发槽时让出多轮 loop，确保第 3 个请求被信号量挡住；
+            # 随后第二个请求先完成，确定性检验返回顺序与完成顺序无关。
             if my_idx == 0:
-                await second_finished.wait()
+                await asyncio.wait_for(both_entered.wait(), timeout=_timeout)
+                await asyncio.wait_for(second_finished.wait(), timeout=_timeout)
+            elif my_idx == 1:
+                both_entered.set()
+                for _ in range(3):
+                    await asyncio.sleep(0)
+                assert not third_entered_while_pair_active, "前两个请求在途时第 3 个请求不得进入"
+                assert in_flight == 2, f"释放前前两个请求必须同时在途，实际 in_flight={in_flight}"
             completion_order.append(my_idx)
-            if my_idx == 1:
-                second_finished.set()
         finally:
+            if my_idx == 1:
+                both_entered.set()
+                second_finished.set()
             in_flight -= 1
 
         return httpx.Response(
@@ -104,6 +118,7 @@ def test_vllm_chat_engine_concurrent_ordered_with_context_and_concurrency_cap(tm
     assert res.backend == "vllm"
     assert len(res.chunks) >= 3
     assert peak_in_flight == 2
+    assert not third_entered_while_pair_active
     assert completion_order.index(1) < completion_order.index(0)
     assert [c.text for c in res.chunks] == [f"第{i}段文本" for i in range(len(res.chunks))]
     assert res.text == "".join(f"第{i}段文本" for i in range(len(res.chunks)))
