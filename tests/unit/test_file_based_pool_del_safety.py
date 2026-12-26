@@ -11,9 +11,26 @@ __del__ 跑, 不污染 stderr.
 from __future__ import annotations
 
 import asyncio
+import warnings
 
 
 class TestPoolDelDoesNotRaiseOnClosedEventLoop:
+    def test_closed_loop_does_not_create_unawaited_coroutine(self, monkeypatch, tmp_path):
+        from src.core.file_based_process_pool import FileBasedProcessPool
+
+        pool = FileBasedProcessPool(pool_size=1, task_dir=str(tmp_path / "tasks"))
+        pool.is_initialized = True
+        loop = asyncio.new_event_loop()
+        loop.close()
+        monkeypatch.setattr(asyncio, "get_event_loop", lambda: loop)
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", RuntimeWarning)
+                pool.__del__()
+            assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        finally:
+            asyncio.run(pool.cleanup())
+
     def test_del_swallows_runtime_error_when_event_loop_unavailable(
         self, monkeypatch, tmp_path
     ) -> None:
