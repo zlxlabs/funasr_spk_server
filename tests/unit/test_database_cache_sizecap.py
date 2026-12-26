@@ -95,6 +95,48 @@ class TestTimestampRegression:
         assert await _hashes(tmp_db_path) == {"boundary_equal", "boundary_keep"}
 
     @pytest.mark.asyncio
+    async def test_get_cache_stats_today_count_uses_utc_date(self, tmp_db_path, monkeypatch):
+        """get_cache_stats().today_count 必须用 UTC 日期对齐 SQLite CURRENT_TIMESTAMP。
+
+        非 UTC 时区跨日窗口内, datetime.now().date() 返回本地前一日会统计错日。
+        """
+        db = DatabaseManager(db_path=tmp_db_path)
+        await db.init_db()
+
+        class FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                if tz is None:
+                    return cls(2026, 5, 31, 22)
+                if tz == timezone.utc:
+                    return cls(2026, 6, 1, 3, tzinfo=timezone.utc)
+                raise AssertionError(f"unexpected tz: {tz!r}")
+
+        monkeypatch.setattr("src.core.database.datetime", FrozenDateTime)
+        await _insert_row(
+            tmp_db_path,
+            "prev_day_utc",
+            created_at="2026-05-31 23:59:59",
+            accessed_at="2026-05-31 23:59:59",
+        )
+        await _insert_row(
+            tmp_db_path,
+            "today_utc_start",
+            created_at="2026-06-01 00:00:00",
+            accessed_at="2026-06-01 00:00:00",
+        )
+        await _insert_row(
+            tmp_db_path,
+            "today_utc_now",
+            created_at="2026-06-01 02:30:00",
+            accessed_at="2026-06-01 02:30:00",
+        )
+
+        stats = await db.get_cache_stats()
+        assert stats["total_count"] == 3
+        assert stats["today_count"] == 2
+
+    @pytest.mark.asyncio
     async def test_ttl_deletes_old_keeps_new(self, tmp_db_path, monkeypatch):
         monkeypatch.setattr(config.database, "max_cache_days", 30)
         monkeypatch.setattr(config.database, "max_cache_count", 0)

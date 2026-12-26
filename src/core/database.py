@@ -677,7 +677,7 @@ class DatabaseManager:
                 cursor = await db.execute("SELECT COUNT(*) FROM transcription_cache")
                 total_count = (await cursor.fetchone())[0]
 
-                today = datetime.now().date()
+                today = datetime.now(timezone.utc).date()
                 cursor = await db.execute(
                     "SELECT COUNT(*) FROM transcription_cache WHERE DATE(created_at) = ?",
                     (today.isoformat(),),
