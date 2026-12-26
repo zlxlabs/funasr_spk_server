@@ -209,6 +209,19 @@ class TestAtomicity:
         assert not inspect.iscoroutinefunction(handler._build_task_status_batch_item)
 
 
+class TestRouting:
+    @pytest.mark.asyncio
+    async def test_handle_message_routes_batch(self, handler, fake_ws):
+        with patch.object(handler, "_handle_task_status_batch", new=AsyncMock()) as bh:
+            await handler._handle_message(
+                fake_ws, "c1",
+                {"type": "task_status_batch", "data": {"task_ids": ["a", "b"]}},
+            )
+            bh.assert_awaited_once()
+            # task_ids 透传
+            assert bh.call_args.args[-1] == ["a", "b"]
+
+
 class TestUploadProtocolUnchanged:
     def test_upload_message_types_unchanged(self):
         """钉死：新增 batch 不改任何上传/单查消息分支（部署安全命脉）"""
