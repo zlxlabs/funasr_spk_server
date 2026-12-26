@@ -59,6 +59,8 @@ def transcriber():
         asr_model_dir="/fake/qwen3-asr",
         segmentation_model="/fake/seg.onnx",
         embedding_model="/fake/emb.onnx",
+        cluster_merge_enabled=False,
+        silence_align_enabled=False,
     )
 
 
@@ -373,7 +375,7 @@ class TestMlxBackendRouting:
     def mlx_transcriber(self):
         from src.core.qwen3_transcriber import Qwen3DiarizeTranscriber
 
-        return Qwen3DiarizeTranscriber(
+        tx = Qwen3DiarizeTranscriber(
             asr_model_dir="/fake/qwen3-asr",
             segmentation_model="/fake/seg.onnx",
             embedding_model="/fake/emb.onnx",
@@ -382,7 +384,13 @@ class TestMlxBackendRouting:
             mlx_quant_bits=4,
             mlx_batch_size=16,
             mlx_chunk_sec=30.0,
+            cluster_merge_enabled=False,
+            silence_align_enabled=False,
         )
+        try:
+            yield tx
+        finally:
+            tx.cleanup()
 
     def _fake_mlx_asr_result(self):
         from src.core.qwen3.asr import ASRResult
@@ -424,6 +432,8 @@ class TestMlxBackendRouting:
             asr_model_dir="/fake/qwen3-asr",
             segmentation_model="/fake/seg.onnx",
             embedding_model="/fake/emb.onnx",
+            cluster_merge_enabled=False,
+            silence_align_enabled=False,
         )
         audio = tmp_path / "x.wav"
         audio.write_bytes(b"\x00")
