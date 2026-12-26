@@ -812,8 +812,8 @@ class WebSocketHandler:
                 "output_format": request.output_format,
                 "force_refresh": request.force_refresh,
                 "connection_id": connection_id,
-                # PR1: 记录引擎选择，最终化时回填到 FileUploadRequest
-                "engine": request.engine,
+                # PR1: 记录引擎选择（strip 空白，空串视为 None），最终化时回填到 FileUploadRequest
+                "engine": (request.engine or "").strip() or None,
                 # 词级时间戳: 记录 per-request 语言，最终化时回填
                 "language": request.language,
                 # diarize 开关: 记录 per-request 值，最终化时回填（缺省 True 向后兼容）
@@ -968,7 +968,10 @@ class WebSocketHandler:
             if not session["force_refresh"]:
                 from src.core.config import config as _config
                 from src.models.schemas import TranscribeOptions, resolve_word_align
-                _engine_for_cache = session.get("engine") or _config.transcription.default_engine
+                _engine_for_cache = (
+                    (session.get("engine") or "").strip()
+                    or _config.transcription.default_engine
+                )
                 _session_options = TranscribeOptions(
                     language=session.get("language"),
                     diarize=session.get("diarize", True),

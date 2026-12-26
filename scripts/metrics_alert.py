@@ -59,18 +59,25 @@ def _scrape_base() -> str:
 
 
 def _save_state_atomically(path: str, state: dict) -> None:
-    """在 state 同目录写临时文件，完整序列化后原子替换旧文件。"""
+    """在 state 同目录写临时文件，完整序列化后原子替换旧文件；失败时清理临时文件并原样上抛。"""
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=parent,
-        prefix=f".{os.path.basename(path)}.",
-        delete=False,
-    ) as temp_file:
-        json.dump(state, temp_file, ensure_ascii=False, indent=2)
-    os.replace(temp_file.name, path)
+    temp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=f".{os.path.basename(path)}.",
+            delete=False,
+        ) as temp_file:
+            temp_path = temp_file.name
+            json.dump(state, temp_file, ensure_ascii=False, indent=2)
+        os.replace(temp_path, path)
+    except BaseException:
+        if temp_path is not None and os.path.exists(temp_path):
+            os.unlink(temp_path)
+        raise
 
 
 def _state_path() -> str:
