@@ -10,6 +10,22 @@ from __future__ import annotations
 class TestIsBackchannel:
     """is_backchannel: 判断文本是否为 backchannel (空/单字/短语气词)."""
 
+    def test_extended_backchannels(self) -> None:
+        from src.core.qwen3.postprocess import is_backchannel
+
+        for text in ["嗯", "啊", "哦", "是", "对", "对啊", "对对", "嗯嗯", "是的", "好的", "嗯。", "对啊！", "好的，", "对，对！"]:
+            assert is_backchannel(text), text
+        for text in ["不对", "对吗？", "好吗？", "不行"]:
+            assert not is_backchannel(text), text
+
+    def test_question_marks_distinguish_noise_from_questions(self) -> None:
+        from src.core.qwen3.postprocess import is_backchannel
+
+        for text in ["嗯？", "对？", "是？", "好的？", "嗯?"]:
+            assert not is_backchannel(text), text
+        for text in ["?", "？"]:
+            assert is_backchannel(text), text
+
     def test_empty_text_is_backchannel(self) -> None:
         """空字符串视为 backchannel — 后续 ABA smoothing 会拿它当"虚位"段处理."""
         from src.core.qwen3.postprocess import is_backchannel
@@ -46,33 +62,6 @@ class TestIsBackchannel:
         assert is_backchannel("，") is True
 
 
-class TestIsQuestionTail:
-    """is_question_tail: 识别短问句尾巴 (常出现在 turn 切换处)."""
-
-    def test_short_question_tail(self) -> None:
-        """短问句尾 (≤14 字) 含 '对吗' 等 marker 视为问句尾巴."""
-        from src.core.qwen3.postprocess import is_question_tail
-
-        assert is_question_tail("对吗") is True
-        assert is_question_tail("你说的对吗") is True
-
-    def test_long_text_with_marker_not_question_tail(self) -> None:
-        """超过 14 字即使尾部含 marker, 也不算"短问句尾巴" — 太长不是 turn 切换信号."""
-        from src.core.qwen3.postprocess import is_question_tail
-
-        long_text = "这是一段非常长非常长非常长非常长非常长非常长的话你说对吗"
-        assert len(long_text) > 14
-        assert is_question_tail(long_text) is False
-
-    def test_no_marker_text_is_not_question_tail(self) -> None:
-        """无问句 marker 的陈述句不是问句尾巴."""
-        from src.core.qwen3.postprocess import is_question_tail
-
-        assert is_question_tail("今天天气好") is False
-        assert is_question_tail("") is False
-        assert is_question_tail("这是一段完整的陈述句") is False
-
-
 def _seg(start: float, end: float, speaker: str, text: str) -> dict:
     """测试辅助: 构造一个 segment dict."""
     return {"start": start, "end": end, "speaker": speaker, "text": text}
@@ -80,6 +69,19 @@ def _seg(start: float, end: float, speaker: str, text: str) -> dict:
 
 class TestDropTinySegments:
     """drop_tiny_segments: 合并 < min_sec 微短段到时间最近邻段."""
+
+    def test_copy_and_words_in_both_directions(self) -> None:
+        from copy import deepcopy
+        from src.core.qwen3.postprocess import drop_tiny_segments
+
+        for segments in [
+            [dict(_seg(0, 2, "A", "前"), words=["前"]), dict(_seg(2, 2.2, "B", "中"), words=["中"])],
+            [dict(_seg(0, 0.2, "B", "中"), words=["中"]), dict(_seg(0.2, 2, "A", "后"), words=["后"])],
+        ]:
+            original = deepcopy(segments)
+            out, _ = drop_tiny_segments(segments, min_sec=0.5)
+            assert segments == original
+            assert out[0]["words"] == original[0]["words"] + original[1]["words"]
 
     def test_keeps_normal_segments(self) -> None:
         """全部段 ≥ min_sec, 应原样返回."""
@@ -213,9 +215,43 @@ class TestABASmoothing:
         assert out[1]["speaker"] == "0"
         assert stats["changed"] == 1
 
+    def test_high_density_short_question_not_changed(self) -> None:
+        """A-B-A 中带问号的非空短疑问句即使满足高密度条件也不得改写说话人; 纯问号仍按噪声平滑."""
+        from src.core.qwen3.postprocess import aba_smoothing
+
+        for text, dur in [("嗯？", 0.3), ("对？", 0.4), ("是吗？", 0.5), ("嗯?", 0.3)]:
+            segments = [
+                _seg(0.0, 2.0, "0", "前"),
+                _seg(2.0, 2.0 + dur, "1", text),
+                _seg(2.0 + dur, 5.0, "0", "后"),
+            ]
+            out, stats = aba_smoothing(segments, max_mid_sec=1.5)
+            assert out[1]["speaker"] == "1", text
+            assert stats["changed"] == 0, text
+
+        for punct in ["?", "？"]:
+            segments = [
+                _seg(0.0, 2.0, "0", "前"),
+                _seg(2.0, 2.2, "1", punct),
+                _seg(2.2, 5.0, "0", "后"),
+            ]
+            out, stats = aba_smoothing(segments, max_mid_sec=1.5)
+            assert out[1]["speaker"] == "0", punct
+            assert stats["changed"] == 1, punct
+
 
 class TestMergeConsecutiveSameSpeaker:
     """merge_consecutive_same_speaker: 相邻同 speaker + 小 gap 合并."""
+
+    def test_four_consecutive_segments_merge_in_order(self) -> None:
+        from src.core.qwen3.postprocess import merge_consecutive_same_speaker
+
+        segments = [_seg(i, i + 1, "A", text) for i, text in enumerate(["一", "二", "三", "四"])]
+        out, merged = merge_consecutive_same_speaker(segments, max_span_sec=10)
+        assert merged == 3
+        assert len(out) == 1
+        assert out[0]["text"] == "一二三四"
+        assert (out[0]["start"], out[0]["end"]) == (0, 4.0)
 
     def test_merges_adjacent_same_speaker(self) -> None:
         """相邻同 speaker, gap=0, 应合并."""
@@ -293,6 +329,15 @@ class TestMergeConsecutiveSameSpeaker:
 
 class TestApplyShortSegmentGuard:
     """apply_short_segment_guard: 入口函数, 串联 drop_tiny / aba / merge_same."""
+
+    def test_punctuated_backchannel_across_gaps(self) -> None:
+        from src.core.qwen3.postprocess import apply_short_segment_guard
+
+        segments = [_seg(0, 2, "A", "前"), _seg(2.1, 3.1, "B", "嗯。"), _seg(3.2, 5, "A", "后")]
+        out, stats = apply_short_segment_guard(segments, merge_same=False)
+        assert stats["drop"]["dropped_total"] == 0
+        assert stats["aba"]["changed"] == 1
+        assert out[1]["speaker"] == "A"
 
     def test_disabled_returns_original_segments(self) -> None:
         """enabled=False 时直接返回原 segments, 不做任何处理."""
