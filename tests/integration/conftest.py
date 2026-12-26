@@ -1,15 +1,11 @@
 """Qwen3 集成测试的执行期模型检查。"""
-import os
 from pathlib import Path
 
 import pytest
 
 
 def ensure_qwen3_models_ready(*, include_diarize: bool = True) -> None:
-    """显式跳过 parity，否则根据后端检查所需模型。"""
-    if os.getenv("FUNASR_SKIP_QWEN3_INTEGRATION") == "1":
-        pytest.skip("FUNASR_SKIP_QWEN3_INTEGRATION=1: skipping Qwen3 integration tests")
-
+    """根据后端检查所需模型。"""
     from src.core.config import config
 
     paths = []
