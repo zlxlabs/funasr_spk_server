@@ -10,7 +10,8 @@
 时间戳 ≤ 0.2s 差异在 sliding window 边界附近不容易满足 (sherpa 跟 ORT 的
 chunk 切法和聚类阈值都不完全等同), 用 IoU 作为更稳健的 parity 指标.
 
-远端 CUDA 跑: `bash scripts/_remote_run_provider.sh ort_cuda parity-test`
+On a CUDA host with the required ONNX Runtime libraries and models available:
+`FUNASR_RUN_INTEGRATION=1 venv/bin/python -m pytest tests/integration/test_diarize_ort_parity.py`
 Mac 跑: ort_cuda backend 自动 fallback CoreML/CPU EP, 慢但能验证算法正确性.
 """
 from __future__ import annotations

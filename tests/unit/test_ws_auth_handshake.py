@@ -1,7 +1,11 @@
 """真实 WebSocket 帧认证：认证通过前不得进入应用消息阶段。"""
 import asyncio
 import json
+import os
+from pathlib import Path
 import secrets
+import subprocess
+import sys
 
 import pytest
 import websockets
@@ -10,6 +14,32 @@ from websockets.exceptions import ConnectionClosed
 from src.api.websocket_handler import WebSocketHandler
 from src.core.config import config
 from src.utils.auth import create_access_token
+
+
+def test_auth_import_does_not_load_passlib(tmp_path):
+    project_root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import sys
+import dotenv
+
+dotenv.load_dotenv = lambda: None
+import src.utils.auth
+
+loaded = sorted(name for name in sys.modules if name.split('.')[0] == 'passlib')
+assert not loaded, loaded
+"""],
+        cwd=tmp_path,
+        env={
+            **{key: value for key, value in os.environ.items() if not key.startswith("FUNASR_")},
+            "PYTHONPATH": str(project_root),
+            "FUNASR_NOTIFICATION_ENABLED": "false",
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.asyncio
