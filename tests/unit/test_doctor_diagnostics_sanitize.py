@@ -38,7 +38,7 @@ def test_doctor_config_snapshot_sanitizes_unknown_provider_and_runtime_override(
 
     monkeypatch.setenv("FUNASR_QWEN3_ASR_ENCODER_PROVIDER", secret_provider)
     monkeypatch.setenv("FUNASR_RUNTIME", secret_runtime)
-    cfg = Config.load_from_file(config_path, strict=True, skip_runtime_validation=True)
+    cfg = Config.load_from_file(config_path, strict=True)
     snapshot = doctor_config_snapshot(cfg)
     serialized = json.dumps(snapshot)
 
@@ -75,7 +75,7 @@ def test_doctor_config_snapshot_sanitizes_unknown_provider_and_runtime_override(
             monkeypatch.delenv("FUNASR_RUNTIME", raising=False)
         else:
             monkeypatch.setenv("FUNASR_RUNTIME", raw_runtime)
-        assert doctor_config_snapshot(cfg)["runtime_override"] == expected_runtime
+        assert doctor_config_snapshot(Config.load_from_file(config_path, strict=True))["runtime_override"] == expected_runtime
 
 
 def test_config_probe_stdout_does_not_leak_unknown_provider_or_runtime_env(

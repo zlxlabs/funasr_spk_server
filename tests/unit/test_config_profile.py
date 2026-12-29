@@ -57,7 +57,6 @@ class TestProfileDefaults:
         monkeypatch.setenv("FUNASR_RUNTIME", "mac_ane")
         monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "ort_cpu")
         from src.core.qwen3 import mlx_config
-        from src.core.runtime import detect_runtime
 
         # Stand in for the two packages installed in the Mac production venv.
         monkeypatch.setattr(mlx_config.importlib.util, "find_spec", lambda _: object())
@@ -66,7 +65,7 @@ class TestProfileDefaults:
         assert cfg.transcription.default_engine == "qwen3"
         assert cfg.transcription.qwen3_pool_size == 1
         assert cfg.qwen3.asr_backend == "mlx"
-        assert detect_runtime().recommend_diarize_backend() == "ort_cpu"
+        assert cfg.resolve_runtime().recommend_diarize_backend() == "ort_cpu"
         assert cfg.qwen3.word_align_enabled is False
 
     def test_mac_prod_profile_allows_funasr_rollback(self, monkeypatch, tmp_path):

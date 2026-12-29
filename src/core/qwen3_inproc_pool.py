@@ -180,61 +180,7 @@ class Qwen3InProcPool:
 
 
 def _default_transcriber_factory():
-    """Production 默认 factory: 从 config 构造 Qwen3DiarizeTranscriber 实例.
+    """Construct a fresh configured instance without eagerly importing the engine."""
+    from src.core.qwen3_transcriber import build_qwen3_transcriber
 
-    跟 get_qwen3_transcriber 单例工厂的字段映射完全一致, 区别是每次调返回新实例.
-    """
-    from src.core.config import config
-    from src.core.qwen3_transcriber import Qwen3DiarizeTranscriber
-
-    q = config.qwen3
-    tx = Qwen3DiarizeTranscriber(
-        asr_model_dir=q.asr_model_dir,
-        segmentation_model=q.segmentation_model,
-        embedding_model=q.embedding_model,
-        num_speakers=q.num_speakers,
-        cluster_threshold=q.cluster_threshold,
-        num_threads=q.num_threads,
-        provider=q.provider,
-        language=q.language,
-        temperature=q.temperature,
-        short_segment_guard_enabled=q.short_segment_guard_enabled,
-        short_segment_drop_sec=q.short_segment_drop_sec,
-        short_segment_aba_max_mid_sec=q.short_segment_aba_max_mid_sec,
-        short_segment_merge_same=q.short_segment_merge_same,
-        cluster_merge_enabled=q.cluster_merge_enabled,
-        cluster_merge_min_main_share=q.cluster_merge_min_main_share,
-        cluster_merge_relabel_threshold=q.cluster_merge_relabel_threshold,
-        cluster_merge_main_threshold=q.cluster_merge_main_threshold,
-        cluster_merge_dominant_share=q.cluster_merge_dominant_share,
-        cluster_merge_dominant_threshold=q.cluster_merge_dominant_threshold,
-        cluster_merge_dominant_minor_threshold=q.cluster_merge_dominant_minor_threshold,
-        silence_align_enabled=q.silence_align_enabled,
-        silence_align_tolerance_sec=q.silence_align_tolerance_sec,
-        silence_align_min_segment_dur_sec=q.silence_align_min_segment_dur_sec,
-        silence_vad_noise_db=q.silence_vad_noise_db,
-        silence_vad_min_silence_sec=q.silence_vad_min_silence_sec,
-        nospk_split_enabled=q.nospk_split_enabled,
-        nospk_split_max_segment_sec=q.nospk_split_max_segment_sec,
-        nospk_split_min_segment_sec=q.nospk_split_min_segment_sec,
-        word_align_enabled=q.word_align_enabled,
-        word_align_language=q.word_align_language,
-        word_align_model_path=q.word_align_model_path,
-        word_align_provider=q.word_align_provider,
-        word_align_batch_size=q.word_align_batch_size,
-        word_align_cuda_batch_size=q.word_align_cuda_batch_size,
-        word_align_preflight_enabled=q.word_align_preflight_enabled,
-        word_align_preflight_free_mib=q.word_align_preflight_free_mib,
-        word_align_sidecar_enabled=q.word_align_sidecar_enabled,
-        # Card A2/C2: MLX / vLLM 批处理后端配置透传 (与 get_qwen3_transcriber 字段映射一致)
-        asr_backend=q.asr_backend,
-        mlx_model_id=q.mlx_model_id, mlx_quant_bits=q.mlx_quant_bits,
-        mlx_batch_size=q.mlx_batch_size, mlx_chunk_sec=q.mlx_chunk_sec,
-        diarize_step_sec=q.diarize_step_sec,
-        vllm_base_url=q.vllm_base_url, vllm_model_id=q.vllm_model_id,
-        vllm_api_key=q.vllm_api_key, vllm_max_concurrency=q.vllm_max_concurrency,
-        vllm_chunk_sec=q.vllm_chunk_sec, vllm_timeout_sec=q.vllm_timeout_sec,
-        vllm_endpoint=q.vllm_endpoint,
-    )
-    tx.embedding_model = q.embedding_model
-    return tx
+    return build_qwen3_transcriber()

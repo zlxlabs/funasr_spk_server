@@ -30,8 +30,10 @@ from src.core.database import (
 from src.models.schemas import TranscribeOptions, TranscriptionResult, TranscriptionTask
 
 
-def _delenv_diarize_backend(monkeypatch):
-    monkeypatch.delenv("FUNASR_QWEN3_DIARIZE_BACKEND", raising=False)
+def _set_diarize_backend(monkeypatch, backend="auto"):
+    from src.core.config import config
+
+    monkeypatch.setattr(config.qwen3, "diarize_backend", backend)
 
 
 # ==================== build_qwen3_run_recipe 纯函数 ====================
@@ -150,44 +152,44 @@ class TestComputeCacheEngineRunRecipe:
 
 
 class TestCacheParamsAutoRecipe:
-    def test_default_env_yields_bare_tag(self, monkeypatch):
-        _delenv_diarize_backend(monkeypatch)
+    def test_default_config_yields_bare_tag(self, monkeypatch):
+        _set_diarize_backend(monkeypatch)
         opts = TranscribeOptions(language=None, diarize=True, word_align=False)
         engine = cache_params("qwen3", opts)
         assert engine == "qwen3"
 
-    def test_env_override_ort_cpu_yields_run_tag(self, monkeypatch):
-        """FUNASR_QWEN3_DIARIZE_BACKEND=ort_cpu → 非默认配方 qwen3+run:gguf-<sha12>."""
-        monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "ort_cpu")
+    def test_config_override_ort_cpu_yields_run_tag(self, monkeypatch):
+        """An effective ort_cpu override produces a separate cache recipe."""
+        _set_diarize_backend(monkeypatch, "ort_cpu")
         opts = TranscribeOptions(language=None, diarize=True, word_align=False)
         engine = cache_params("qwen3", opts)
         assert re.fullmatch(r"qwen3\+run:gguf-[0-9a-f]{12}", engine), f"got {engine}"
 
-    def test_env_override_keeps_wa_dim_in_order(self, monkeypatch):
-        """diarize=True + wa: 顺序固定 run → wa (env 覆盖下非默认配方)."""
-        monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "ort_cpu")
+    def test_config_override_keeps_wa_dim_in_order(self, monkeypatch):
+        """diarize=True + wa: 顺序固定 run → wa (显式非默认配方)."""
+        _set_diarize_backend(monkeypatch, "ort_cpu")
         opts = TranscribeOptions(language="eng", diarize=True, word_align=True)
         engine = cache_params("qwen3", opts)
         assert re.fullmatch(
             r"qwen3\+run:gguf-[0-9a-f]{12}\+wa:eng", engine
         ), f"run → wa 顺序固定, got {engine}"
 
-    def test_nospk_with_gguf_stays_bare_even_with_env(self, monkeypatch):
-        """diarize=False 时 diarize 参数不影响输出 (卡面锁定决策): gguf 无论 env
-        覆盖与否输出相同 → 配方保持默认, tag 仍是裸 qwen3+nospk (不无谓切分缓存)."""
-        monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "ort_cpu")
+    def test_nospk_with_gguf_stays_bare_even_with_override(self, monkeypatch):
+        """diarize=False 时 diarize 参数不影响输出 (卡面锁定决策): gguf 无论是否
+        覆盖都输出相同 → 配方保持默认, tag 仍是裸 qwen3+nospk (不无谓切分缓存)."""
+        _set_diarize_backend(monkeypatch, "ort_cpu")
         opts = TranscribeOptions(language=None, diarize=False, word_align=False)
         engine = cache_params("qwen3", opts)
         assert engine == "qwen3+nospk"
 
-    def test_funasr_never_recipe_even_with_env(self, monkeypatch):
-        monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "ort_cpu")
+    def test_funasr_never_recipe_even_with_override(self, monkeypatch):
+        _set_diarize_backend(monkeypatch, "ort_cpu")
         engine = cache_params("funasr", TranscribeOptions())
         assert engine == "funasr"
 
     def test_cache_params_for_auto_recipe(self, monkeypatch):
         """cache_params_for 走 cache_params, 自动透传 recipe (任务级入口)."""
-        _delenv_diarize_backend(monkeypatch)
+        _set_diarize_backend(monkeypatch)
         task = TranscriptionTask(
             task_id="t", file_name="a.wav", file_path="", file_size=1,
             file_hash="h", engine="qwen3",
@@ -196,8 +198,8 @@ class TestCacheParamsAutoRecipe:
         tag = cache_params_for(task)
         assert tag == "qwen3"
 
-    def test_cache_params_for_with_env_override(self, monkeypatch):
-        monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "ort_cpu")
+    def test_cache_params_for_with_config_override(self, monkeypatch):
+        _set_diarize_backend(monkeypatch, "ort_cpu")
         task = TranscriptionTask(
             task_id="t", file_name="a.wav", file_path="", file_size=1,
             file_hash="h", engine="qwen3",
@@ -218,7 +220,7 @@ class TestCacheSaveEngineForKeepsRun:
         )
 
     def test_demote_wa_keeps_run_tag(self, monkeypatch):
-        monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "ort_cpu")
+        _set_diarize_backend(monkeypatch, "ort_cpu")
         from src.core.database import cache_save_engine_for
 
         demoted = cache_save_engine_for(self._task(), has_words=False)
@@ -426,7 +428,7 @@ class TestMlxRecipeParams:
 class TestCacheParamsAutoMlxRecipe:
     def test_config_mlx_yields_run_tag_with_wa_order(self, monkeypatch):
         """config.qwen3.asr_backend=mlx → cache_params 自动折 qwen3+run:mlx-<sha12>+wa 维."""
-        _delenv_diarize_backend(monkeypatch)
+        _set_diarize_backend(monkeypatch)
         from src.core.config import config
         import src.core.qwen3.asr_mlx as asr_mlx_mod
 
@@ -439,7 +441,7 @@ class TestCacheParamsAutoMlxRecipe:
         ), f"run → wa 顺序固定, got {engine}"
 
     def test_config_mlx_nospk_tag(self, monkeypatch):
-        _delenv_diarize_backend(monkeypatch)
+        _set_diarize_backend(monkeypatch)
         from src.core.config import config
         import src.core.qwen3.asr_mlx as asr_mlx_mod
 
@@ -450,7 +452,7 @@ class TestCacheParamsAutoMlxRecipe:
         assert re.fullmatch(r"qwen3\+run:mlx-[0-9a-f]{12}\+nospk", engine), engine
 
     def test_config_gguf_stays_bare(self, monkeypatch):
-        _delenv_diarize_backend(monkeypatch)
+        _set_diarize_backend(monkeypatch)
         from src.core.config import config
 
         monkeypatch.setattr(config.qwen3, "asr_backend", "gguf")
@@ -530,7 +532,7 @@ class TestMlxRevisionCacheBypass:
         from src.core.config import config
         import src.core.qwen3.asr_mlx as asr_mlx_mod
 
-        _delenv_diarize_backend(monkeypatch)
+        _set_diarize_backend(monkeypatch)
         monkeypatch.setattr(config.qwen3, "asr_backend", "mlx")
         monkeypatch.setattr(config.qwen3, "mlx_model_id", "Qwen/Qwen3-ASR-1.7B")
         return config, asr_mlx_mod
@@ -575,7 +577,7 @@ class TestMlxRevisionCacheBypass:
         from src.core.config import config
         import src.core.qwen3.asr_mlx as asr_mlx_mod
 
-        _delenv_diarize_backend(monkeypatch)
+        _set_diarize_backend(monkeypatch)
         monkeypatch.setattr(config.qwen3, "asr_backend", "gguf")
         monkeypatch.setattr(config.transcription, "default_engine", "qwen3")
         monkeypatch.setattr(

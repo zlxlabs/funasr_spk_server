@@ -35,7 +35,7 @@ def _clean_env(monkeypatch):
 
 def _mock_runtime(monkeypatch, runtime_obj):
     """patch detect_runtime() 返回指定 runtime 实例"""
-    monkeypatch.setattr(runtime_module, "detect_runtime", lambda: runtime_obj)
+    monkeypatch.setattr(runtime_module, "detect_runtime", lambda *_: runtime_obj)
 
 
 class TestNumThreadsAuto:
@@ -69,6 +69,43 @@ class TestNumThreadsAuto:
         _mock_runtime(monkeypatch, runtime_module.MacRuntime())
         cfg = Qwen3Config()
         assert cfg.num_threads == 4  # MacRuntime 固定 4
+
+    def test_standalone_qwen3_config_passes_none_and_follows_funasr_runtime(self, monkeypatch):
+        """Standalone Qwen3Config() omits context so detect_runtime receives None and honors FUNASR_RUNTIME."""
+        import subprocess
+        import sys
+
+        seen = []
+
+        def _spy_detect_runtime(forced=None, **kwargs):
+            seen.append(forced)
+            return runtime_module.MacRuntime()
+
+        monkeypatch.setattr(runtime_module, "detect_runtime", _spy_detect_runtime)
+        assert Qwen3Config(num_threads="auto").num_threads == 4
+        assert seen == [None]
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("FUNASR_")}
+        env["FUNASR_RUNTIME"] = "mac_ane"
+        env["FUNASR_NOTIFICATION_ENABLED"] = "false"
+        env["FUNASR_AUTH_ENABLED"] = "false"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import src.core.runtime as rt; "
+                    "rt._cpu_count = lambda: 2; "
+                    "from src.core.config import Qwen3Config; "
+                    "print(Qwen3Config().num_threads)"
+                ),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert proc.stdout.strip() == "4"
 
 
 class TestProviderAuto:

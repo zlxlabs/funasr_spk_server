@@ -1226,21 +1226,12 @@ class Qwen3DiarizeTranscriber:
         return (transcription_result, raw_result)
 
 
-# ==================== 全局单例(C3 配置接通后从 config 读路径) ====================
-
-_qwen3_singleton: Optional[Qwen3DiarizeTranscriber] = None
-
-
-def get_qwen3_transcriber() -> Qwen3DiarizeTranscriber:
-    """获取 Qwen3 转录器单例 (从 config.qwen3 读模型路径 + preset)"""
-    global _qwen3_singleton
-    if _qwen3_singleton is not None:
-        return _qwen3_singleton
-
+def build_qwen3_transcriber() -> Qwen3DiarizeTranscriber:
+    """Build a fresh Qwen3 transcriber from the effective configuration."""
     from src.core.config import config
 
     q = config.qwen3
-    _qwen3_singleton = Qwen3DiarizeTranscriber(
+    return Qwen3DiarizeTranscriber(
         asr_model_dir=q.asr_model_dir,
         segmentation_model=q.segmentation_model,
         embedding_model=q.embedding_model,
@@ -1287,8 +1278,16 @@ def get_qwen3_transcriber() -> Qwen3DiarizeTranscriber:
         vllm_chunk_sec=q.vllm_chunk_sec, vllm_timeout_sec=q.vllm_timeout_sec,
         vllm_endpoint=q.vllm_endpoint,
     )
-    # transcriber 需要 embedding_model 字段 (build_embedding_extractor_fn 鸭子类型读)
-    _qwen3_singleton.embedding_model = q.embedding_model
+
+
+_qwen3_singleton: Optional[Qwen3DiarizeTranscriber] = None
+
+
+def get_qwen3_transcriber() -> Qwen3DiarizeTranscriber:
+    """Return the shared transcriber for the singleton dispatch path."""
+    global _qwen3_singleton
+    if _qwen3_singleton is None:
+        _qwen3_singleton = build_qwen3_transcriber()
     return _qwen3_singleton
 
 

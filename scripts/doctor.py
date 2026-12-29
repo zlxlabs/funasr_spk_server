@@ -39,7 +39,7 @@ def _probe_config() -> tuple[dict[str, object], list[str]]:
             "provider": "unknown",
             "artifacts": {},
             "directories": {},
-            "runtime_override": "",
+            "runtime": "unknown",
         }, ["configuration_unavailable"]
 
     try:
@@ -57,6 +57,7 @@ def _probe_config() -> tuple[dict[str, object], list[str]]:
         and isinstance(payload.get("engine"), str)
         and isinstance(payload.get("asr_backend"), str)
         and isinstance(payload.get("provider"), str)
+        and payload.get("runtime") in {"cpu", "cuda", "mac_ane"}
         and isinstance(artifacts, dict)
         and isinstance(directories, dict)
     ):
@@ -66,12 +67,12 @@ def _probe_config() -> tuple[dict[str, object], list[str]]:
             "provider": payload["provider"],
             "artifacts": artifacts,
             "directories": directories,
-            "runtime_override": payload.get("runtime_override", ""),
+            "runtime": payload["runtime"],
         }
         if payload.get("status") == "ok":
             return effective, []
-        if payload.get("error") == "directory_unavailable":
-            return effective, ["directory_unavailable"]
+        if payload.get("error") in {"directory_unavailable", "configuration_invalid"}:
+            return effective, [payload["error"]]
     error = payload.get("error")
     safe_error = (
         error if error in {"configuration_unavailable", "configuration_invalid"} else "configuration_unavailable"
@@ -82,20 +83,8 @@ def _probe_config() -> tuple[dict[str, object], list[str]]:
         "provider": "unknown",
         "artifacts": {},
         "directories": {},
-        "runtime_override": "",
+        "runtime": "unknown",
     }, [safe_error]
-
-
-def _runtime(available: list[str], forced: str) -> str:
-    if forced in {"cpu", "cuda", "mac_ane"}:
-        return forced
-    return (
-        "cuda"
-        if "CUDAExecutionProvider" in available and platform.system() == "Linux"
-        else "mac_ane"
-        if platform.system() == "Darwin"
-        else "cpu"
-    )
 
 
 def _available_providers() -> list[str]:
@@ -123,7 +112,7 @@ def _diagnose() -> tuple[dict[str, object], int]:
     provider = str(effective["provider"])
     report = build_doctor_report(
         engine=str(effective["engine"]),
-        runtime=_runtime(available, str(effective.get("runtime_override", ""))),
+        runtime=str(effective["runtime"]),
         configured_provider=provider,
         available_providers=available,
         qwen_artifacts=qwen_artifacts,

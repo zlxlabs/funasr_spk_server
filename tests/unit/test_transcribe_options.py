@@ -144,7 +144,7 @@ async def test_cache_lookup_uses_options_language(tmp_path, monkeypatch):
     from src.core.task_manager import TaskManager
     from src.core.config import config
 
-    monkeypatch.delenv("FUNASR_QWEN3_DIARIZE_BACKEND", raising=False)
+    monkeypatch.setattr(config.qwen3, "diarize_backend", "auto")
     tm = TaskManager()
     req = FileUploadRequest(
         file_name="a.wav", file_size=1, file_hash="h-opt", language="eng",

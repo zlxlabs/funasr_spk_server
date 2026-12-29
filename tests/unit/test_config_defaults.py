@@ -23,7 +23,7 @@ def repo_and_cwd(tmp_path):
         repo / "src",
         ignore=shutil.ignore_patterns("__pycache__"),
     )
-    for relative in ("scripts/doctor.py", "config.json"):
+    for relative in ("run_server.py", "scripts/doctor.py", "config.json"):
         dst = repo / relative
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / relative, dst)
@@ -59,6 +59,7 @@ print(json.dumps([config.notification.enabled, config.server.port, os.getenv('FU
     result = _run(repo, cwd, str(entry))
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == [False, int(expected_env_port or "8767"), expected_env_port]
+    assert set(cwd.iterdir()) == {entry}
 
     doctor = _run(repo, cwd, str(repo / "scripts" / "doctor.py"), "--json")
     report = json.loads(doctor.stdout)
@@ -70,7 +71,7 @@ def test_notification_without_webhook_is_rejected(repo_and_cwd):
     """保留显式开启通知时的启动拒绝及 doctor 错误。"""
     repo, cwd = repo_and_cwd
     env = {"FUNASR_NOTIFICATION_ENABLED": "true"}
-    result = _run(repo, cwd, "-c", "from src.core.config import config", **env)
+    result = _run(repo, cwd, str(repo / "run_server.py"), **env)
     assert result.returncode == 1, result.stderr
     assert "但未设置 FUNASR_WEBHOOK_URL" in result.stderr
 

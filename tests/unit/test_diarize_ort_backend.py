@@ -414,11 +414,14 @@ def test_run_diarization_ort_cuda_survives_slot_permutation_across_chunks(tmp_pa
 
 
 def test_dispatch_default_routes_to_sherpa_on_mac(monkeypatch):
-    """无 env override 时 Mac 上应该路由到 sherpa."""
+    """无 backend override 时 Mac 上应该路由到 sherpa."""
     import sys
 
-    monkeypatch.delenv("FUNASR_QWEN3_DIARIZE_BACKEND", raising=False)
+    from src.core.config import config
     from src.core.qwen3 import diarize as diarize_mod
+
+    monkeypatch.setattr(config, "runtime", "")
+    monkeypatch.setattr(config.qwen3, "diarize_backend", "auto")
 
     with patch.object(sys, "platform", "darwin"), patch.object(
         diarize_mod, "run_diarization", return_value=[{"start": 0.0, "end": 1.0, "speaker": 0}]
@@ -436,10 +439,12 @@ def test_dispatch_default_routes_to_sherpa_on_mac(monkeypatch):
     assert result[0]["speaker"] == 0
 
 
-def test_dispatch_env_override_forces_ort_cuda(monkeypatch):
-    """FUNASR_QWEN3_DIARIZE_BACKEND=ort_cuda 强制走 ORT backend."""
-    monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "ort_cuda")
+def test_dispatch_config_override_forces_ort_cuda(monkeypatch):
+    """The configured ort_cuda backend bypasses the runtime's auto recommendation."""
+    from src.core.config import config
     from src.core.qwen3 import diarize as diarize_mod
+
+    monkeypatch.setattr(config.qwen3, "diarize_backend", "ort_cuda")
 
     with patch.object(diarize_mod, "run_diarization") as sherpa_mock, patch(
         "src.core.qwen3.diarize_ort.run_diarization_ort_cuda",
@@ -881,10 +886,12 @@ def test_dispatch_explicit_backend_ort_cpu_routes_to_ort_cpu():
     assert result[0]["speaker"] == 0
 
 
-def test_dispatch_env_override_ort_cpu_routes_to_ort_cpu(monkeypatch):
-    """FUNASR_QWEN3_DIARIZE_BACKEND=ort_cpu 强制走 ort_cpu backend (Mac 提速启用方式)."""
-    monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "ort_cpu")
+def test_dispatch_config_override_ort_cpu_routes_to_ort_cpu(monkeypatch):
+    """The configured ort_cpu backend bypasses the runtime's auto recommendation."""
+    from src.core.config import config
     from src.core.qwen3 import diarize as diarize_mod
+
+    monkeypatch.setattr(config.qwen3, "diarize_backend", "ort_cpu")
 
     with patch.object(diarize_mod, "run_diarization") as sherpa_mock, patch(
         "src.core.qwen3.diarize_ort.run_diarization_ort_cpu",

@@ -541,6 +541,24 @@ class TestDefaultFactoryMlxPassthrough:
         assert captured["mlx_chunk_sec"] == 30.0
 
 
+    @pytest.mark.asyncio
+    async def test_default_pool_builds_two_instances_distinct_from_the_singleton(self, monkeypatch):
+        from src.core import qwen3_transcriber as tx_mod
+        from src.core.config import config
+        from src.core.qwen3_inproc_pool import Qwen3InProcPool
+
+        monkeypatch.setattr(tx_mod, "_qwen3_singleton", None)
+        monkeypatch.setattr(tx_mod.Qwen3DiarizeTranscriber, "initialize", AsyncMock())
+        monkeypatch.setattr(config.qwen3, "diarize_step_sec", 2.0)
+        pool = Qwen3InProcPool(2)
+        await pool.initialize()
+        singleton = tx_mod.get_qwen3_transcriber()
+        first, second = pool._txs
+        assert len({id(singleton), id(first), id(second)}) == 3
+        assert tx_mod.get_qwen3_transcriber() is singleton
+        assert first.diarize_step_sec == second.diarize_step_sec == singleton.diarize_step_sec == 2.0
+
+
 class TestMlxMemoryTelemetry:
     @pytest.mark.asyncio
     async def test_mlx_backend_logs_memory_telemetry(self, monkeypatch, tmp_path):

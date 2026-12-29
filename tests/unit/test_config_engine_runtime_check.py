@@ -2,8 +2,8 @@
 A3 — startup engine ↔ runtime 兼容性 fail-fast
 
 设计 (decision D3):
-- default_engine=qwen3 + cuda runtime + ORT CUDA EP 缺 → config load 时直接 errors,
-  sys.exit(1), 不留到第一个 task 才挂 (替代 silent fallback / lazy fail-fast)
+- default_engine=qwen3 + cuda runtime + ORT CUDA EP 缺 → config load 时直接抛异常,
+  不留到第一个 task 才挂 (替代 silent fallback / lazy fail-fast)
 - per-request engine 已被 transcriber_dispatch.py:57 校验 (跟 default_engine 不一致就拒),
   所以 startup check 仅查 default_engine 充分
 
@@ -68,17 +68,17 @@ class _CudaRuntimeOK:
 
 
 class TestEngineRuntimeFailFast:
-    def test_qwen3_engine_cuda_runtime_ort_missing_exits(self, monkeypatch, tmp_path, capsys):
-        """default_engine=qwen3 + cuda runtime + ORT EP 缺 → sys.exit(1)"""
-        monkeypatch.setattr(runtime_module, "detect_runtime", lambda: _CudaRuntimeFail())
-        with pytest.raises(SystemExit):
+    def test_qwen3_engine_cuda_runtime_ort_missing_raises(self, monkeypatch, tmp_path):
+        """default_engine=qwen3 + cuda runtime + ORT EP 缺 → 加载失败。"""
+        monkeypatch.setattr(runtime_module, "detect_runtime", lambda *args, **kw: _CudaRuntimeFail())
+        with pytest.raises(ValueError, match="onnxruntime CUDAExecutionProvider 不可用"):
             Config.load_from_file(
                 _write_config(tmp_path, {"transcription": {"default_engine": "qwen3"}})
             )
 
     def test_funasr_engine_cuda_ort_missing_ok(self, monkeypatch, tmp_path):
         """default_engine=funasr + cuda runtime + ORT 缺 → 不挂 (FunASR 跟 ORT CUDA 无关)"""
-        monkeypatch.setattr(runtime_module, "detect_runtime", lambda: _CudaRuntimeFail())
+        monkeypatch.setattr(runtime_module, "detect_runtime", lambda *args, **kw: _CudaRuntimeFail())
         cfg = Config.load_from_file(
             _write_config(tmp_path, {"transcription": {"default_engine": "funasr"}})
         )
@@ -86,7 +86,7 @@ class TestEngineRuntimeFailFast:
 
     def test_qwen3_engine_cuda_runtime_ort_ok_passes(self, monkeypatch, tmp_path):
         """default_engine=qwen3 + cuda runtime + validate() 通过 → 不挂"""
-        monkeypatch.setattr(runtime_module, "detect_runtime", lambda: _CudaRuntimeOK())
+        monkeypatch.setattr(runtime_module, "detect_runtime", lambda *args, **kw: _CudaRuntimeOK())
         cfg = Config.load_from_file(
             _write_config(tmp_path, {"transcription": {"default_engine": "qwen3"}})
         )
@@ -94,7 +94,7 @@ class TestEngineRuntimeFailFast:
 
     def test_qwen3_engine_mac_runtime_ok(self, monkeypatch, tmp_path):
         """default_engine=qwen3 + Mac runtime → 不挂 (sherpa CPU 路径不需要 ORT CUDA EP)"""
-        monkeypatch.setattr(runtime_module, "detect_runtime", lambda: runtime_module.MacRuntime())
+        monkeypatch.setattr(runtime_module, "detect_runtime", lambda *args, **kw: runtime_module.MacRuntime())
         cfg = Config.load_from_file(
             _write_config(tmp_path, {"transcription": {"default_engine": "qwen3"}})
         )

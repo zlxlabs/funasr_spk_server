@@ -203,37 +203,21 @@ class TestValidateQwen3MlxRuntime:
         )
         assert errors == []
 
-    def test_validate_config_fails_fast_on_mlx_cpu(self, monkeypatch):
-        """config.py 接线后: default_engine=qwen3 + mlx + cpu runtime → _validate_config exit(1).
-
-        显式 monkeypatch detect_runtime → CpuRuntime, 保证 Linux/Mac 双平台行为一致
-        (Mac 上即使装了 mlx, cpu runtime 仍必须 fail-fast).
-        """
-        import src.core.runtime as runtime_mod
-
-        monkeypatch.setattr(runtime_mod, "detect_runtime", lambda: runtime_mod.CpuRuntime())
-        captured: dict = {}
-
-        def fake_exit(code):
-            captured["code"] = code
-            raise SystemExit(code)
-
-        monkeypatch.setattr(config_module.sys, "exit", fake_exit)
+    def test_validate_config_fails_fast_on_mlx_cpu(self):
+        """The explicit CPU runtime must reject MLX even on a Mac with MLX installed."""
         cfg = Config(
+            runtime="cpu",
             transcription={"default_engine": "qwen3"},
             qwen3={"asr_backend": "mlx"},
         )
-        with pytest.raises(SystemExit):
-            Config._validate_config(cfg)
-        assert captured["code"] == 1, "mlx + 非 mac_ane 必须 fail-fast exit(1)"
+        with pytest.raises(ValueError, match="QWEN3-MLX-UNSUPPORTED-RUNTIME"):
+            cfg.require_valid()
 
-    def test_validate_config_gguf_qwen3_on_cpu_no_exit(self, monkeypatch):
+    def test_validate_config_gguf_qwen3_on_cpu_no_exit(self):
         """gguf 反向哨兵: qwen3 + gguf + cpu runtime 不因 MLX 校验挂掉 (历史行为)."""
-        import src.core.runtime as runtime_mod
-
-        monkeypatch.setattr(runtime_mod, "detect_runtime", lambda: runtime_mod.CpuRuntime())
         cfg = Config(
+            runtime="cpu",
             transcription={"default_engine": "qwen3"},
             qwen3={"asr_backend": "gguf"},
         )
-        Config._validate_config(cfg)  # 不抛即通过
+        cfg.require_valid()
