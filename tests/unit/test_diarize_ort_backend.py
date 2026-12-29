@@ -908,3 +908,71 @@ def test_dispatch_config_override_ort_cpu_routes_to_ort_cpu(monkeypatch):
     cuda_mock.assert_not_called()
     cpu_mock.assert_called_once()
     assert result[0]["speaker"] == 0
+
+
+# ==================== 旧 run_diarization 入口兼容 (离线脚本仍在 import) ====================
+
+
+def test_run_diarization_wrapper_delegates_to_dispatched():
+    """tests/manual 与 spikes 仍 import run_diarization；薄包装必须原样转调 ORT dispatch."""
+    from src.core.qwen3 import diarize as diarize_mod
+
+    expected = [{"start": 0.0, "end": 1.5, "speaker": 0}]
+    with patch.object(
+        diarize_mod, "run_diarization_dispatched", return_value=expected
+    ) as dispatched:
+        turns = diarize_mod.run_diarization(
+            "/fake.wav",
+            segmentation_model="/seg.onnx",
+            embedding_model="/emb.onnx",
+            num_speakers=2,
+            cluster_threshold=0.7,
+            num_threads=4,
+            provider="coreml",
+            min_duration_on=0.2,
+            min_duration_off=0.4,
+        )
+
+    assert turns == expected
+    dispatched.assert_called_once_with(
+        "/fake.wav",
+        segmentation_model="/seg.onnx",
+        embedding_model="/emb.onnx",
+        num_speakers=2,
+        cluster_threshold=0.7,
+        num_threads=4,
+        provider="coreml",
+        min_duration_on=0.2,
+        min_duration_off=0.4,
+        audio=None,
+    )
+
+
+def test_diarize_module_imports_without_sherpa_onnx(tmp_path):
+    """干净解释器里 import diarize 仍能拿到 run_diarization，且不拉起 sherpa_onnx."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    project_root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys\n"
+            "from src.core.qwen3.diarize import run_diarization\n"
+            "assert callable(run_diarization)\n"
+            "loaded = [name for name in sys.modules if name.split('.')[0] == 'sherpa_onnx']\n"
+            "assert not loaded, loaded\n",
+        ],
+        cwd=tmp_path,
+        env={
+            **{key: value for key, value in os.environ.items() if not key.startswith("FUNASR_")},
+            "PYTHONPATH": str(project_root),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"

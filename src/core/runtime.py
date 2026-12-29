@@ -80,11 +80,11 @@ _DIARIZE_BACKENDS = {"ort_cpu", "ort_cuda"}
 
 
 def normalize_diarize_backend(value: str | None) -> str | None:
-    """Normalize an explicit backend; None and auto defer to runtime selection."""
+    """Normalize an explicit backend; empty, None and auto defer to runtime selection."""
     if value is None:
         return None
     normalized = value.strip().lower()
-    if normalized == "auto":
+    if not normalized or normalized == "auto":
         return None
     if normalized == "sherpa":
         raise ValueError(

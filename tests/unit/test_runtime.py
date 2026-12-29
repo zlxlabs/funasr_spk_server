@@ -176,6 +176,22 @@ def test_cpu_recommend_diarize_backend_returns_ort_cpu():
     assert CpuRuntime().recommend_diarize_backend() == "ort_cpu"
 
 
+def test_empty_or_whitespace_diarize_backend_defers_to_runtime_default():
+    """空串/纯空白后端视同 auto，不能误判为未知后端而 fail-fast."""
+    from src.core.runtime import (
+        CpuRuntime,
+        CudaRuntime,
+        MacRuntime,
+        normalize_diarize_backend,
+    )
+
+    for value in ("", "   ", "\t\n"):
+        assert normalize_diarize_backend(value) is None, repr(value)
+    assert CpuRuntime(diarize_backend="").recommend_diarize_backend() == "ort_cpu"
+    assert MacRuntime(diarize_backend="   ").recommend_diarize_backend() == "ort_cpu"
+    assert CudaRuntime(diarize_backend="").recommend_diarize_backend() == "ort_cuda"
+
+
 def test_recommend_diarize_backend_config_override_forces_ort_cpu_on_cuda():
     from src.core.config import Config
 

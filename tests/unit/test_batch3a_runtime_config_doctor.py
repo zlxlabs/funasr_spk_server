@@ -79,6 +79,19 @@ def test_diarize_backend_auto_is_none_and_unknown_is_fail_fast(monkeypatch, tmp_
         Config.load_from_file(_config(tmp_path))
 
 
+@pytest.mark.parametrize("value", ["", "   "])
+def test_empty_or_whitespace_diarize_backend_env_defers_to_runtime_default(
+    monkeypatch, tmp_path, value
+):
+    """显式置空/空白的后端值等同 auto，启动配置不得因此报未知后端."""
+    monkeypatch.setenv("FUNASR_RUNTIME", "cpu")
+    monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", value)
+    cfg = Config.load_from_file(_config(tmp_path))
+    assert cfg.qwen3.diarize_backend == "auto"
+    monkeypatch.setattr(config_module, "config", cfg)
+    assert runtime_module.detect_runtime().recommend_diarize_backend() == "ort_cpu"
+
+
 @pytest.mark.parametrize("source", ["env", "json"])
 def test_retired_diarize_backend_fails_at_config_load(monkeypatch, tmp_path, source):
     configured = {"qwen3": {"diarize_backend": " ShErPa "}} if source == "json" else {}

@@ -138,6 +138,33 @@ def test_ort_cuda_turn_schema_matches_ort_cpu(cuda_turns, cpu_turns):
             assert isinstance(t["speaker"], int), src_name
 
 
+def test_ort_turns_are_bounded_and_cover_two_speakers(cpu_turns, cuda_turns, audio_path):
+    """真实推理的独立基线: 边界合法、非空、双人 fixture 至少 2 人且覆盖非平凡语音."""
+    import soundfile as sf
+
+    duration = float(sf.info(str(audio_path)).duration)
+    assert duration > 0, f"audio fixture 时长异常: {duration}"
+    # 帧→秒映射带 0.5*receptive_field 偏移 (~0.02s), 末尾帧允许一个偏移量越界.
+    bound_tolerance = 0.05
+    for src_name, turns in [("ort_cpu", cpu_turns), ("ort_cuda", cuda_turns)]:
+        assert len(turns) > 0, f"{src_name} 必须产出非空 turn 列表"
+        for t in turns:
+            assert 0.0 <= t["start"] < t["end"], f"{src_name} bad turn {t}"
+            assert t["end"] <= duration + bound_tolerance, (
+                f"{src_name} turn 越界 {t} duration={duration}"
+            )
+        speakers = {t["speaker"] for t in turns}
+        assert len(speakers) >= 2, (
+            f"{src_name} 双人 fixture 应识别 >=2 说话人, got {sorted(speakers)}"
+        )
+        masks = _build_speaker_masks(turns, duration)
+        covered = np.zeros(int(duration * 100.0) + 1, dtype=bool)
+        for mask in masks.values():
+            covered |= mask
+        coverage = float(covered.mean())
+        assert coverage >= 0.15, f"{src_name} 语音覆盖率过低: {coverage:.2%}"
+
+
 def test_speaker_count_parity(cuda_turns, cpu_turns):
     n_cpu = len({t["speaker"] for t in cpu_turns})
     n_cuda = len({t["speaker"] for t in cuda_turns})

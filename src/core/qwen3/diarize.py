@@ -50,3 +50,35 @@ def run_diarization_dispatched(
     if backend == "ort_cuda":
         return run_diarization_ort_cuda(audio_path, **kwargs)
     raise ValueError(f"Unsupported resolved diarization backend: {backend!r}")
+
+
+def run_diarization(
+    audio_path: str,
+    segmentation_model: str,
+    embedding_model: str,
+    num_speakers: Optional[int] = None,
+    cluster_threshold: float = 0.9,
+    num_threads: int = 8,
+    provider: str = "cpu",
+    min_duration_on: float = 0.3,
+    min_duration_off: float = 0.5,
+    audio: Optional[np.ndarray] = None,
+) -> list[dict]:
+    """Legacy entry kept for offline scripts; forwards to ORT dispatch.
+
+    The retired C++ implementation is gone, so this wrapper only preserves the
+    old positional/keyword signature and delegates to
+    :func:`run_diarization_dispatched`.
+    """
+    return run_diarization_dispatched(
+        audio_path,
+        segmentation_model=segmentation_model,
+        embedding_model=embedding_model,
+        num_speakers=num_speakers,
+        cluster_threshold=cluster_threshold,
+        num_threads=num_threads,
+        provider=provider,
+        min_duration_on=min_duration_on,
+        min_duration_off=min_duration_off,
+        audio=audio,
+    )
