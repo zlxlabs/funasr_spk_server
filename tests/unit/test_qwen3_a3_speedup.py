@@ -8,7 +8,7 @@
 3. Qwen3DiarizeTranscriber mlx 后端 initialize/transcribe/cleanup 全部钉在专职
    线程 (gguf 保持 None 默认线程池); diarize_step_sec 透传 run_diarization_dispatched
 4. diarize_step_sec 配置 (env / gt=0 校验) / run recipe 缓存隔离 (非 1.0 → +run:)
-   / run_diarization_dispatched step_samples ort 透传与 sherpa QWEN3-DIARIZE-STEP-IGNORED
+   / run_diarization_dispatched ORT step passthrough and retired backend errors
 5. cluster_merge 单人短路 (零 embedding 提取) + build_centroids max_workers 并发
    与串行结果一致 + 单段异常容错
 6. build_ort_cpu_embedding_extractor_fn (session 接线 / <0.3s 过滤 / >120s 等宽
@@ -432,9 +432,12 @@ class TestRecipeStepIsolation:
         recipe = _qwen3_effective_run_recipe(TranscribeOptions(diarize=True))
         assert recipe is not None and recipe.startswith("gguf-")
 
-    def test_effective_recipe_default_keeps_bare_qwen3(self, monkeypatch):
+    def test_effective_recipe_default_still_includes_backend(self, monkeypatch):
         monkeypatch.setattr(config_module.config.qwen3, "diarize_step_sec", 1.0)
-        assert _qwen3_effective_run_recipe(TranscribeOptions(diarize=True)) is None
+        monkeypatch.setattr(config_module.config, "runtime", "cpu")
+        monkeypatch.setattr(config_module.config.qwen3, "diarize_backend", None)
+        recipe = _qwen3_effective_run_recipe(TranscribeOptions(diarize=True))
+        assert recipe is not None and recipe == build_qwen3_run_recipe(diarize_backend="ort_cpu")
 
     def test_effective_recipe_mlx_step_diverges(self, monkeypatch):
         """mlx 配方: diarize_step_sec 变化必须改变 recipe (不同步长严禁互中)."""
@@ -506,52 +509,15 @@ class TestDispatchStepSamples:
         run_diarization_dispatched("/tmp/a.wav", "seg", "emb", backend="ort_cpu")
         assert "step_samples" not in captured["kwargs"]
 
-    def _capture_sherpa(self, monkeypatch):
-        import src.core.qwen3.diarize as diarize_mod
-
-        captured: dict = {"warnings": [], "calls": 0}
-
-        def fake_run_diarization(audio_path, **kwargs):
-            captured["calls"] += 1
-            return []
-
-        monkeypatch.setattr(diarize_mod, "run_diarization", fake_run_diarization)
-
-        class _SpyLogger:
-            def warning(self, msg, *a, **k):
-                captured["warnings"].append(str(msg))
-
-            def info(self, msg, *a, **k):
-                pass
-
-            def debug(self, msg, *a, **k):
-                pass
-
-        monkeypatch.setattr(diarize_mod, "logger", _SpyLogger())
-        return captured
-
-    def test_sherpa_non_default_step_warns_ignored(self, monkeypatch):
-        captured = self._capture_sherpa(monkeypatch)
-        run_diarization_dispatched(
-            "/tmp/a.wav", "seg", "emb", backend="sherpa", step_samples=32000
-        )
-        assert captured["calls"] == 1
-        assert any(
-            "QWEN3-DIARIZE-STEP-IGNORED" in w and "32000" in w
-            for w in captured["warnings"]
-        ), "sherpa 固定 1.0s 步长, 非默认 step_samples 必须打忽略告警 (失败可见性)"
-
-    def test_sherpa_default_step_no_warning(self, monkeypatch):
-        captured = self._capture_sherpa(monkeypatch)
-        run_diarization_dispatched(
-            "/tmp/a.wav", "seg", "emb", backend="sherpa", step_samples=16000
-        )
-        assert captured["warnings"] == []
-
-    def test_sherpa_none_step_no_warning(self, monkeypatch):
-        captured = self._capture_sherpa(monkeypatch)
-        run_diarization_dispatched("/tmp/a.wav", "seg", "emb", backend="sherpa")
-        assert captured["warnings"] == []
+    @pytest.mark.parametrize("step", [32000, 16000, None])
+    def test_retired_backend_rejected_regardless_of_step(self, monkeypatch, step):
+        cpu = self._capture_ort(monkeypatch, "run_diarization_ort_cpu")
+        cuda = self._capture_ort(monkeypatch, "run_diarization_ort_cuda")
+        with pytest.raises(ValueError, match="QWEN3-RETIRED-DIARIZE-BACKEND"):
+            run_diarization_dispatched(
+                "/tmp/a.wav", "seg", "emb", backend="sherpa", step_samples=step,
+            )
+        assert cpu == cuda == {}
 
 
 # ==================== 4d. transcribe 内 diarize_step_sec → step_samples ====================
@@ -848,14 +814,13 @@ class TestExtractorAutoWiring:
         assert captured["model"] == "/models/titanet.onnx", "ort 提取器按 embedding_model 构造"
         assert tx._embedding_extractor_fn is sentinel, "per-worker singleton 缓存复用"
 
-    def test_sherpa_backend_keeps_sherpa_extractor(self, monkeypatch):
-        monkeypatch.setattr(
-            "src.core.runtime.detect_runtime",
-            lambda: types.SimpleNamespace(recommend_diarize_backend=lambda: "sherpa"),
-        )
+    def test_default_cpu_runtime_uses_ort_extractor(self, monkeypatch):
+        from src.core.runtime import CpuRuntime
+
+        monkeypatch.setattr("src.core.runtime.detect_runtime", CpuRuntime)
         sentinel = object()
         monkeypatch.setattr(
-            qwen3_transcriber_mod, "build_embedding_extractor_fn", lambda cfg: sentinel
+            diarize_ort_mod, "build_ort_cpu_embedding_extractor_fn", lambda model: sentinel,
         )
         tx = _make_tx()
         assert tx._ensure_embedding_extractor_fn() is sentinel
@@ -906,8 +871,8 @@ class TestMergeToTurnsMaxWorkersAutoDetect:
     def test_ort_cpu_zero_or_negative_threads_clamped_to_1(self, monkeypatch):
         assert self._run(monkeypatch, recommend="ort_cpu", num_threads=0) == 1
 
-    def test_sherpa_stays_serial(self, monkeypatch):
-        assert self._run(monkeypatch, recommend="sherpa", num_threads=4) == 1
+    def test_ort_cuda_stays_serial(self, monkeypatch):
+        assert self._run(monkeypatch, recommend="ort_cuda", num_threads=4) == 1
 
     def test_explicit_max_workers_wins_without_detect(self, monkeypatch):
         assert self._run(

@@ -4,13 +4,8 @@
 - detect_runtime() → 按已解析配置和硬件能力返回 RuntimeEnvironment
 - RuntimeEnvironment 三个实现: MacRuntime / CudaRuntime / CpuRuntime
 - validate() — 启动 sanity check, 缺关键 lib 时 fail-fast
-- recommend_diarize_backend() — 给 dispatch 一个推荐 backend (sherpa / ort_cuda)
-- recommend_num_threads() — 按 cpu_count 给 sherpa num_threads 推荐
-
-设计目的:
-- Mac 路径 100% 兼容当前行为, 不做任何破坏性改动
-- Linux + CUDA 路径下推荐 ort_cuda diarize backend, 实现 wall RTF 阶跃下降
-- 强制 escape hatch: FUNASR_RUNTIME=cpu 让 dev/CI 一键回退到 CPU baseline
+- recommend_diarize_backend() — select an ONNX Runtime execution recipe
+- recommend_num_threads() — size CPU inference resources
 """
 from __future__ import annotations
 
@@ -38,7 +33,7 @@ class RuntimeEnvironment(Protocol):
         ...
 
     def recommend_num_threads(self) -> int:
-        """根据物理核数算 sherpa num_threads 推荐."""
+        """Recommend a CPU inference thread count."""
         ...
 
     def recommend_word_align_provider(self) -> str:
@@ -79,7 +74,7 @@ def _cpu_count() -> int:
     return int(n) if n else 4
 
 
-_DIARIZE_BACKENDS = {"sherpa", "ort_cpu", "ort_cuda"}
+_DIARIZE_BACKENDS = {"ort_cpu", "ort_cuda"}
 
 
 def normalize_diarize_backend(value: str | None) -> str | None:
@@ -87,6 +82,10 @@ def normalize_diarize_backend(value: str | None) -> str | None:
     normalized = (value or "").strip().lower()
     if normalized in {"", "auto"}:
         return None
+    if normalized == "sherpa":
+        raise ValueError(
+            "QWEN3-RETIRED-DIARIZE-BACKEND: 'sherpa'; use auto, ort_cpu or ort_cuda"
+        )
     if normalized not in _DIARIZE_BACKENDS:
         raise ValueError(
             "QWEN3-UNKNOWN-DIARIZE-BACKEND: "
@@ -95,38 +94,13 @@ def normalize_diarize_backend(value: str | None) -> str | None:
     return normalized
 
 
-def _env_diarize_backend_override() -> str | None:
-    """Include the resolved diarizer in cache recipes whenever it can diverge from legacy sherpa.
-
-    Only an automatic sherpa selection keeps the legacy bare recipe. Any ort_*
-    diarizer (whether forced or auto-detected, e.g. CUDA auto-selecting ort_cuda)
-    and any explicit runtime override must carry a distinct recipe tag.
-
-    Real Config instances resolve through ``resolve_runtime()``. Test doubles that
-    replace ``config`` with a SimpleNamespace have no resolver; those fall back to
-    ``detect_runtime`` using whatever ``runtime`` / ``qwen3.diarize_backend`` they carry.
-    """
-    from src.core.config import config
-
-    if hasattr(config, "resolve_runtime"):
-        runtime = config.resolve_runtime()
-    else:
-        runtime = detect_runtime(
-            getattr(config, "runtime", None),
-            diarize_backend=getattr(getattr(config, "qwen3", None), "diarize_backend", None),
-        )
-    resolved = runtime.recommend_diarize_backend()
-    if resolved != "sherpa":
-        return resolved
-    if getattr(config, "runtime", None) in _RUNTIMES:
-        return resolved
-    return normalize_diarize_backend(
-        getattr(getattr(config, "qwen3", None), "diarize_backend", None)
-    )
+def _env_diarize_backend_override() -> str:
+    """Tag every diarized Qwen3 recipe so it cannot hit a legacy bare cache row."""
+    return detect_runtime().recommend_diarize_backend()
 
 
 def _recommend_num_threads_for_vcpu(vcpu: int) -> int:
-    """ASR + diarize 通过 asyncio.gather 真并行时, sherpa num_threads ≤ vCPU/2 是 sweet spot.
+    """ASR and diarization run concurrently, so avoid oversubscribing CPU threads.
 
     实测 (3060, 4 vCPU): num_threads=8 让 ASR mel 等 9.5s, num_threads=4 摊薄到长音频后最优.
     通用规则:
@@ -147,7 +121,7 @@ class MacRuntime:
         return None
 
     def recommend_diarize_backend(self) -> str:
-        return normalize_diarize_backend(self.diarize_backend) or "sherpa"
+        return normalize_diarize_backend(self.diarize_backend) or "ort_cpu"
 
     def recommend_num_threads(self) -> int:
         # Mac 上 PoC 验证 4 最优 (10 cores M1/M2), 不依赖 cpu_count, 防 production 回归.
@@ -199,7 +173,7 @@ class CpuRuntime:
         return None
 
     def recommend_diarize_backend(self) -> str:
-        return normalize_diarize_backend(self.diarize_backend) or "sherpa"
+        return normalize_diarize_backend(self.diarize_backend) or "ort_cpu"
 
     def recommend_num_threads(self) -> int:
         return _recommend_num_threads_for_vcpu(_cpu_count())

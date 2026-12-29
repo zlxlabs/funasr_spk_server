@@ -6,6 +6,7 @@ import pytest
 
 from src.api.websocket_handler import WebSocketHandler
 from src.core.config import config
+from src.core.database import cache_params
 from src.models.schemas import TranscribeOptions
 
 
@@ -38,6 +39,7 @@ async def _assert_finalize_uses_effective_engine(tmp_path, monkeypatch, raw_engi
     monkeypatch.setattr("src.api.websocket_handler.tempfile.tempdir", str(tmp_path))
     content = b"chunked-audio-bytes"
     file_hash = hashlib.md5(content).hexdigest()
+    look_up_engine = cache_params(expected, TranscribeOptions())
     lookup = AsyncMock(return_value=None)
     with patch("src.core.database.db_manager.get_cached_result", lookup), \
          patch("src.core.task_manager.task_manager") as tm:
@@ -47,7 +49,7 @@ async def _assert_finalize_uses_effective_engine(tmp_path, monkeypatch, raw_engi
             "file_name": "sample.wav", "file_size": len(content), "file_hash": file_hash,
             "upload_mode": "chunked", "total_chunks": 1, "engine": raw_engine,
         })
-        lookup.assert_awaited_once_with(file_hash, engine=expected, options=TranscribeOptions())
+        lookup.assert_awaited_once_with(file_hash, engine=look_up_engine, options=TranscribeOptions())
         lookup.reset_mock()
         (task_id, state), = handler.upload_sessions.items()
         with open(state["temp_file_path"], "wb") as f:
@@ -55,7 +57,7 @@ async def _assert_finalize_uses_effective_engine(tmp_path, monkeypatch, raw_engi
         state["chunks_received"].add(0)
         state["received_chunks"] = 1
         await handler._finalize_chunked_upload(ws, task_id)
-        lookup.assert_awaited_once_with(file_hash, engine=expected, options=TranscribeOptions())
+        lookup.assert_awaited_once_with(file_hash, engine=look_up_engine, options=TranscribeOptions())
         assert tm.create_task.await_args.args[0] is state["upload"].request
         tm.submit_task.assert_awaited_once()
 

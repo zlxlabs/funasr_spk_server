@@ -698,7 +698,7 @@ def reset_session_cache() -> None:
 def _build_ort_embedding_extractor_fn_from_session(
     emb_sess, max_segment_sec: float = 120.0,
 ):
-    """按给定 ORT TitaNet session 构造 cluster_merge 提取器（契约同 _cap_extractor_fn）。"""
+    """Build a bounded cluster-merge extractor using a cached TitaNet session."""
 
     def extractor_fn(audio_16k, start, end) -> Optional[np.ndarray]:
         sr = 16000
@@ -745,7 +745,7 @@ def build_ort_cuda_embedding_extractor_fn(
     embedding_model: str, max_segment_sec: float = 10.0,
 ):
     """ort_cuda cluster_merge 用的 TitaNet embedding 提取器 (Card C1/C2): 复用
-    _get_titanet_session 的默认 CUDA 缓存 session，避免额外加载 CPU sherpa 模型。
+    _get_titanet_session's CUDA cache entry rather than loading another model.
 
     默认 max_segment_sec=10.0 对齐 pyannote 10s 分段窗长：超长段由
     _build_ort_embedding_extractor_fn_from_session 等宽拆窗后平均（centroid 语义无损），
@@ -764,14 +764,10 @@ def run_diarization_ort_cuda(
     pyannote_intra_threads: int = 0, titanet_embed_workers: int = 1,
     audio: Optional[np.ndarray] = None,
 ) -> list[dict]:
-    """ORT 直 wrap diarize 端到端 (sherpa pipeline 忠实移植).
+    """Run the shared ONNX Runtime diarization pipeline and return speaker turns.
 
-    跟 src.core.qwen3.diarize.run_diarization (sherpa-onnx) 行为 parity, 输出 schema
-    一致: [{"start": float, "end": float, "speaker": int}, ...]
-    providers 没传时按 CUDA → CoreML → CPU fallback. step_samples 透传分段滑窗
-    步长 (默认 16000 = 1s, 不改 sherpa 默认行为). pyannote_intra_threads>0 给
-    pyannote session 设 intra_op_num_threads; titanet_embed_workers>1 时 TitaNet
-    切 intra=1/inter=1 单段 session + ThreadPoolExecutor 并发提取 (ort_cpu 路径).
+    CPU mode uses a single-threaded TitaNet session to share with cluster merge,
+    including when the caller requests just one embedding worker.
     """
     if audio is None:
         from src.core.qwen3.diarize import _load_audio_mono_16k
@@ -781,12 +777,13 @@ def run_diarization_ort_cuda(
     seg_sess = _get_pyannote_session(
         segmentation_model, providers=providers, intra_threads=pyannote_intra_threads
     )
-    titanet_intra = 1 if titanet_embed_workers > 1 else 0
+    cpu_embedding = providers == ["CPUExecutionProvider"] or titanet_embed_workers > 1
+    titanet_intra = 1 if cpu_embedding else 0
     emb_sess = _get_titanet_session(
         embedding_model, providers=providers,
         intra_threads=titanet_intra, inter_threads=titanet_intra,
-        # 多 worker 变长 TitaNet 推理下 ORT arena 囤积堆内存不归还 (3h 真机 +4,046 MB)
-        enable_cpu_mem_arena=False if titanet_embed_workers > 1 else None,
+        # Variable-length CPU inference can retain several GB in the ORT arena.
+        enable_cpu_mem_arena=False if cpu_embedding else None,
     )
 
     # 1. 批量分段 (每 chunk 独立 argmax — 不跨 chunk 平均)

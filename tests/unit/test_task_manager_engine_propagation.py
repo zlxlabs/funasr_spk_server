@@ -115,7 +115,7 @@ class TestSubmitTaskCacheLookupEngineAware:
         """submit_task 触发 cache lookup 时必须传 engine"""
         mgr = TaskManager()
         req = make_request(engine="qwen3", file_hash="h1")
-        await mgr.create_task(req, task_id="ts1")
+        task = await mgr.create_task(req, task_id="ts1")
 
         fake_file = tmp_path / "x.wav"
         fake_file.write_bytes(b"\x00" * 100)
@@ -130,7 +130,9 @@ class TestSubmitTaskCacheLookupEngineAware:
             kwargs = call.kwargs
             args = call.args
             engine_arg = kwargs.get("engine") if "engine" in kwargs else (args[2] if len(args) >= 3 else None)
-            assert engine_arg == "qwen3", f"engine 应传入 get_cached_result，调用: {call}"
+            from src.core.database import cache_params
+
+            assert engine_arg == cache_params("qwen3", task.options), call
 
 
 class TestProcessTaskUsesDispatch:
@@ -227,4 +229,6 @@ class TestSaveResultPassesEngine:
             call = mock_db.save_result.call_args
             kwargs = call.kwargs
             engine_arg = kwargs.get("engine")
-            assert engine_arg == "qwen3", f"save_result 应收到 engine 参数，调用: {call}"
+            from src.core.database import cache_params_for
+
+            assert engine_arg == cache_params_for(task), call

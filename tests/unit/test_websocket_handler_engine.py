@@ -11,6 +11,7 @@ from unittest.mock import patch, AsyncMock, MagicMock
 import pytest
 
 from src.api.websocket_handler import UploadSession, WebSocketHandler
+from src.core.database import cache_params
 from src.models.schemas import FileUploadRequest, TranscribeOptions, TranscriptionTask
 
 
@@ -97,7 +98,7 @@ class TestSingleUploadCacheLookupPassesEngine:
             engine_arg = kwargs.get("engine")
             if engine_arg is None and len(call.args) >= 3:
                 engine_arg = call.args[2]
-            assert engine_arg == "qwen3", f"cache lookup 应带 engine=qwen3，调用: {call}"
+            assert engine_arg == cache_params("qwen3", TranscribeOptions()), call
 
 
 @pytest.mark.asyncio

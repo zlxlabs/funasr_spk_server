@@ -55,6 +55,7 @@ def test_detect_runtime_returns_cpu_on_windows():
 
         r = detect_runtime("")
         assert r.name == "cpu"
+        assert r.recommend_diarize_backend() == "ort_cpu"
 
 
 def test_detect_runtime_force_override_via_env(monkeypatch, tmp_path):
@@ -158,10 +159,10 @@ def test_cpu_recommend_num_threads_big_vcpu_returns_4():
 # ==================== recommend_diarize_backend() — config override ====================
 
 
-def test_mac_recommend_diarize_backend_returns_sherpa():
+def test_mac_recommend_diarize_backend_returns_ort_cpu():
     from src.core.runtime import MacRuntime
 
-    assert MacRuntime().recommend_diarize_backend() == "sherpa"
+    assert MacRuntime().recommend_diarize_backend() == "ort_cpu"
 
 
 def test_cuda_recommend_diarize_backend_default_ort_cuda():
@@ -170,17 +171,17 @@ def test_cuda_recommend_diarize_backend_default_ort_cuda():
     assert CudaRuntime().recommend_diarize_backend() == "ort_cuda"
 
 
-def test_cpu_recommend_diarize_backend_returns_sherpa():
+def test_cpu_recommend_diarize_backend_returns_ort_cpu():
     from src.core.runtime import CpuRuntime
 
-    assert CpuRuntime().recommend_diarize_backend() == "sherpa"
+    assert CpuRuntime().recommend_diarize_backend() == "ort_cpu"
 
 
-def test_recommend_diarize_backend_config_override_forces_sherpa_on_cuda():
+def test_recommend_diarize_backend_config_override_forces_ort_cpu_on_cuda():
     from src.core.config import Config
 
-    runtime = Config(runtime="cuda", qwen3={"diarize_backend": "sherpa"}).resolve_runtime()
-    assert runtime.recommend_diarize_backend() == "sherpa"
+    runtime = Config(runtime="cuda", qwen3={"diarize_backend": "ort_cpu"}).resolve_runtime()
+    assert runtime.recommend_diarize_backend() == "ort_cpu"
 
 
 def test_recommend_diarize_backend_config_override_forces_ort_cuda_on_mac():
@@ -222,7 +223,7 @@ def test_describe_runtime_includes_name_backend_threads_for_mac():
 
     line = describe_runtime(MacRuntime())
     assert "runtime=mac_ane" in line
-    assert "diarize_backend=sherpa" in line
+    assert "diarize_backend=ort_cpu" in line
     assert "num_threads=4" in line
 
 

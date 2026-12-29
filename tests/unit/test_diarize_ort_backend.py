@@ -413,8 +413,39 @@ def test_run_diarization_ort_cuda_survives_slot_permutation_across_chunks(tmp_pa
 # ==================== run_diarization_dispatched ====================
 
 
-def test_dispatch_default_routes_to_sherpa_on_mac(monkeypatch):
-    """无 backend override 时 Mac 上应该路由到 sherpa."""
+@pytest.mark.parametrize("backend", ["ort_cpu", "ort_cuda"])
+def test_dispatch_delegates_to_public_entry(backend):
+    from src.core.qwen3 import diarize as diarize_mod
+
+    turns = [{"start": 0.0, "end": 1.0, "speaker": 0}]
+    with patch.object(diarize_mod, "run_diarization", return_value=turns) as entry:
+        result = diarize_mod.run_diarization_dispatched(
+            "/fake.wav", "seg", "emb", backend=backend, step_samples=32000,
+        )
+    assert result is turns
+    assert entry.call_args.kwargs["backend"] == backend
+    assert entry.call_args.kwargs["step_samples"] == 32000
+    entry.assert_called_once()
+
+
+def test_diarize_imports_without_sherpa_onnx():
+    import subprocess
+    import sys
+
+    subprocess.run([sys.executable, "-c", """
+import sys
+sys.modules['sherpa_onnx'] = None
+from src.core.qwen3.diarize import _load_audio_mono_16k, run_diarization_dispatched
+from src.core.qwen3_transcriber import build_embedding_extractor_fn
+assert callable(_load_audio_mono_16k)
+assert callable(run_diarization_dispatched)
+assert callable(build_embedding_extractor_fn)
+"""], check=True, timeout=30)
+
+
+@pytest.mark.parametrize("backend", [None, "", " \t", "auto"])
+def test_dispatch_default_routes_to_ort_cpu_on_mac(monkeypatch, backend):
+    """Auto selection on Mac uses CPU ORT without invoking CUDA."""
     import sys
 
     from src.core.config import config
@@ -423,19 +454,15 @@ def test_dispatch_default_routes_to_sherpa_on_mac(monkeypatch):
     monkeypatch.setattr(config, "runtime", "")
     monkeypatch.setattr(config.qwen3, "diarize_backend", "auto")
 
-    with patch.object(sys, "platform", "darwin"), patch.object(
-        diarize_mod, "run_diarization", return_value=[{"start": 0.0, "end": 1.0, "speaker": 0}]
-    ) as sherpa_mock, patch(
-        "src.core.qwen3.diarize_ort.run_diarization_ort_cuda",
-        return_value=[],
-    ) as ort_mock:
+    with patch.object(sys, "platform", "darwin"), patch(
+        "src.core.qwen3.diarize_ort.run_diarization_ort_cpu",
+        return_value=[{"start": 0.0, "end": 1.0, "speaker": 0}],
+    ) as cpu_mock, patch("src.core.qwen3.diarize_ort.run_diarization_ort_cuda") as cuda_mock:
         result = diarize_mod.run_diarization_dispatched(
-            "/fake.wav",
-            segmentation_model="/seg.onnx",
-            embedding_model="/emb.onnx",
+            "/fake.wav", "/seg.onnx", "/emb.onnx", backend=backend,
         )
-    sherpa_mock.assert_called_once()
-    ort_mock.assert_not_called()
+    cpu_mock.assert_called_once()
+    cuda_mock.assert_not_called()
     assert result[0]["speaker"] == 0
 
 
@@ -446,7 +473,7 @@ def test_dispatch_config_override_forces_ort_cuda(monkeypatch):
 
     monkeypatch.setattr(config.qwen3, "diarize_backend", "ort_cuda")
 
-    with patch.object(diarize_mod, "run_diarization") as sherpa_mock, patch(
+    with patch("src.core.qwen3.diarize_ort.run_diarization_ort_cpu") as cpu_mock, patch(
         "src.core.qwen3.diarize_ort.run_diarization_ort_cuda",
         return_value=[{"start": 0.0, "end": 1.0, "speaker": 0}],
     ) as ort_mock:
@@ -455,26 +482,25 @@ def test_dispatch_config_override_forces_ort_cuda(monkeypatch):
             segmentation_model="/seg.onnx",
             embedding_model="/emb.onnx",
         )
-    sherpa_mock.assert_not_called()
+    cpu_mock.assert_not_called()
     ort_mock.assert_called_once()
     assert result[0]["speaker"] == 0
 
 
-def test_dispatch_explicit_backend_param_overrides_runtime():
-    """显式 backend='sherpa' 参数 > runtime 推荐."""
+def test_dispatch_explicit_backend_param_overrides_runtime(monkeypatch):
+    """An explicit CPU recipe wins even when configuration selects CUDA."""
+    from src.core.config import config
     from src.core.qwen3 import diarize as diarize_mod
 
-    with patch.object(diarize_mod, "run_diarization", return_value=[]) as sherpa_mock, patch(
+    monkeypatch.setattr(config.qwen3, "diarize_backend", "ort_cuda")
+    with patch("src.core.qwen3.diarize_ort.run_diarization_ort_cpu", return_value=[]) as cpu_mock, patch(
         "src.core.qwen3.diarize_ort.run_diarization_ort_cuda"
-    ) as ort_mock:
+    ) as cuda_mock:
         diarize_mod.run_diarization_dispatched(
-            "/fake.wav",
-            segmentation_model="/seg.onnx",
-            embedding_model="/emb.onnx",
-            backend="sherpa",
+            "/fake.wav", "/seg.onnx", "/emb.onnx", backend="ort_cpu",
         )
-    sherpa_mock.assert_called_once()
-    ort_mock.assert_not_called()
+    cpu_mock.assert_called_once()
+    cuda_mock.assert_not_called()
 
 
 # ==================== step_samples 全链路透传 (Card A1) ====================
@@ -867,7 +893,7 @@ def sf_write_tiny_16k(path: str) -> None:
 def test_dispatch_explicit_backend_ort_cpu_routes_to_ort_cpu():
     from src.core.qwen3 import diarize as diarize_mod
 
-    with patch.object(diarize_mod, "run_diarization") as sherpa_mock, patch(
+    with patch(
         "src.core.qwen3.diarize_ort.run_diarization_ort_cpu",
         return_value=[{"start": 0.0, "end": 1.0, "speaker": 0}],
     ) as cpu_mock, patch(
@@ -880,8 +906,8 @@ def test_dispatch_explicit_backend_ort_cpu_routes_to_ort_cpu():
             backend="ort_cpu",
             num_threads=4,
         )
-    sherpa_mock.assert_not_called()
     cuda_mock.assert_not_called()
+    assert cpu_mock.call_args.kwargs["num_threads"] == 4
     cpu_mock.assert_called_once()
     assert result[0]["speaker"] == 0
 
@@ -893,7 +919,7 @@ def test_dispatch_config_override_ort_cpu_routes_to_ort_cpu(monkeypatch):
 
     monkeypatch.setattr(config.qwen3, "diarize_backend", "ort_cpu")
 
-    with patch.object(diarize_mod, "run_diarization") as sherpa_mock, patch(
+    with patch("src.core.qwen3.diarize_ort.run_diarization_ort_cuda") as cuda_mock, patch(
         "src.core.qwen3.diarize_ort.run_diarization_ort_cpu",
         return_value=[{"start": 0.0, "end": 1.0, "speaker": 0}],
     ) as cpu_mock:
@@ -902,6 +928,6 @@ def test_dispatch_config_override_ort_cpu_routes_to_ort_cpu(monkeypatch):
             segmentation_model="/seg.onnx",
             embedding_model="/emb.onnx",
         )
-    sherpa_mock.assert_not_called()
+    cuda_mock.assert_not_called()
     cpu_mock.assert_called_once()
     assert result[0]["speaker"] == 0

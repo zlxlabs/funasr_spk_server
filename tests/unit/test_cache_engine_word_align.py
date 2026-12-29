@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import pytest
 
+import re
+
 from src.core.database import compute_cache_engine, cache_params
 from src.models.schemas import TranscribeOptions
 
@@ -97,17 +99,17 @@ class TestCacheParamsReadsOptions:
     def test_cache_params_uses_options_word_align_on(self):
         opts = TranscribeOptions(language="eng", word_align=True)
         engine = cache_params("qwen3", opts)
-        assert engine == "qwen3+wa:eng"
+        assert re.fullmatch(r"qwen3\+run:gguf-[0-9a-f]{12}\+wa:eng", engine)
 
     def test_cache_params_uses_options_word_align_off(self):
         opts = TranscribeOptions(language="eng", word_align=False)
         engine = cache_params("qwen3", opts)
-        assert engine == "qwen3"
+        assert re.fullmatch(r"qwen3\+run:gguf-[0-9a-f]{12}", engine)
 
     def test_cache_params_srt_drops_wa(self):
         opts = TranscribeOptions(language="eng", word_align=True)
         engine = cache_params("qwen3", opts, output_format="srt")
-        assert engine == "qwen3"
+        assert re.fullmatch(r"qwen3\+run:gguf-[0-9a-f]{12}", engine)
 
 
 class TestCrossEngineExcludesFoldedRows:
@@ -152,12 +154,14 @@ class TestCacheSaveEngineDecisionB:
 
     def test_has_words_keeps_wa_tag(self):
         from src.core.database import cache_save_engine_for
-        assert cache_save_engine_for(self._task(word_align=True), has_words=True) == "qwen3+wa:chi"
+        tag = cache_save_engine_for(self._task(word_align=True), has_words=True)
+        base = cache_params("qwen3", TranscribeOptions())
+        assert tag == f"{base}+wa:chi"
 
     def test_no_words_demotes_wa_tag(self):
         from src.core.database import cache_save_engine_for
-        # 请求 +wa 但无词 → 降回 base qwen3 (不毒化)
-        assert cache_save_engine_for(self._task(word_align=True), has_words=False) == "qwen3"
+        tag = cache_save_engine_for(self._task(word_align=True), has_words=False)
+        assert tag == cache_params("qwen3", TranscribeOptions())
 
     def test_no_words_keeps_other_dims(self):
         from src.core.database import cache_save_engine_for
@@ -167,4 +171,5 @@ class TestCacheSaveEngineDecisionB:
 
     def test_non_wa_request_unaffected(self):
         from src.core.database import cache_save_engine_for
-        assert cache_save_engine_for(self._task(word_align=False), has_words=False) == "qwen3"
+        tag = cache_save_engine_for(self._task(word_align=False), has_words=False)
+        assert tag == cache_params("qwen3", TranscribeOptions())

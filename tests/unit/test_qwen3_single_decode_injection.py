@@ -164,24 +164,24 @@ def test_run_asr_vllm_injected_audio_skips_loader(monkeypatch):
     assert result.duration == 1.0
 
 
-def test_sherpa_diarize_injected_audio_skips_loader(monkeypatch):
+def test_public_diarize_injected_audio_skips_loader(monkeypatch):
     import src.core.qwen3.diarize as diarize_mod
+    import src.core.qwen3.diarize_ort as ort_mod
 
     samples = np.zeros(16000, dtype=np.float32)
     seen = []
-
-    class Result:
-        def sort_by_start_time(self):
-            return []
-
-    pipeline = SimpleNamespace(process=lambda audio: seen.append(audio) or Result())
-    monkeypatch.setattr(diarize_mod, "_build_pipeline", lambda **_kwargs: pipeline)
+    monkeypatch.setattr(ort_mod, "_get_pyannote_session", lambda *a, **k: MagicMock())
+    monkeypatch.setattr(ort_mod, "_get_titanet_session", lambda *a, **k: MagicMock())
+    monkeypatch.setattr(
+        ort_mod, "run_segmentation_chunks",
+        lambda audio, *a, **k: seen.append(audio) or ([], []),
+    )
     monkeypatch.setattr(
         diarize_mod, "_load_audio_mono_16k",
         lambda _path: (_ for _ in ()).throw(AssertionError("unexpected reload")),
     )
-    assert run_diarization("/fake/audio.wav", "seg", "emb", audio=samples) == []
-    assert seen == [samples]
+    assert run_diarization("/fake/audio.wav", "seg", "emb", backend="ort_cpu", audio=samples) == []
+    assert len(seen) == 1 and seen[0] is samples
 
 
 def test_ort_diarize_injected_audio_skips_loader(monkeypatch):

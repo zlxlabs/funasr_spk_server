@@ -152,11 +152,11 @@ class TestComputeCacheEngineRunRecipe:
 
 
 class TestCacheParamsAutoRecipe:
-    def test_default_config_yields_bare_tag(self, monkeypatch):
+    def test_default_config_yields_run_tag(self, monkeypatch):
         _set_diarize_backend(monkeypatch)
         opts = TranscribeOptions(language=None, diarize=True, word_align=False)
         engine = cache_params("qwen3", opts)
-        assert engine == "qwen3"
+        assert re.fullmatch(r"qwen3\+run:gguf-[0-9a-f]{12}", engine)
 
     def test_config_override_ort_cpu_yields_run_tag(self, monkeypatch):
         """An effective ort_cpu override produces a separate cache recipe."""
@@ -196,7 +196,7 @@ class TestCacheParamsAutoRecipe:
             options=TranscribeOptions(language=None, diarize=True, word_align=False),
         )
         tag = cache_params_for(task)
-        assert tag == "qwen3"
+        assert re.fullmatch(r"qwen3\+run:gguf-[0-9a-f]{12}", tag)
 
     def test_cache_params_for_with_config_override(self, monkeypatch):
         _set_diarize_backend(monkeypatch, "ort_cpu")
@@ -454,14 +454,14 @@ class TestCacheParamsAutoMlxRecipe:
         engine = cache_params("qwen3", opts)
         assert re.fullmatch(r"qwen3\+run:mlx-[0-9a-f]{12}\+nospk", engine), engine
 
-    def test_config_gguf_stays_bare(self, monkeypatch):
+    def test_config_gguf_with_diarization_uses_run_tag(self, monkeypatch):
         _set_diarize_backend(monkeypatch)
         from src.core.config import config
 
         monkeypatch.setattr(config.qwen3, "asr_backend", "gguf")
         opts = TranscribeOptions(language=None, diarize=True, word_align=False)
         engine = cache_params("qwen3", opts)
-        assert engine == "qwen3"
+        assert re.fullmatch(r"qwen3\+run:gguf-[0-9a-f]{12}", engine)
 
     def test_funasr_engine_ignores_mlx_config(self, monkeypatch):
         from src.core.config import config
