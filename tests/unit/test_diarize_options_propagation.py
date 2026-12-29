@@ -97,29 +97,31 @@ async def test_chunked_session_captures_diarize(fake_ws):
     handler = WebSocketHandler()
     data = {
         "file_name": "x.wav", "file_size": 10000, "file_hash": "h-x",
-        "total_chunks": 1, "diarize": False,
+        "total_chunks": 1, "diarize": False, "upload_mode": "chunked", "force_refresh": True,
     }
-    await handler._handle_chunked_upload_request(fake_ws, "conn-1", data, request=FileUploadRequest(**data))
-    session = next(iter(handler.upload_sessions.values()))
-    assert session.get("diarize") is False
+    await handler._handle_upload_request(fake_ws, "conn-1", data)
+    session = next(iter(handler.upload_sessions.values()))["upload"]
+    assert session.options.diarize is False
+    await handler._cleanup_upload_session(session.task_id)
 
 
 @pytest.mark.asyncio
-async def test_chunked_finalize_builds_request_with_diarize(fake_ws, tmp_path):
-    """分片 finalize 把 session 记录的 diarize 回填进 FileUploadRequest"""
-    from src.api.websocket_handler import WebSocketHandler
+async def test_chunked_finalize_preserves_request_with_diarize(fake_ws, tmp_path):
+    """Finalization forwards the original diarize and language request."""
+    from src.api.websocket_handler import UploadSession, WebSocketHandler
 
     handler = WebSocketHandler()
     temp_file = tmp_path / "chunks.bin"
     temp_file.write_bytes(b"\x00" * 8)
+    original = FileUploadRequest(
+        file_name="x.wav", file_size=8, file_hash="match", force_refresh=True,
+        language="eng", diarize=False,
+    )
     session = {
-        "task_id": "t-fin", "file_name": "x.wav", "file_size": 8,
-        "file_hash": "match", "chunk_size": 8, "total_chunks": 1,
-        "received_chunks": 1, "temp_file_path": str(temp_file),
-        "chunks_received": {0}, "output_format": "json",
-        "force_refresh": True,  # 跳过缓存查询路径
-        "connection_id": "conn-1", "engine": None, "state": "uploading",
-        "language": "eng", "diarize": False,
+        "upload": UploadSession("t-fin", original, "qwen3", TranscribeOptions(language="eng", diarize=False)),
+        "chunk_size": 8, "total_chunks": 1, "received_chunks": 1,
+        "temp_file_path": str(temp_file), "finalized_file_path": str(temp_file),
+        "chunks_received": {0}, "state": "uploading",
     }
     handler.upload_sessions["t-fin"] = session
 
@@ -141,6 +143,7 @@ async def test_chunked_finalize_builds_request_with_diarize(fake_ws, tmp_path):
         await handler._finalize_chunked_upload(fake_ws, "t-fin")
 
     req = captured["request"]
+    assert req is original
     assert req.diarize is False
     assert req.language == "eng"
 
@@ -155,30 +158,32 @@ async def test_chunked_session_captures_word_align(fake_ws):
     handler = WebSocketHandler()
     data = {
         "file_name": "x.wav", "file_size": 10000, "file_hash": "h-wa",
-        "total_chunks": 1, "word_align": True,
+        "total_chunks": 1, "word_align": True, "upload_mode": "chunked", "force_refresh": True,
     }
-    await handler._handle_chunked_upload_request(fake_ws, "conn-1", data, request=FileUploadRequest(**data))
-    session = next(iter(handler.upload_sessions.values()))
-    assert session.get("word_align") is True
+    await handler._handle_upload_request(fake_ws, "conn-1", data)
+    session = next(iter(handler.upload_sessions.values()))["upload"]
+    assert session.request.word_align is True
+    assert session.options.word_align is True
+    await handler._cleanup_upload_session(session.task_id)
 
 
 @pytest.mark.asyncio
-async def test_chunked_finalize_builds_request_with_word_align(fake_ws, tmp_path):
-    """codex #2: 分片 finalize 把 session 记录的 word_align 回填进 FileUploadRequest,
-    保证早返回缓存路径 (在 create_task 之前) 用的是请求级 word_align."""
-    from src.api.websocket_handler import WebSocketHandler
+async def test_chunked_finalize_preserves_request_with_word_align(fake_ws, tmp_path):
+    """Finalization forwards the original word_align override."""
+    from src.api.websocket_handler import UploadSession, WebSocketHandler
 
     handler = WebSocketHandler()
     temp_file = tmp_path / "chunks.bin"
     temp_file.write_bytes(b"\x00" * 8)
+    original = FileUploadRequest(
+        file_name="x.wav", file_size=8, file_hash="match", force_refresh=True,
+        language="eng", word_align=True,
+    )
     session = {
-        "task_id": "t-finwa", "file_name": "x.wav", "file_size": 8,
-        "file_hash": "match", "chunk_size": 8, "total_chunks": 1,
-        "received_chunks": 1, "temp_file_path": str(temp_file),
-        "chunks_received": {0}, "output_format": "json",
-        "force_refresh": True,  # 跳过缓存查询路径
-        "connection_id": "conn-1", "engine": None, "state": "uploading",
-        "language": "eng", "diarize": True, "word_align": True,
+        "upload": UploadSession("t-finwa", original, "qwen3", TranscribeOptions(language="eng", word_align=True)),
+        "chunk_size": 8, "total_chunks": 1, "received_chunks": 1,
+        "temp_file_path": str(temp_file), "finalized_file_path": str(temp_file),
+        "chunks_received": {0}, "state": "uploading",
     }
     handler.upload_sessions["t-finwa"] = session
 
@@ -200,6 +205,7 @@ async def test_chunked_finalize_builds_request_with_word_align(fake_ws, tmp_path
         await handler._finalize_chunked_upload(fake_ws, "t-finwa")
 
     req = captured["request"]
+    assert req is original
     assert req.word_align is True
 
 

@@ -3,7 +3,8 @@ WebSocket处理器
 """
 import json
 import asyncio
-from typing import Dict, Set, Optional
+from dataclasses import dataclass
+from typing import Dict, Set, Optional, TypedDict
 from datetime import datetime
 import websockets
 from websockets.server import WebSocketServerProtocol
@@ -16,6 +17,8 @@ from src.models.schemas import (
     TaskStatusBatchResponse,
     TaskStatus,
     ErrorResponse,
+    TranscribeOptions,
+    resolve_word_align,
 )
 from src.core.config import config
 from src.utils.auth import verify_token
@@ -24,7 +27,6 @@ import hashlib
 import tempfile
 import os
 import re
-import shutil
 import time
 import uuid
 from pydantic import ValidationError
@@ -52,15 +54,39 @@ def _invalid_terms_reason(validation_error: ValidationError) -> Optional[str]:
     return None
 
 
+@dataclass(frozen=True)
+class UploadSession:
+    """Admitted request shared by the single-file ticket and the chunk receiver."""
+
+    task_id: str
+    request: FileUploadRequest
+    engine: str
+    options: TranscribeOptions
+
+
+class ChunkState(TypedDict):
+    """Mutable assembly state; TaskManager reads finalized_file_path for file ownership."""
+
+    upload: UploadSession
+    chunk_size: int
+    total_chunks: int
+    received_chunks: int
+    chunks_received: set[int]
+    temp_file_path: str
+    finalized_file_path: str | None
+    state: str
+    last_activity_at: float
+
+
 class WebSocketHandler:
     """WebSocket连接处理器"""
     
     def __init__(self):
         self.connections: Dict[str, WebSocketServerProtocol] = {}
         self.task_connections: Dict[str, Set[str]] = {}  # task_id -> connection_ids
-        self.upload_sessions: Dict[str, dict] = {}  # 分片上传会话管理
-        # 单文件 upload_request 的未提交票据，按连接隔离，避免空任务占用任务容量。
-        self.pending_uploads: Dict[str, Dict[str, dict]] = {}
+        self.upload_sessions: Dict[str, ChunkState] = {}
+        # Single-file tickets are connection-scoped until upload_data claims them.
+        self.pending_uploads: Dict[str, Dict[str, UploadSession]] = {}
         
     async def handle_connection(self, websocket: WebSocketServerProtocol, path: str):
         """处理WebSocket连接"""
@@ -309,57 +335,43 @@ class WebSocketHandler:
                                      f"不支持的文件类型，支持: {', '.join(config.server.allowed_extensions)}")
                 return
             
-            # 检查是否为分片上传模式，并与 create_task 共用相同 engine 判定。
-            upload_mode = data.get("upload_mode", "single")
             engine_error = self._upload_engine_error(request)
-
-            # 显式 engine 不匹配必须在单文件 upload_request 阶段拒绝，不发票据。
             if engine_error:
                 await self._send_error(websocket, "upload_error", engine_error)
                 return
 
-            if upload_mode == "chunked":
-                # 处理分片上传请求
+            chunked = data.get("upload_mode") == "chunked"
+            total_chunks = data.get("total_chunks")
+            if chunked and (type(total_chunks) is not int or total_chunks <= 0):
+                await self._send_error(websocket, "missing_total_chunks", "缺少或无效的total_chunks参数")
+                return
+
+            upload = UploadSession(
+                task_id=str(uuid.uuid4()),
+                request=request,
+                engine=(request.engine or "").strip() or config.transcription.default_engine,
+                options=TranscribeOptions(
+                    language=request.language,
+                    diarize=request.diarize,
+                    terms=list(request.terms),
+                    word_align=resolve_word_align(request.word_align, config.qwen3.word_align_enabled),
+                ),
+            )
+            cached_result = await self._lookup_upload_cache(upload)
+            if cached_result is not None:
+                await self._send_cached_completion(websocket, cached_result, upload)
+                return
+
+            if chunked:
                 await self._handle_chunked_upload_request(
-                    websocket, connection_id, data, request=request
+                    websocket, connection_id, upload, total_chunks,
+                    data.get("chunk_size", 1024 * 1024),
                 )
                 return
-            
-            # 缓存命中只对通过 create_task 引擎校验的请求有效；无效请求仍由 create_task 拒绝。
-            engine = (request.engine or "").strip() or config.transcription.default_engine
-            from src.models.schemas import TranscribeOptions, resolve_word_align
-            options = TranscribeOptions(
-                language=request.language,
-                diarize=request.diarize,
-                terms=list(request.terms),
-                word_align=resolve_word_align(request.word_align, config.qwen3.word_align_enabled),
-            )
 
-            # cache key 含 engine; word_align / diarize 折维收拢在 cache_params (D4)
-            from src.core.database import cache_allowed_for
-            if not request.force_refresh and cache_allowed_for(options):
-                from src.core.database import db_manager, cache_params
-                _ce = cache_params(engine, options, output_format)
-                cached_result = await db_manager.get_cached_result(
-                    request.file_hash, engine=_ce, options=options,
-                )
-                if cached_result:
-                    await self._send_cached_completion(
-                        websocket, cached_result, task_id=str(uuid.uuid4()), request=request,
-                        engine=engine, options=options,
-                    )
-                    return
-
-            # 未命中缓存只保存连接级票据；收到 upload_data 后再原子认领并创建真实任务。
-            task_id = str(uuid.uuid4())
-            self.pending_uploads.setdefault(connection_id, {})[task_id] = {
-                "task_id": task_id,
-                "request": request,
-            }
-
-            # 发送响应
+            self.pending_uploads.setdefault(connection_id, {})[upload.task_id] = upload
             await self._send_message(websocket, "upload_ready", {
-                "task_id": task_id,
+                "task_id": upload.task_id,
                 "message": "准备接收文件数据"
             })
             
@@ -379,14 +391,26 @@ class WebSocketHandler:
             logger.error(f"处理上传请求失败: {e}")
             await self._send_error(websocket, "upload_error", str(e))
 
-    async def _send_cached_completion(self, websocket, cached_result, *, task_id, request, engine, options):
+    async def _lookup_upload_cache(self, upload: UploadSession):
+        """Look up reusable results at admission and after chunk assembly."""
+        from src.core.database import cache_allowed_for, cache_params, db_manager
+
+        request, options = upload.request, upload.options
+        if request.force_refresh or not cache_allowed_for(options):
+            return None
+        return await db_manager.get_cached_result(
+            request.file_hash, engine=cache_params(upload.engine, options, request.output_format),
+            options=options,
+        )
+
+    async def _send_cached_completion(self, websocket, cached_result, upload: UploadSession):
         """Render both early cache-hit responses without admitting a transcription task."""
         from src.core.database import db_manager
         from src.core.result_projection import completion_payload, render_result
 
         result, srt = render_result(
-            cached_result, task_id=task_id, file_name=request.file_name, engine=engine,
-            options=options, output_format=request.output_format,
+            cached_result, task_id=upload.task_id, file_name=upload.request.file_name, engine=upload.engine,
+            options=upload.options, output_format=upload.request.output_format,
             merge_gap_sec=config.transcription.segment_merge_gap_sec,
             merge_max_span_sec=config.transcription.segment_merge_max_span_sec,
             default_word_align_language=config.qwen3.word_align_language,
@@ -394,7 +418,7 @@ class WebSocketHandler:
         if result.metadata["projected"]:
             db_manager.projected_serves += 1
         await self._send_message(websocket, "task_complete", {
-            "task_id": task_id, "result": completion_payload(result, srt),
+            "task_id": upload.task_id, "result": completion_payload(result, srt),
         })
 
     def _upload_engine_error(self, request: FileUploadRequest) -> Optional[str]:
@@ -429,15 +453,15 @@ class WebSocketHandler:
                 return
 
             # 单文件票据只允许一个 upload_data 认领者；pop 在首个 await 前完成，保证并发重发不重入。
-            ticket = self.pending_uploads.get(connection_id, {}).pop(task_id, None)
-            if ticket is None:
+            upload = self.pending_uploads.get(connection_id, {}).pop(task_id, None)
+            if upload is None:
                 await self._send_error(websocket, "task_not_found", "任务不存在")
                 return
             if not self.pending_uploads.get(connection_id):
                 self.pending_uploads.pop(connection_id, None)
 
             # 所有输入校验和落盘必须先完成，失败时 TaskManager.tasks 仍无该 task_id。
-            request = ticket["request"]
+            request = upload.request
             file_data_base64 = data.get("file_data")
             if not file_data_base64:
                 await self._send_error(websocket, "missing_file_data", "缺少文件数据")
@@ -457,51 +481,69 @@ class WebSocketHandler:
             from src.utils.file_utils import save_uploaded_file
             file_path, _ = await save_uploaded_file(file_data, request.file_name)
 
-            # 校验和落盘完成后才创建真实任务。
-            task = await task_manager.create_task(request, task_id=task_id)
-            self.task_connections.setdefault(task_id, set()).add(connection_id)
-
-            # 提交任务到队列，获取排队信息
-            from src.core.task_manager import QueueFullError
-            try:
-                queue_info = await task_manager.submit_task(task_id, file_path)
-            except QueueFullError as qe:
-                # 准入控制拒绝：task_manager 已从 tasks 回滚，统一按同 hash live 任务保护文件。
-                await task_manager._maybe_delete_task_file(task, reason="队列已满拒绝上传，")
-                logger.warning(f"单文件任务入队被拒(queue_full): {task_id}, retry_after={qe.retry_after}s")
-                await self._send_message(websocket, "queue_full", {
-                    "task_id": task_id,
-                    "retry_after": qe.retry_after,
-                    "queue_size": qe.queue_size,
-                    "max_queue_size": qe.max_queue_size,
-                    "error": "queue_full",
-                    "message": str(qe),
-                })
-                return
-
-            # 发送响应，包含排队信息
-            response_data = {
-                "task_id": task_id,
-                "message": "文件上传成功，开始处理"
-            }
-
-            # 如果启用了排队状态通知且任务在排队
-            if config.transcription.queue_status_enabled and queue_info:
-                if queue_info.get("queued", False):
-                    response_data.update({
-                        "queue_position": queue_info["position"],
-                        "estimated_wait_seconds": queue_info["estimated_wait"],
-                        "message": f"文件上传成功，排队位置: {queue_info['position']}"
-                    })
-                    # 发送排队状态
-                    await self._send_message(websocket, "task_queued", response_data)
-                    return
-
-            await self._send_message(websocket, "upload_complete", response_data)
-
+            await self._submit_upload(websocket, upload, file_path, connection_id=connection_id)
         except Exception as e:
             logger.error(f"处理文件数据失败: {e}")
             await self._send_error(websocket, "upload_data_error", str(e))
+
+    async def _submit_upload(
+        self, websocket, upload: UploadSession, file_path: str, *,
+        connection_id: str | None = None, chunk: ChunkState | None = None,
+    ):
+        """Admit a published file and settle its ownership before sending any reply."""
+        from src.core.task_manager import QueueFullError, task_manager
+
+        task_id = upload.task_id
+        queue_error = None
+        try:
+            task = await task_manager.create_task(upload.request, task_id=task_id)
+            if connection_id is not None:
+                self.task_connections.setdefault(task_id, set()).add(connection_id)
+            try:
+                queue_info = await task_manager.submit_task(task_id, file_path)
+            except QueueFullError as error:
+                queue_error = error
+        except Exception:
+            if chunk is not None:
+                await self._cleanup_upload_session(task_id)
+            raise
+
+        if queue_error is not None:
+            if chunk is not None:
+                # Release the claim before replying; a new connection may retry during the send.
+                chunk["state"] = "ready"
+                chunk["last_activity_at"] = time.time()
+            else:
+                await task_manager._maybe_delete_task_file(task, reason="队列已满拒绝上传，")
+            logger.warning(f"任务入队被拒(queue_full): {task_id}, retry_after={queue_error.retry_after}s")
+            await self._send_message(websocket, "queue_full", {
+                "task_id": task_id,
+                "retry_after": queue_error.retry_after,
+                "queue_size": queue_error.queue_size,
+                "max_queue_size": queue_error.max_queue_size,
+                "error": "queue_full",
+                "message": str(queue_error),
+            })
+            return
+
+        label = "分片文件" if chunk is not None else "文件"
+        if chunk is not None:
+            chunk["state"] = "submitted"
+            await self._cleanup_upload_session(task_id, delete_finalized=False)
+            if task.completed_at is not None:
+                await task_manager._maybe_delete_task_file(task)
+
+        if config.transcription.queue_status_enabled and queue_info and queue_info.get("queued", False):
+            await self._send_message(websocket, "task_queued", {
+                "task_id": task_id,
+                "queue_position": queue_info["position"],
+                "estimated_wait_seconds": queue_info["estimated_wait"],
+                "message": f"{label}上传成功，排队位置: {queue_info['position']}",
+            })
+        else:
+            await self._send_message(websocket, "upload_complete", {
+                "task_id": task_id, "message": f"{label}上传成功，开始处理",
+            })
     
     async def _send_task_status(self, websocket: WebSocketServerProtocol, task_id: str):
         """发送任务状态"""
@@ -752,16 +794,11 @@ class WebSocketHandler:
         self,
         websocket: WebSocketServerProtocol,
         connection_id: str,
-        data: dict,
-        request: FileUploadRequest,
+        upload: UploadSession,
+        total_chunks: int,
+        chunk_size: int,
     ):
-        """处理分片上传请求"""
-        # 先校验必填字段，禁止缺参请求创建 delete=False 临时文件。
-        total_chunks = data.get("total_chunks")
-        if not isinstance(total_chunks, int) or isinstance(total_chunks, bool) or total_chunks <= 0:
-            await self._send_error(websocket, "missing_total_chunks", "缺少或无效的total_chunks参数")
-            return
-
+        """Allocate chunk storage only after shared admission and a cache miss."""
         try:
             # 先清遗弃 session（机会式 sweep），再做硬数量上限准入控制，
             # 防恶意/坏客户端把 temp 文件堆满磁盘（codex: 保留 session 的磁盘压力面）
@@ -773,65 +810,28 @@ class WebSocketHandler:
                 )
                 return
 
-            # 生成任务ID
-            task_id = str(uuid.uuid4())
+            task_id = upload.task_id
+            with tempfile.NamedTemporaryFile(delete=False) as temp_file:
+                self.upload_sessions[task_id] = {
+                    "upload": upload,
+                    "chunk_size": chunk_size,
+                    "total_chunks": total_chunks,
+                    "received_chunks": 0,
+                    "temp_file_path": temp_file.name,
+                    "chunks_received": set(),
+                    "state": "uploading",
+                    "last_activity_at": time.time(),
+                    "finalized_file_path": None,
+                }
+            self.task_connections.setdefault(task_id, set()).add(connection_id)
 
-            # 创建临时文件存储分片
-            temp_file = tempfile.NamedTemporaryFile(delete=False)
-            
-            # 创建上传会话
-            created_at = time.time()
-            session = {
-                "task_id": task_id,
-                "file_name": request.file_name,
-                "file_size": request.file_size,
-                "file_hash": request.file_hash,
-                "chunk_size": data.get("chunk_size", 1024 * 1024),  # 默认1MB
-                "total_chunks": total_chunks,
-                "received_chunks": 0,
-                "temp_file_path": temp_file.name,
-                "temp_file": temp_file,
-                "chunks_received": set(),  # 记录已收到的分片索引
-                "output_format": request.output_format,
-                "force_refresh": request.force_refresh,
-                "connection_id": connection_id,
-                # PR1: 记录引擎选择（strip 空白，空串视为 None），最终化时回填到 FileUploadRequest
-                "engine": (request.engine or "").strip() or None,
-                # 词级时间戳: 记录 per-request 语言，最终化时回填
-                "language": request.language,
-                # diarize 开关: 记录 per-request 值，最终化时回填（缺省 True 向后兼容）
-                "diarize": request.diarize,
-                # word_align 开关: 记录 per-request 原始值（None=未指定），最终化时回填。
-                # codex #2: 早返回缓存路径 (_finalize 内 create_task 之前) 须用此值解析 effective。
-                "word_align": request.word_align,
-                "terms": list(request.terms),
-                "request": request,
-                # 高负载止血: session 状态机 + TTL 时间戳
-                # state: uploading → finalizing → submitted; queue_full releases the claim to ready.
-                "state": "uploading",
-                "created_at": created_at,
-                "last_activity_at": created_at,
-                # finalize 落地的最终文件路径（queue_full 重试时复用，避免重复落盘）
-                "finalized_file_path": None,
-            }
-            
-            self.upload_sessions[task_id] = session
-            temp_file.close()
-            
-            # 关联任务和连接
-            if task_id not in self.task_connections:
-                self.task_connections[task_id] = set()
-            self.task_connections[task_id].add(connection_id)
-            
-            logger.info(f"创建分片上传会话: {task_id}, 文件: {session['file_name']}, "
-                       f"总大小: {session['file_size']/1024/1024:.2f}MB, "
-                       f"分片数: {session['total_chunks']}")
-            
+            logger.info(f"创建分片上传会话: {task_id}, 文件: {upload.request.file_name}, "
+                        f"总大小: {upload.request.file_size/1024/1024:.2f}MB, 分片数: {total_chunks}")
             await self._send_message(websocket, "upload_ready", {
                 "task_id": task_id,
                 "message": "准备接收分片数据",
-                "chunk_size": session["chunk_size"],
-                "total_chunks": session["total_chunks"]
+                "chunk_size": chunk_size,
+                "total_chunks": total_chunks,
             })
             
         except Exception as e:
@@ -853,8 +853,7 @@ class WebSocketHandler:
                 return
             
             session = self.upload_sessions[task_id]
-            # 续传可能来自新连接；保留旧连接并绑定当前连接，确保收尾/异步推送可达。
-            session["connection_id"] = connection_id
+            # A resumed upload may need progress delivered on more than one connection.
             self.task_connections.setdefault(task_id, set()).add(connection_id)
             if type(chunk_index) is not int or not 0 <= chunk_index < session["total_chunks"]:
                 await self._send_error(websocket, "upload_error", "分片索引超出范围或类型无效")
@@ -940,8 +939,8 @@ class WebSocketHandler:
         session["state"] = "finalizing"
         session["last_activity_at"] = time.time()
         owns_session = True
+        upload = session["upload"]
         try:
-
             logger.info(f"完成分片上传: {task_id}, 验证文件完整性...")
 
             # 将流式 MD5 移出事件循环，避免大文件校验阻塞所有 WebSocket 连接。
@@ -949,42 +948,19 @@ class WebSocketHandler:
             file_hash = await loop.run_in_executor(
                 None, self._calculate_file_hash, session["temp_file_path"]
             )
-            if file_hash != session["file_hash"]:
-                await self._cleanup_upload_session(task_id, delete_finalized=True)
+            if file_hash != upload.request.file_hash:
+                await self._cleanup_upload_session(task_id)
+                owns_session = False
                 await self._send_error(websocket, "file_hash_mismatch", "文件完整性校验失败")
                 return
-            
-            request = session.get("request")
-            if request is None:
-                # Old in-memory sessions may not have the parsed upload request.
-                request = FileUploadRequest(
-                    file_name=session["file_name"], file_size=session["file_size"],
-                    file_hash=session["file_hash"], force_refresh=session["force_refresh"],
-                    output_format=session["output_format"], engine=session.get("engine"),
-                    language=session.get("language"), diarize=session.get("diarize", True),
-                    word_align=session.get("word_align"), terms=session.get("terms", []),
-                )
-            if not request.force_refresh:
-                from src.core.database import cache_allowed_for, cache_params, db_manager
-                from src.models.schemas import TranscribeOptions, resolve_word_align
 
-                engine = (request.engine or "").strip() or config.transcription.default_engine
-                options = TranscribeOptions(
-                    language=request.language, diarize=request.diarize, terms=list(request.terms),
-                    word_align=resolve_word_align(request.word_align, config.qwen3.word_align_enabled),
-                )
-                if cache_allowed_for(options):
-                    cached = await db_manager.get_cached_result(
-                        request.file_hash, engine=cache_params(engine, options, request.output_format),
-                        options=options,
-                    )
-                    if cached is not None:
-                        await self._cleanup_upload_session(task_id)
-                        owns_session = False
-                        await self._send_cached_completion(
-                            websocket, cached, task_id=task_id, request=request, engine=engine, options=options,
-                        )
-                        return
+            # A different task may have populated the cache while these chunks were in flight.
+            cached = await self._lookup_upload_cache(upload)
+            if cached is not None:
+                await self._cleanup_upload_session(task_id)
+                owns_session = False
+                await self._send_cached_completion(websocket, cached, upload)
+                return
             
             # 流式复制到内容寻址位置，避免将整个上传文件读入内存。
             file_path = session.get("finalized_file_path")
@@ -994,7 +970,7 @@ class WebSocketHandler:
                 os.makedirs(config.server.upload_dir, exist_ok=True)
                 file_path = os.path.join(
                     config.server.upload_dir,
-                    f"{file_hash}{get_file_extension(session['file_name'])}",
+                    f"{file_hash}{get_file_extension(upload.request.file_name)}",
                 )
                 session["finalized_file_path"] = file_path
                 await loop.run_in_executor(
@@ -1004,59 +980,12 @@ class WebSocketHandler:
                     file_path,
                 )
 
-            from src.core.task_manager import task_manager, QueueFullError
-            task = await task_manager.create_task(request, task_id=task_id)
-            try:
-                queue_info = await task_manager.submit_task(task_id, file_path)
-            except QueueFullError as qe:
-                # 准入控制拒绝：保留 session + 已落地文件，客户端据 retry_after 退避后
-                # 发 finalize_upload 重试（不重传大文件）。self.tasks 回滚已在 task_manager 完成。
-                session["state"] = "ready"
-                session["last_activity_at"] = time.time()
-                owns_session = False
-                logger.warning(f"分片任务入队被拒(queue_full): {task_id}, retry_after={qe.retry_after}s")
-                await self._send_message(websocket, "queue_full", {
-                    "task_id": task_id,
-                    "retry_after": qe.retry_after,
-                    "queue_size": qe.queue_size,
-                    "max_queue_size": qe.max_queue_size,
-                    # 兼容: 老客户端能识别的 error 形态 + 结构化字段（codex: 新消息类型别被旧客户端忽略）
-                    "error": "queue_full",
-                    "message": str(qe),
-                })
-                return
-
-            # 提交成功：标记 submitted，清理 session（temp 删，finalized 文件交给 task 接管不删）
-            session["state"] = "submitted"
             owns_session = False
-            await self._cleanup_upload_session(task_id, delete_finalized=False)
-            if task.completed_at is not None:
-                await task_manager._maybe_delete_task_file(task)
-
-            # 发送上传完成消息
-            response_data = {
-                "task_id": task_id,
-                "message": "分片文件上传成功，开始处理"
-            }
-
-            # 如果启用了排队状态通知且任务在排队
-            if config.transcription.queue_status_enabled and queue_info:
-                if queue_info.get("queued", False):
-                    response_data.update({
-                        "queue_position": queue_info["position"],
-                        "estimated_wait_seconds": queue_info["estimated_wait"],
-                        "message": f"分片文件上传成功，排队位置: {queue_info['position']}"
-                    })
-                    await self._send_message(websocket, "task_queued", response_data)
-                    return
-
-            await self._send_message(websocket, "upload_complete", response_data)
-
-            logger.info(f"分片上传完成: {task_id}, 文件: {session['file_name']}")
+            await self._submit_upload(websocket, upload, file_path, chunk=session)
 
         except Exception as e:
             logger.error(f"完成分片上传失败: {e}")
-            # A failed reply must not reclaim a session handed to another connection or task.
+            # After handoff, only the submitter owns cleanup, not its reply sender.
             if owns_session:
                 await self._cleanup_upload_session(task_id)
             await self._send_error(websocket, "finalize_error", str(e))
@@ -1075,7 +1004,6 @@ class WebSocketHandler:
             )
             if connection_id is not None:
                 self.task_connections.setdefault(task_id, set()).add(connection_id)
-                self.upload_sessions[task_id]["connection_id"] = connection_id
             await self._finalize_chunked_upload(websocket, task_id)
             return
         from src.core.task_manager import task_manager
@@ -1099,10 +1027,9 @@ class WebSocketHandler:
         now = time.time()
         for task_id in list(self.upload_sessions.keys()):
             sess = self.upload_sessions[task_id]
-            if sess.get("state") == "finalizing":
+            if sess["state"] == "finalizing":
                 continue
-            last_activity_at = sess.get("last_activity_at", sess.get("created_at", now))
-            if now - last_activity_at > ttl:
+            if now - sess["last_activity_at"] > ttl:
                 del self.upload_sessions[task_id]
                 self._remove_session_files(sess)
                 logger.info(f"清理遗弃上传会话(TTL): {task_id}")
@@ -1116,7 +1043,7 @@ class WebSocketHandler:
                 hash_md5.update(chunk)
         return hash_md5.hexdigest()
     
-    def _remove_session_files(self, session: dict, delete_finalized: bool = True):
+    def _remove_session_files(self, session: ChunkState, delete_finalized: bool = True):
         """Release session files, preserving paths shared with another owner."""
         from src.core.task_manager import task_manager
 

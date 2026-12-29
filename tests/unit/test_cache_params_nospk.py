@@ -18,7 +18,7 @@ from src.core.database import (
     cache_params_for,
     compute_cache_engine,
 )
-from src.models.schemas import TranscribeOptions, TranscriptionTask
+from src.models.schemas import FileUploadRequest, TranscribeOptions, TranscriptionTask
 
 
 # ==================== compute_cache_engine 4 形态矩阵 ====================
@@ -194,18 +194,18 @@ class TestCallSitesUseCacheParams:
     @pytest.mark.asyncio
     async def test_chunked_finalize_lookup_uses_nospk_tag(self, wa_off, tmp_path):
         """分片 finalize 的缓存查询走收拢入口, tag 折 +nospk"""
-        from src.api.websocket_handler import WebSocketHandler
+        from src.api.websocket_handler import UploadSession, WebSocketHandler
 
         handler = WebSocketHandler()
         temp_file = tmp_path / "chunks.bin"
         temp_file.write_bytes(b"\x00" * 8)
+        request = FileUploadRequest(file_name="x.wav", file_size=8, file_hash="match", diarize=False)
         session = {
-            "task_id": "t-fin2", "file_name": "x.wav", "file_size": 8,
-            "file_hash": "match", "chunk_size": 8, "total_chunks": 1,
+            "upload": UploadSession("t-fin2", request, "qwen3", TranscribeOptions(diarize=False)),
+            "chunk_size": 8, "total_chunks": 1,
             "received_chunks": 1, "temp_file_path": str(temp_file),
-            "chunks_received": {0}, "output_format": "json",
-            "force_refresh": False, "connection_id": "conn-1", "state": "uploading",
-            "engine": "qwen3", "language": None, "diarize": False,
+            "chunks_received": {0}, "state": "uploading",
+            "finalized_file_path": str(temp_file),
         }
         handler.upload_sessions["t-fin2"] = session
         ws = MagicMock()
