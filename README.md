@@ -49,7 +49,7 @@ WebSocket Handler ──▶ Task Manager ──▶ ASR Engine (dispatch)
 ```
 
 - **引擎准入**：实例引擎由 `transcription.default_engine` 锁定；`upload_request.engine` 省略时使用该默认值，显式指定其他引擎会在单文件/分片上传的数据传输前以 `upload_error` 拒绝。请求字段不是引擎路由；完整规则见[客户端交互指南](docs/使用/客户端交互指南.md)「引擎选择与缓存行为」。
-- **引擎实现**：FunASR（`funasr_transcriber.py`，Paraformer-zh + cam++，支持热池与批化加速补丁）/ Qwen3（`qwen3_pool_transcriber.py`，支持 `gguf` / `mlx` / `vllm` 三种 ASR 后端 + `sherpa` / `ort_cpu` / `ort_cuda` 说话人区分，runtime-aware 池）。
+- **引擎实现**：FunASR（`funasr_transcriber.py`，Paraformer-zh + cam++，支持热池与批化加速补丁）/ Qwen3（`qwen3_pool_transcriber.py`，支持 `gguf` / `mlx` / `vllm` 三种 ASR 后端；各平台共用 ONNX Runtime 说话人区分）。有旧 `sherpa` 配置的实例请参阅[部署迁移说明](docs/部署.md#qwen3-说话人分离迁移)。
 - 架构、配置体系、池 dispatch、后处理 pipeline 等权威细节见 [CLAUDE.md](CLAUDE.md)。
 
 ## 快速开始

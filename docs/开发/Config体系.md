@@ -33,19 +33,9 @@ pool 全 profile 默认 1（2026-06-10 拍板）：3060 12GB 实测 pool=2 + wor
 
 用法: `FUNASR_PROFILE=cuda_dev venv/bin/python run_server.py`. 未知 profile name → warn + ignore, 不挂. 加新 profile 改 `src/core/config_profiles.py` 的 `PROFILES` dict.
 
-## "auto" sentinel 字段 (Pydantic model_validator 解析)
+## Qwen3 自动选择
 
-`Qwen3Config.num_threads` / `provider` 默认 `"auto"`, 在 model load 时一次性解析:
-
-```python
-num_threads="auto" → detect_runtime().recommend_num_threads()
-  · MacRuntime  → 4 (PoC: t=4 比 t=8 wall -11.5%)
-  · CudaRuntime → 2/4 按 vCPU (≤4=2, ≥5=4)
-
-provider="auto" → "cpu"  # sherpa embedding extractor 跨 runtime 都 cpu
-```
-
-字段类型 `int | str`, 解析后保证 int, 下游 5 个消费点 (transcriber:58/237/399/575, inproc_pool:117) 永远拿到具体 int. 显式 int / 显式 provider 字符串不被覆盖.
+`num_threads` 的自动值由 `src/core/config.py:Qwen3Config` 在加载时向 runtime 解析，以避免 ASR 与分离并行时争抢 CPU。说话人分离的 `diarize_backend` 自动值保留到运行时，由 `src/core/runtime.py` 决定 ORT 配方；迁移入口见[部署文档](../部署.md#qwen3-说话人分离迁移)。旧 `provider` 字段只为兼容配置保留，不选择分离设备。
 
 ## vendor 字段进 Pydantic
 

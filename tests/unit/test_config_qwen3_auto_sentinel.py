@@ -127,37 +127,37 @@ class TestProviderAuto:
 
 
 class TestDownstreamRegression:
-    """D5: 顺手修 hardcode num_threads=4 + Qwen3DiarizeTranscriber 默认 8"""
+    """Protect the shared embedding session and the transcriber thread default."""
 
-    def test_build_embedding_extractor_reads_cfg_num_threads(self, monkeypatch):
-        """qwen3_transcriber.py:58 不再硬编码 num_threads=4, 应从 cfg_like 读"""
-        import sherpa_onnx
+    @pytest.mark.parametrize("backend,num_threads", [("ort_cpu", 1), ("ort_cpu", 7), ("ort_cuda", 7)])
+    def test_cluster_merge_reuses_diarization_titanet_session(self, monkeypatch, backend, num_threads):
+        from unittest.mock import Mock
+
+        import numpy as np
+        import onnxruntime as ort
+
+        from src.core.qwen3 import diarize_ort
         from src.core.qwen3_transcriber import build_embedding_extractor_fn
 
-        captured = {}
+        _mock_runtime(monkeypatch, runtime_module.CpuRuntime(diarize_backend=backend))
+        cfg = Qwen3Config(embedding_model="embedding.onnx", num_threads=num_threads)
+        monkeypatch.setattr(diarize_ort, "_TITANET_SESSION_CACHE", {})
+        monkeypatch.setattr(diarize_ort, "_PYANNOTE_SESSION_CACHE", {})
+        construct = Mock(side_effect=lambda *a, **k: object())
+        monkeypatch.setattr(ort, "InferenceSession", construct)
+        monkeypatch.setattr(diarize_ort, "run_segmentation_chunks", lambda *a, **k: ([], []))
 
-        class _FakeCfg:
-            embedding_model = "/tmp/fake_emb.onnx"
-            provider = "cpu"
-            num_threads = 7  # 任意非 4 值, 验证 cfg 被读到
-
-        # mock sherpa_onnx 避免真实加载
-        class _FakeExtractorConfig:
-            def __init__(self, model, num_threads, provider, debug):
-                captured["num_threads"] = num_threads
-
-            def validate(self):
-                return True
-
-        class _FakeExtractor:
-            def __init__(self, _cfg):
-                pass
-
-        monkeypatch.setattr(sherpa_onnx, "SpeakerEmbeddingExtractorConfig", _FakeExtractorConfig)
-        monkeypatch.setattr(sherpa_onnx, "SpeakerEmbeddingExtractor", _FakeExtractor)
-
-        build_embedding_extractor_fn(_FakeCfg())
-        assert captured["num_threads"] == 7
+        extractor = build_embedding_extractor_fn(cfg)
+        kwargs = {"num_threads": cfg.num_threads} if backend == "ort_cpu" else {}
+        runner = getattr(diarize_ort, f"run_diarization_{backend}")
+        audio = np.zeros(16000, dtype=np.float32)
+        assert runner("audio.wav", "seg.onnx", cfg.embedding_model, audio=audio, **kwargs) == []
+        assert extractor._qwen3_ort_extractor
+        assert [c.args[0] for c in construct.call_args_list] == [cfg.embedding_model, "seg.onnx"]
+        if backend == "ort_cpu":
+            embedding_opts = construct.call_args_list[0].kwargs["sess_options"]
+            assert embedding_opts.intra_op_num_threads == 1
+            assert construct.call_args_list[1].kwargs["sess_options"].intra_op_num_threads == num_threads
 
     def test_qwen3_diarize_transcriber_default_num_threads_matches_config(self):
         """Qwen3DiarizeTranscriber.__init__ 默认 num_threads 跟 Qwen3Config 默认值一致 (4)

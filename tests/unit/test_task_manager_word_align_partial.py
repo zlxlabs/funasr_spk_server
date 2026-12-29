@@ -4,6 +4,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from src.core.database import cache_params
+from src.models.schemas import TranscribeOptions
+
 
 @pytest.mark.asyncio
 async def test_partial_word_align_metadata_and_cache_are_demoted(tmp_path):
@@ -54,7 +57,7 @@ async def test_partial_word_align_metadata_and_cache_are_demoted(tmp_path):
     assert task.result.metadata["word_align_partial"] is True
     assert task.result.metadata["word_align_failed_windows"] == 1
     assert task.result.metadata["word_align"] is False
-    assert mock_db.save_result.await_args.kwargs["engine"] == "qwen3"
+    assert mock_db.save_result.await_args.kwargs["engine"] == cache_params("qwen3", TranscribeOptions())
 
 
 @pytest.mark.asyncio
@@ -91,13 +94,14 @@ async def test_partial_words_are_not_persisted_in_no_wa_cache(tmp_path, word_spl
 
     with sqlite3.connect(db.db_path) as conn:
         rows = conn.execute("SELECT engine, result FROM transcription_cache").fetchall()
-    cached = await db.get_cached_result(task.file_hash, engine="qwen3")
+    expected = cache_params("qwen3", TranscribeOptions())
+    cached = await db.get_cached_result(task.file_hash, engine=expected)
     if word_split:
         assert rows == []
         assert cached is None
     else:
         assert len(rows) == 1
-        assert rows[0][0] == "qwen3"
+        assert rows[0][0] == expected
         assert all(segment.get("words") is None for segment in json.loads(rows[0][1])["segments"])
         assert cached is not None
         assert all(segment.words is None for segment in cached.segments)

@@ -30,7 +30,6 @@ from src.core.qwen3.audio_io import decode_audio_16k
 from src.core.qwen3.cluster_merge import apply_cluster_centroid_merge
 from src.core.qwen3.diarize import (
     _load_audio_mono_16k,
-    run_diarization,
     run_diarization_dispatched,
 )
 from src.core.qwen3.mlx_config import MlxThreadExecutor
@@ -62,79 +61,19 @@ from src.utils.file_utils import calculate_file_hash
 from src.utils.silence_detect import ffmpeg_speech_regions
 
 
-# TitaNet ONNX 图 Where mask 维硬编码 12288 帧 (hop 10ms), >=123s 单段直接
-# RuntimeError (docs/开发/2026-06-10-cluster_merge-extractor-122s崩溃-*.md); 120s 留余量.
-MAX_EXTRACTOR_SEGMENT_SEC = 120.0
-
-
-def _cap_extractor_fn(raw_fn, max_segment_sec: float = MAX_EXTRACTOR_SEGMENT_SEC):
-    """把 raw extractor 包成段长受限版: 超限段切等宽窗逐窗 embedding 平均再 L2 归一化
-    (窗级 None 跳过, 全 None 返回 None). raw_fn: (audio_16k, start, end) -> ndarr|None.
-    """
-    import math
-
-    import numpy as np
-
-    def capped_fn(audio_16k, start, end):
-        sr = 16000
-        start = max(0.0, float(start))
-        end = min(len(audio_16k) / sr, float(end))
-        dur = end - start
-        if dur <= max_segment_sec:
-            return raw_fn(audio_16k, start, end)
-        n = math.ceil(dur / max_segment_sec)
-        win = dur / n
-        embs = []
-        for i in range(n):
-            emb = raw_fn(audio_16k, start + i * win, start + (i + 1) * win)
-            if emb is not None:
-                embs.append(emb)
-        if not embs:
-            return None
-        c = np.mean(np.stack(embs), axis=0)
-        norm = float(np.linalg.norm(c))
-        return c / norm if norm > 0 else c
-
-    return capped_fn
-
-
 def build_embedding_extractor_fn(cfg_like):
-    """构造 sherpa SpeakerEmbeddingExtractor 包装成 callable (带 120s 段长上限,
-    >120s 自动切窗平均避开 TitaNet 122.88s 崩溃; extractor 惰性 build, closure 复用).
-
-    cfg_like: 鸭子类型, 需要 embedding_model / provider 属性 (Qwen3Config 或 self).
-    """
-    import sherpa_onnx
-    import numpy as np
-
-    cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-        model=cfg_like.embedding_model,
-        # D5: 从 cfg 读 num_threads (Qwen3Config Pydantic validator 已解析 "auto" → int)
-        # 兜底 4 是 mac default (老 hardcode 值), 万一传入对象没 num_threads 属性时
-        num_threads=getattr(cfg_like, "num_threads", 4),
-        provider=getattr(cfg_like, "provider", "cpu"),
-        debug=False,
+    """Build a centroid extractor on the same cached TitaNet session as diarization."""
+    from src.core.qwen3.diarize_ort import (
+        build_ort_cpu_embedding_extractor_fn,
+        build_ort_cuda_embedding_extractor_fn,
     )
-    if not cfg.validate():
-        raise RuntimeError("embedding extractor config invalid")
-    extractor = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
+    from src.core.runtime import detect_runtime
 
-    def extractor_fn(audio_16k, start, end):
-        sr = 16000
-        a = int(max(0.0, start) * sr)
-        b = int(min(len(audio_16k) / sr, end) * sr)
-        if b - a < int(0.3 * sr):
-            return None
-        stream = extractor.create_stream()
-        stream.accept_waveform(sample_rate=sr, waveform=audio_16k[a:b])
-        stream.input_finished()
-        if not extractor.is_ready(stream):
-            return None
-        emb = np.asarray(extractor.compute(stream), dtype=np.float32)
-        norm = float(np.linalg.norm(emb))
-        return emb / norm if norm > 0 else emb
-
-    return _cap_extractor_fn(extractor_fn)
+    backend = detect_runtime().recommend_diarize_backend()
+    logger.info(f"Loading {backend} TitaNet embedding extractor(model={cfg_like.embedding_model})")
+    if backend == "ort_cuda":
+        return build_ort_cuda_embedding_extractor_fn(cfg_like.embedding_model)
+    return build_ort_cpu_embedding_extractor_fn(cfg_like.embedding_model)
 
 
 def apply_cluster_centroid_merge_to_turns(
@@ -165,8 +104,7 @@ def apply_cluster_centroid_merge_to_turns(
         raise ValueError("cluster_merge max_workers>1 仅允许 ORT extractor")
     if audio_16k is None:
         audio_16k, _sr = _load_audio_mono_16k(audio_path)
-    # turns 是 List[dict], speaker 字段是 int (sherpa 输出), apply_cluster_centroid_merge
-    # 内部用 str(speaker), 我们最后转回 int.
+    # Cluster merge uses strings internally; preserve the integer speaker IDs at the boundary.
     out, log = apply_cluster_centroid_merge(
         turns,
         extractor_fn,
@@ -307,7 +245,7 @@ def apply_short_segment_guard_to_segments(
 
 
 class Qwen3DiarizeTranscriber:
-    """Qwen3-ASR + sherpa Speaker Diarization 离线转录器
+    """Qwen3-ASR + ONNX Runtime Speaker Diarization 离线转录器
 
     参数注入式: 模型路径 / preset 由调用方传入(典型从 config 读), 类本身不绑 config.
     """
@@ -425,7 +363,7 @@ class Qwen3DiarizeTranscriber:
 
         # 引擎单例 — 第一次 transcribe 时构造, 后续复用
         self._asr_engine = None
-        # PR3 sherpa embedding extractor 单例 — 同 worker 多 task 复用, 省 ~5-10s/task
+        # Cache the extractor callable per worker; the ORT session is shared with diarization.
         self._embedding_extractor_fn = None
         # word_align MMS aligner 单例 — 同 worker 多 task 复用 MMS ONNX session
         self._word_aligner = None
@@ -435,38 +373,9 @@ class Qwen3DiarizeTranscriber:
     # ==================== 引擎管理 ====================
 
     def _ensure_embedding_extractor_fn(self):
-        """惰性构造 embedding extractor fn (per-worker singleton, 首次 3-5s 后续复用).
-
-        Card A3 / C1: 有效 diarize backend 为 ort_cpu / ort_cuda 时分别复用对应 ORT
-        TitaNet 缓存 session (免重复加载 CPU sherpa 模型); 其余保持 sherpa。
-        """
+        """Create the TitaNet extractor on first use and reuse it across tasks."""
         if self._embedding_extractor_fn is None:
-            from src.core.runtime import detect_runtime
-            from src.core.qwen3.diarize_ort import (
-                build_ort_cpu_embedding_extractor_fn,
-                build_ort_cuda_embedding_extractor_fn,
-            )
-
-            diarize_backend = detect_runtime().recommend_diarize_backend()
-            if diarize_backend == "ort_cpu":
-                logger.info(
-                    f"首次构造 ort_cpu TitaNet embedding extractor(model={self.embedding_model})"
-                )
-                self._embedding_extractor_fn = build_ort_cpu_embedding_extractor_fn(
-                    self.embedding_model
-                )
-            elif diarize_backend == "ort_cuda":
-                logger.info(
-                    f"首次构造 ort_cuda TitaNet embedding extractor(model={self.embedding_model})"
-                )
-                self._embedding_extractor_fn = build_ort_cuda_embedding_extractor_fn(
-                    self.embedding_model
-                )
-            else:
-                logger.info(
-                    f"首次构造 sherpa embedding extractor(embedding_model={self.embedding_model})"
-                )
-                self._embedding_extractor_fn = build_embedding_extractor_fn(self)
+            self._embedding_extractor_fn = build_embedding_extractor_fn(self)
         return self._embedding_extractor_fn
 
     def _ensure_word_aligner(self):
@@ -865,7 +774,7 @@ class Qwen3DiarizeTranscriber:
             await loop.run_in_executor(None, self._ensure_embedding_extractor_fn)
         except Exception as exc:
             logger.warning(
-                f"sherpa embedding extractor 预热失败, 留给首次 cluster_merge lazy 加载: {exc}"
+                f"ORT TitaNet embedding extractor 预热失败, 留给首次 cluster_merge lazy 加载: {exc}"
             )
 
     # ==================== 进度回调 ====================

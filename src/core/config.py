@@ -75,21 +75,10 @@ class Qwen3Config(Qwen3MlxConfigMixin):
     # Diarize preset (PoC 报告 preset=auto 普适最优)
     num_speakers: Optional[int] = None    # None = 自适应聚类
     cluster_threshold: float = 0.9
-    diarize_backend: str = "auto"
-    # A2 治理 (D1): num_threads / provider 默认 "auto" → Pydantic model_validator 在 load 时
-    # 一次性解析为具体 int / "cpu", 下游 (transcriber:58/237/399/575, inproc_pool:117) 永远拿到 int.
-    # auto 解析规则:
-    #   num_threads="auto" → detect_runtime().recommend_num_threads()
-    #     · MacRuntime  → 4 (PoC: t=4 比 t=8 wall -11.5%, 10 cores M1 Max + pool=2 最优)
-    #     · CudaRuntime → 2/4 按 vCPU 数 (≤4 vCPU=2, ≥5=4, 详见 runtime.py)
-    #     · CpuRuntime  → 同 cuda 按 vCPU
-    #   provider="auto" → "cpu" (sherpa SpeakerEmbeddingExtractor 在所有 runtime 都 cpu;
-    #                            cuda 上 sherpa diarize 已被 ort_cuda 替代, embedding 只在
-    #                            cluster_centroid_merge 用一次)
-    # 显式 int / 显式 provider 字符串不被覆盖.
-    # 详见 spikes/qwen3_mac_hw_accel/num_threads_tuning.md + docs/开发/config-治理-新session-prompt.md
+    diarize_backend: str | None = None
+    # Resolve thread count once so CPU diarization and the ASR encoder can share the budget.
     num_threads: int | str = "auto"
-    provider: str = "auto"
+    provider: str = "auto"  # Legacy setting retained for configuration compatibility.
 
     # Phase 2/3 escape hatch: 生产环境如果 ANE 出问题, 改 env 一键回退 CPU
     # auto: build_engine_config 按平台感知 (macOS → COREML_ANE_FE, 其他 → CPU)
@@ -115,7 +104,7 @@ class Qwen3Config(Qwen3MlxConfigMixin):
     short_segment_aba_max_mid_sec: float = 1.5
     short_segment_merge_same: bool = True
 
-    # PR3: cluster centroid merge (多人场景修复, 加载 audio + sherpa embedding extractor 算 centroid)
+    # PR3: cluster centroid merge uses the diarization TitaNet session.
     # 默认开启 (PoC eval_set 5 个样本 1/2/3+/4/6 speaker 全过, 见 docs/开发/PR4-*)
     cluster_merge_enabled: bool = True
     cluster_merge_min_main_share: float = 0.03
@@ -160,7 +149,7 @@ class Qwen3Config(Qwen3MlxConfigMixin):
     #     从 ~/ctc_forced_aligner/model.onnx 拷过来, 不走 deskpai 运行时下载).
     #   - word_align_provider: "auto" → runtime.recommend_word_align_provider()
     #     (Mac/Cpu → CPUExecutionProvider, Cuda → CUDAExecutionProvider). 显式 EP
-    #     字符串不被覆盖. 解析在 word_align wrapper 做 (不在 Pydantic, 区别于 sherpa provider).
+    #     字符串不被覆盖. 解析在 word_align wrapper 做.
     #   - word_align_batch_size: generate_emissions ONNX 推理 batch (CPU/默认).
     #   - word_align_cuda_batch_size: CUDA EP 专用 batch, 3060 12GB batch>=2 撞
     #     BFCArena OOM 锁死 1 (2026-06-16); CPU fallback 仍用 word_align_batch_size.
@@ -205,9 +194,9 @@ class Qwen3Config(Qwen3MlxConfigMixin):
 
     @field_validator("diarize_backend")
     @classmethod
-    def _canonical_diarize_backend(cls, value: str) -> str:
-        """Keep auto unresolved until the selected runtime recommends a backend."""
-        return value.strip().lower() or "auto"
+    def _canonical_diarize_backend(cls, value: str | None) -> str | None:
+        """Validate explicit choices and leave auto selection to the runtime."""
+        return normalize_diarize_backend(value)
 
     @model_validator(mode="after")
     def _resolve_auto_sentinels(self, info: ValidationInfo):
@@ -225,8 +214,6 @@ class Qwen3Config(Qwen3MlxConfigMixin):
             else:
                 self.num_threads = int(v)
         if isinstance(self.provider, str) and self.provider.strip().lower() == "auto":
-            # sherpa SpeakerEmbeddingExtractor 在 cuda runtime 也走 cpu
-            # (sherpa diarize 已被 ort_cuda 接管, embedding 只在 cluster_merge 用一次)
             self.provider = "cpu"
         return self
 
