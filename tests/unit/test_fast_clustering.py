@@ -220,3 +220,67 @@ def test_compute_titanet_embedding_zero_audio_returns_zero_safe():
     emb = compute_titanet_embedding(audio, sess)
     assert emb.shape == (192,)
     assert np.isfinite(emb).all()
+
+
+# ==================== 固定簇数: 压缩上限 / 重复 embedding / 最远点采样 ====================
+
+
+def test_fixed_num_clusters_above_max_exact_points_not_truncated():
+    """固定簇数超过 max_exact_points 时直接精确聚类, 不得把上限截断成 max_exact_points."""
+    from src.core.qwen3.diarize_clustering import fast_clustering
+
+    emb = np.eye(10, 16, dtype=np.float32)
+    labels = fast_clustering(emb, num_clusters=6, threshold=0.9, max_exact_points=4)
+
+    assert len(set(labels.tolist())) == 6
+    assert labels.dtype == np.int32
+
+
+def test_fixed_num_clusters_with_many_duplicate_embeddings_preserves_clusters():
+    """18 行重复 speaker A + 2 行 speaker B (与 A 距离 < 初始 eps): 仍须切出 2 簇."""
+    from src.core.qwen3.diarize_clustering import fast_clustering
+
+    a = np.zeros(8, dtype=np.float32)
+    a[0] = 1.0
+    theta = np.arccos(0.98)  # cos distance 0.02, 落在初始紧半径 eps=0.05 内
+    b = np.zeros(8, dtype=np.float32)
+    b[0] = np.cos(theta)
+    b[1] = np.sin(theta)
+    emb = np.vstack([np.tile(a, (18, 1)), np.tile(b, (2, 1))])
+
+    labels = fast_clustering(emb, num_clusters=2, threshold=0.9, max_exact_points=5)
+
+    assert len(set(labels.tolist())) == 2
+    assert len(set(labels[:18].tolist())) == 1
+    assert len(set(labels[18:].tolist())) == 1
+    assert labels[0] != labels[18]
+
+
+def test_fixed_num_clusters_farthest_point_never_selects_duplicate_indices():
+    """最远点采样遇到近重复输入时不得重复选中同一索引或把两说话人塌成一簇."""
+    from src.core.qwen3.diarize_clustering import _micro_cluster_compress, fast_clustering
+
+    dim = 16
+    points = []
+    # 两个正交说话人方向, 每个方向 10 个近重复变体 (角度 0.05 rad, 距离 > eps=0.001)
+    for speaker in range(2):
+        for j in range(1, 11):
+            vec = np.zeros(dim, dtype=np.float32)
+            vec[speaker] = 1.0
+            vec[2 + speaker] = j * 0.05
+            points.append(vec / np.linalg.norm(vec))
+    emb = np.asarray(points, dtype=np.float32)
+
+    centers, mapping, eps = _micro_cluster_compress(
+        emb, max_points=4, threshold=0.001, min_centers=2
+    )
+    assert len(centers) == 4
+    assert np.unique(centers, axis=0).shape[0] == 4
+    assert mapping.shape == (20,)
+    assert eps == 0.001
+
+    labels = fast_clustering(
+        emb, num_clusters=2, threshold=0.001, max_exact_points=4
+    )
+    assert len(set(labels.tolist())) == 2
+    assert labels[0] != labels[10]
