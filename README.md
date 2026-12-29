@@ -4,7 +4,7 @@
 
 > 项目代号 `funasr_spk_server` 源于初代单引擎（FunASR）实现，现已演进为多引擎架构——**代号保留，不代表仅支持 FunASR**。
 
-🍎 **支持 macOS Apple Silicon 与 Linux NVIDIA CUDA 双平台**：FunASR 生产路径定位为 Mac Studio / CPU；Linux CUDA 支持 **Qwen3** 的 `vllm` / `ort_cuda` 路径。
+🍎 **Mac Studio 是当前生产目标**；另提供 Linux NVIDIA CUDA、Windows NVIDIA CUDA 与 Windows/Linux CPU 安装入口。
 
 ## 功能特性
 
@@ -56,26 +56,24 @@ WebSocket Handler ──▶ Task Manager ──▶ ASR Engine (dispatch)
 
 ### 环境要求
 
-- Mac 生产：macOS 13+（Apple Silicon）；Linux CUDA：支持 CUDA runtime 与 Qwen3
-- Python 3.12 + FFmpeg（`brew install ffmpeg`）
+- Mac 生产：macOS 13+（Apple Silicon）；CUDA 路径要求兼容的 NVIDIA 驱动、CUDA 与 cuDNN
+- Python 3.12 + FFmpeg（确保 `ffmpeg` 和 `ffprobe` 在 `PATH`）
 - 8GB+ 内存（推荐 16GB）；首次运行自动下载模型（~2GB）
 
 ### 安装与运行
 
-```bash
-git clone <repository_url> && cd funasr_spk_server
-python3.12 -m venv venv && venv/bin/pip install -r requirements.txt
+克隆后在仓库根目录创建新虚拟环境：macOS/Linux 用 `python3.12 -m venv venv`，Windows PowerShell 用 `py -3.12 -m venv venv`。然后按平台执行一条安装命令：
 
-cp .env.example .env          # 按需改 webhook / 认证密钥 / 端口
-MODELSCOPE_CACHE=./models ./venv/bin/python -m src.cli --download-models  # 阶段 1：预取到服务默认 ./models
-# 若修改 FUNASR_MODEL_DIR，须将 MODELSCOPE_CACHE 同步设为同一目录。
-# Qwen3 部署改为：bash scripts/download_qwen3_models.sh
-./venv/bin/python run_server.py # 阶段 2：模型预取完成后再启动服务
-```
+| 平台 | 安装命令 |
+|---|---|
+| macOS Apple Silicon（Qwen3 MLX） | `venv/bin/python -m pip install -r requirements-mac.txt`（本地开发也可运行 `bash setup_mac.sh`） |
+| Linux NVIDIA CUDA（Qwen3 vLLM 侧车 + ORT CUDA） | `venv/bin/python -m pip install -r requirements-cuda.txt` |
+| Windows NVIDIA CUDA（Qwen3 GGUF + ORT CUDA） | `.\venv\Scripts\python.exe -m pip install -r requirements-cuda.txt` |
+| Windows/Linux CPU（FunASR） | `venv/bin/python -m pip install -r requirements-cpu.txt --extra-index-url https://download.pytorch.org/whl/cpu torch==2.8.0+cpu torchaudio==2.8.0+cpu`（Windows 将解释器替换为 `.\venv\Scripts\python.exe`） |
 
-- **冷部署分两阶段**：先执行模型预取命令（`MODELSCOPE_CACHE=./models ./venv/bin/python -m src.cli --download-models`；Qwen3 使用 `bash scripts/download_qwen3_models.sh`），确认落盘位置与服务 worker 的 `FUNASR_MODEL_DIR` 一致后再启动服务。不要让首次下载耗时计入 worker 300 秒就绪超时。
-- **切 Qwen3 引擎**（追准确度）：先 `bash scripts/download_qwen3_models.sh` 拉 ~2.1GB 模型，再 `FUNASR_DEFAULT_ENGINE=qwen3 ./venv/bin/python run_server.py`。
-- **生产部署**（PM2 守护 / prod-dev 隔离 / 更新流程）：见 [docs/部署.md](docs/部署.md)。
+`pip install -r requirements.txt` 保留为 CPU + 开发工具的兼容入口。CUDA 环境不要使用该入口；需要词级时间戳时按[部署指南](docs/部署.md#qwen3-词级时间戳-word_align-mms-300m-ctc-fa)单独安装对齐器。
+
+从 `.env.example` 复制 `.env`，按[部署指南](docs/部署.md#按平台安装)指定引擎和准备模型，再用同一虚拟环境的 Python 运行 `run_server.py`。不要在启动时等待首次模型下载。
 
 ### 接入客户端
 
@@ -91,8 +89,8 @@ MODELSCOPE_CACHE=./models ./venv/bin/python -m src.cli --download-models  # 阶�
 
 | 引擎 | 后端 / 推荐硬件 | 准确度 | 60min 实测速度（带说话人） | 并发模型 | 默认所在 profile |
 |------|------------------|--------|----------------------------|----------|------------------|
-| **`qwen3`**<br>(Qwen3-ASR-1.7B + pyannote/TitaNet) | **Apple Silicon (`mlx` + `ort_cpu`)** / **NVIDIA CUDA (`vllm` + `ort_cuda`)** / 兼容 `gguf` | **最高** | M1 Max **`86.5× RT`**（41.6s）；RTX 3060 12G **`48.7× RT`**（73.9s，核心并行 `77.2×`） | `qwen3_pool_size`（默认 1；单任务内部已批解码打满 GPU） | `cuda_prod` / `cuda_dev`（Mac 可通过 env 切 `mlx`） |
-| **`funasr`**<br>(Paraformer-zh + cam++) | **Mac Studio / CPU**（也支持 Apple Silicon MPS） | 高 | M1 Max **`85.1× RT`**（42.3s） | `max_concurrent_tasks` 多进程热池（`worker_max_tasks` 有界复用） | `mac_prod` / `mac_dev` + 裸 config 兜底 |
+| **`qwen3`**<br>(Qwen3-ASR-1.7B + pyannote/TitaNet) | **Apple Silicon (`mlx` + `ort_cpu`)** / **NVIDIA CUDA (`vllm` + `ort_cuda`)** / 兼容 `gguf` | **最高** | M1 Max **`86.5× RT`**（41.6s）；RTX 3060 12G **`48.7× RT`**（73.9s，核心并行 `77.2×`） | `qwen3_pool_size`（默认 1；单任务内部已批解码打满 GPU） | `mac_prod` / `cuda_prod` / `cuda_dev`（Mac 开发需显式选择 `mlx`） |
+| **`funasr`**<br>(Paraformer-zh + cam++) | **Mac Studio / CPU**（也支持 Apple Silicon MPS） | 高 | M1 Max **`85.1× RT`**（42.3s） | `max_concurrent_tasks` 多进程热池（`worker_max_tasks` 有界复用） | `mac_dev` + 裸 config 兜底 |
 
 ### 实测性能基准（2026-12，60 分钟真实中文播客）
 
@@ -129,7 +127,10 @@ curl http://<host>:<port>/metrics    # Prometheus 文本: 队列深度/在途/�
 ## 测试
 
 ```bash
-# 单元测试（毫秒级，默认）
+# 单元测试（Linux）；首次运行可自动创建测试 venv
+bash scripts/gate-quality
+
+# 已安装 CPU 与开发依赖的 venv 也可直接运行
 venv/bin/python -m pytest tests/unit/
 
 # 端到端真实模型测试（FunASR parity + Qwen3/FunASR ws e2e，需加载模型）

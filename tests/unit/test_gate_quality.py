@@ -1,7 +1,9 @@
 """scripts/gate-quality 的跨进程入口与 red-on-base 契约测试。"""
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -64,3 +66,68 @@ def test_red_on_base_rejects_missing_junit_path():
 def test_gate_quality_has_executable_entrypoint():
     assert ENTRY.is_file()
     assert os.access(ENTRY, os.X_OK)
+
+
+def test_bootstrap_installs_from_checkout_and_keys_cache_by_all_manifests(tmp_path):
+    """Capture the actual uv argv and override file on cold builds and cache hits."""
+    repo = tmp_path / "checkout space"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(ENTRY, repo / "scripts" / ENTRY.name)
+    for manifest in ROOT.glob("requirements*.txt"):
+        shutil.copy(manifest, repo)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "funasr.py").write_text('raise ImportError("force cold gate bootstrap")\n')
+    uv = tools / "uv"
+    uv.write_text('''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if args[0] == "venv":
+    python = Path(args[1]) / "bin/python"
+    python.parent.mkdir()
+    python.write_text("#!/bin/bash\\nexit 0\\n")
+    python.chmod(0o755)
+record = {"args": args, "cwd": os.getcwd()}
+if "--override" in args:
+    record["overrides"] = Path(args[args.index("--override") + 1]).read_text().splitlines()
+with open(os.environ["UV_CAPTURE"], "a") as log:
+    log.write(json.dumps(record) + "\\n")
+''')
+    uv.chmod(0o755)
+    capture = tmp_path / "uv.jsonl"
+    cache = tmp_path / "fresh cache"
+    env = dict(
+        os.environ,
+        PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
+        PYTHONPATH=str(tools),
+        XDG_CACHE_HOME=str(cache),
+        UV_CAPTURE=str(capture),
+    )
+    for key in ("GATE_QUALITY_PYTHON", "GATE_RED_ON_BASE_PYTEST_FILES", "GATE_JUNIT_XML"):
+        env.pop(key, None)
+
+    def run_gate():
+        result = subprocess.run(["bash", f"scripts/{ENTRY.name}"], cwd=repo, env=env,
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, result.stderr
+        return [json.loads(line) for line in capture.read_text().splitlines()]
+
+    cold = run_gate()
+    assert len(cold) == 3
+    assert run_gate() == cold
+    children = sorted(repo.glob("requirements-*.txt"))
+    for build, child in enumerate(children, start=2):
+        with child.open("a") as manifest:
+            manifest.write("\n# Update this platform manifest.\n")
+        assert len(run_gate()) == 3 * build, child.name
+    assert len(list(cache.glob("funasr-spk-server/gate-venv-py312-*"))) == 1 + len(children)
+
+    pins = ["torch==2.8.0+cpu", "torchaudio==2.8.0+cpu"]
+    assert cold[1]["args"][-2:] == pins
+    assert cold[2]["overrides"] == pins
+    install = cold[2]
+    args = install["args"]
+    requirements = Path(install["cwd"]) / args[args.index("-r") + 1]
+    assert requirements.resolve() == repo / "requirements.txt"

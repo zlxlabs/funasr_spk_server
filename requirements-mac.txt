@@ -1,0 +1,6 @@
+# Apple Silicon: Qwen3 MLX ASR and CPU ONNX Runtime for diarization.
+# To roll back to FunASR, also install with -r requirements-cpu.txt.
+-r requirements-base.txt
+onnxruntime>=1.14.0
+mlx
+mlx-qwen3-asr
