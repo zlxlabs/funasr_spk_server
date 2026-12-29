@@ -156,6 +156,9 @@ class ServerTranscriptionTester:
                 "file_name": file_name,
                 "file_size": file_size,
                 "file_hash": file_hash,
+                "upload_mode": "chunked",
+                "total_chunks": 1,
+                "chunk_size": file_size,
                 "force_refresh": force_refresh,
                 "output_format": output_format
             }
@@ -167,94 +170,20 @@ class ServerTranscriptionTester:
         if response["type"] == "error":
             raise Exception(f"上传请求失败: {response['data']['message']}")
         
-        # 处理不同的响应类型
-        if response["type"] == "upload_ready":
-            task_id = response["data"]["task_id"]
-            logger.info(f"获得任务ID: {task_id}")
-        elif response["type"] == "task_complete":
-            # 直接返回缓存结果的情况
+        if response["type"] == "task_complete":
             logger.info("直接使用缓存结果")
             return self._process_cached_result(response, file_name, file_size, file_hash, start_time)
-        elif response["type"] == "upload_complete":
-            # 某些情况下可能直接收到 upload_complete（例如服务器快速处理了请求）
-            logger.info("收到 upload_complete，继续等待转录结果")
-            # 获取 task_id（如果响应中包含）
-            task_id = response["data"].get("task_id", "unknown")
-            # 直接跳到等待转录结果的部分
-            # 不需要再上传文件数据
-        else:
-            raise Exception(f"意外的响应类型: {response['type']}")
-        
-        # 2. 上传文件数据（仅在需要时）
-        if response["type"] == "upload_ready":
-            upload_data = {
-                "type": "upload_data",
-                "data": {
-                    "task_id": task_id,
-                    "file_data": file_data_b64
-                }
-            }
-            
-            await self.send_message(upload_data)
-            response = await self.receive_message()
-            
-            if response["type"] == "error":
-                raise Exception(f"文件上传失败: {response['data']['message']}")
-        
-        # 处理响应（仅在上传文件数据后需要）
-        if response["type"] == "upload_ready":
-            while True:
-                # 检查是否是缓存结果（直接完成）
-                if response["type"] == "task_complete":
-                    transcription_result = response["data"]["result"]
-                    logger.info("使用缓存结果，转录完成")
-                    processing_time = time.time() - start_time
-                    
-                    # 验证结果
-                    if not transcription_result:
-                        raise Exception("未收到转录结果")
-                    
-                    # 记录测试结果
-                    test_result = {
-                        "file_name": file_name,
-                        "file_size": file_size,
-                        "file_hash": file_hash,
-                        "task_id": response["data"]["task_id"],
-                        "processing_time": processing_time,
-                        "server_processing_time": transcription_result.get("processing_time", 0),
-                        "transcription_result": transcription_result,
-                        "test_success": True,
-                        "cached_result": True
-                    }
-                    
-                    self.test_results.append(test_result)
-                    
-                    logger.info(f"转录测试完成(缓存): {len(transcription_result.get('segments', []))} 个片段, "
-                               f"{len(transcription_result.get('speakers', []))} 个说话人, "
-                               f"总耗时 {processing_time:.2f}秒")
-                    
-                    return test_result
-                
-                # 处理 upload_complete 响应
-                elif response["type"] == "upload_complete":
-                    logger.info("文件上传成功，开始转录...")
-                    break
-                
-                # 处理意外的 upload_ready 重复响应 
-                elif response["type"] == "upload_ready":
-                    logger.warning("收到重复的 upload_ready 响应，继续等待...")
-                    response = await self.receive_message()
-                    continue
-                
-                # 处理错误响应
-                elif response["type"] == "error":
-                    error_msg = response["data"].get("message", "未知错误")
-                    raise Exception(f"服务器错误: {error_msg}")
-                
-                else:
-                    raise Exception(f"意外的响应类型: {response['type']}")
-        
-        # 3. 等待转录结果
+        if response["type"] != "upload_ready":
+            raise RuntimeError(f"意外的响应类型: {response['type']}")
+        task_id = response["data"]["task_id"]
+        logger.info(f"获得任务ID: {task_id}")
+
+        await self.send_message({
+            "type": "upload_chunk",
+            "data": {"task_id": task_id, "chunk_index": 0, "chunk_data": file_data_b64},
+        })
+
+        # The last chunk triggers finalize. Completion may arrive without a queue acknowledgment.
         transcription_result = None
         
         while True:
@@ -279,7 +208,7 @@ class ServerTranscriptionTester:
                     logger.info("转录完成")
                     break
                 
-                elif response["type"] == "error":
+                elif response["type"] in ("error", "queue_full"):
                     raise Exception(f"转录失败: {response['data']['message']}")
                 
             except Exception as e:

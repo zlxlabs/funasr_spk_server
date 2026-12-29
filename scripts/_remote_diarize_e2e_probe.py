@@ -63,6 +63,9 @@ async def request_once(
             "file_name": audio.name,
             "file_size": len(data),
             "file_hash": file_hash(audio),
+            "upload_mode": "chunked",
+            "total_chunks": 1,
+            "chunk_size": len(data),
             "force_refresh": force_refresh,
             "output_format": output_format,
             "diarize": diarize,
@@ -78,18 +81,19 @@ async def request_once(
             # 缓存早返回 (handler upload_request 阶段)
             return {"result": resp["data"]["result"], "wall": time.time() - t0, "cached": True}
 
+        assert resp["type"] == "upload_ready", resp
         task_id = resp["data"]["task_id"]
         await ws.send(json.dumps({
-            "type": "upload_data",
-            "data": {"task_id": task_id, "file_data": base64.b64encode(data).decode()},
+            "type": "upload_chunk",
+            "data": {"task_id": task_id, "chunk_index": 0, "chunk_data": base64.b64encode(data).decode()},
         }))
         while True:
             msg = json.loads(await asyncio.wait_for(ws.recv(), timeout))
-            if msg["type"] in ("task_progress", "upload_complete", "task_queued"):
+            if msg["type"] in ("chunk_received", "task_progress", "upload_complete", "task_queued"):
                 continue
             if msg["type"] == "task_complete":
                 return {"result": msg["data"]["result"], "wall": time.time() - t0, "cached": False}
-            if msg["type"] == "error":
+            if msg["type"] in ("error", "queue_full"):
                 raise RuntimeError(f"task error: {msg['data']}")
 
 

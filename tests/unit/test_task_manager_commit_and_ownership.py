@@ -180,6 +180,7 @@ async def test_first_and_cached_result_use_same_projection(runtime, tmp_path, mo
     await handler._handle_upload_request(ws, "observer", {
         "file_name": task.file_name, "file_hash": task.file_hash, "file_size": task.file_size,
         "output_format": output_format, "diarize": False,
+        "upload_mode": "chunked", "total_chunks": 1,
     })
     early = json.loads(ws.send.await_args.args[0])
     assert early["type"] == "task_complete"

@@ -2,8 +2,7 @@
 
 > **适用范围**: 本文档描述 **FunASR 生产引擎路径** 的协议和实现细节,用于开发兼容客户端。
 > 项目当前是**多引擎架构**, 除 FunASR 外, Qwen3 引擎已通过多 worker pool 接入生产(`src/core/qwen3_pool_transcriber.py`),
-> 协议层通过 `upload_request.engine` 字段路由 — 详见 `docs/开发/Server-Client 交互协议.md` §2.1 + `CLAUDE.md` ASR 引擎章节。
-> 引擎选择对客户端透明,本文档描述的字段/流程对两种引擎都适用。
+> `upload_request.engine` 用于校验实例引擎，不做请求级路由。现行协议字段与流程以[客户端交互指南](../使用/客户端交互指南.md)为准。
 
 ## 项目概述
 
@@ -141,7 +140,7 @@
 
 #### 2.3.3 文件上传阶段
 
-**上传请求** (支持单文件和分片两种模式):
+**分片上传请求**（小文件也使用同一协议）：
 ```json
 {
   "type": "upload_request",
@@ -149,24 +148,9 @@
     "file_name": "test.mp3",
     "file_size": 1024000,
     "file_hash": "md5-hash",
-    "force_refresh": false,
-    "output_format": "json",  // "json" 或 "srt"
-    "upload_mode": "single"   // "single" 或 "chunked"
-  }
-}
-```
-
-**分片上传请求**:
-```json
-{
-  "type": "upload_request",
-  "data": {
-    "file_name": "large_file.mp3",
-    "file_size": 50000000,
-    "file_hash": "md5-hash",
     "upload_mode": "chunked",
-    "chunk_size": 1048576,    // 1MB分片
-    "total_chunks": 48,
+    "chunk_size": 1048576,
+    "total_chunks": 1,
     "output_format": "json"
   }
 }
@@ -184,17 +168,6 @@
 ```
 
 #### 2.3.4 文件数据传输
-
-**单文件上传数据**:
-```json
-{
-  "type": "upload_data",
-  "data": {
-    "task_id": "任务ID",
-    "file_data": "base64编码的文件数据"
-  }
-}
-```
 
 **分片数据上传**:
 ```json
@@ -468,21 +441,7 @@ class TaskStatus(str, Enum):
 
 ### 5.1 文件上传机制
 
-#### 单文件上传 (<5MB)
-1. 客户端发送`upload_request`
-2. 服务器检查缓存，如有缓存直接返回结果
-3. 服务器返回`upload_ready`
-4. 客户端发送`upload_data`(Base64编码)
-5. 服务器验证文件大小和哈希
-6. 服务器返回`upload_complete`
-
-#### 分片上传 (≥5MB)
-1. 客户端发送分片`upload_request` (`upload_mode: "chunked"`)
-2. 服务器创建上传会话，返回`upload_ready`
-3. 客户端发送多个`upload_chunk`消息
-4. 服务器确认每个分片：`chunk_received`
-5. 所有分片上传完成后验证完整性
-6. 服务器返回`upload_complete`
+兼容客户端只实现分片协议；请求、逐片确认、缓存短路和队满重试流程见[客户端交互指南](../使用/客户端交互指南.md#分片上传)。模拟服务端时，不要在 `upload_ready` 阶段创建转写任务。
 
 #### 关键特性
 - **文件哈希验证**: MD5哈希验证文件完整性
@@ -621,7 +580,7 @@ await send_custom_notification("🛑 服务器已停止", details)
 - [ ] 认证流程兼容
 
 ### 8.2 功能兼容性
-- [ ] 支持单文件和分片上传
+- [ ] 支持分片上传（包括 `total_chunks=1`）
 - [ ] JSON/SRT格式输出
 - [ ] 说话人识别和合并
 - [ ] 缓存机制工作正常

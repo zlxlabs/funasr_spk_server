@@ -13,7 +13,7 @@
 - **FunASR**（生产稳定）: `src/core/funasr_transcriber.py`，MPS GPU 加速。canonical 为**句级** segments（引擎层不再合并）；JSON 出口在 serve 投影层 `merge_segments_view` 做同说话人相邻句合并 + `segment_merge_max_span_sec`（默认 120s）上限（issue #1）
 - **Qwen3**: `src/core/qwen3_pool_transcriber.py`（**runtime-aware 池 dispatch**, 见下文）+ `src/core/qwen3_transcriber.py`（单例）+ `src/core/qwen3/asr.py`（引擎构造）。Mac 上 frontend ONNX 走 CoreML ANE（`onnx_provider="COREML_ANE_FE"`），见 `spikes/qwen3_mac_hw_accel/SUMMARY.md`
 - **Dispatch**: `src/core/transcriber_dispatch.py` 的 `resolve_transcriber()` 按 engine 名分支
-- **引擎选择与准入**: 实例引擎 = `config.transcription.default_engine`（env `FUNASR_DEFAULT_ENGINE`，缺省 `funasr`）；`upload_request.engine` 省略时用实例引擎，显式指定其他引擎在 `upload_request` 阶段以 `upload_error` 拒绝（单文件与分片一致），不是请求级路由
+- **引擎选择与准入**: 实例引擎 = `config.transcription.default_engine`（env `FUNASR_DEFAULT_ENGINE`，缺省 `funasr`）；`upload_request.engine` 省略时用实例引擎，显式指定其他引擎在 `upload_request` 阶段以 `upload_error` 拒绝，不是请求级路由
 - **缓存隔离**：Qwen3 带说话人结果一律使用 ORT 运行配方标签，避免命中旧裸 `qwen3` 行。查询/写入统一走 `src/core/database.py:cache_params_for` / `cache_save_engine_for`，不手写标签。
 
 ## Runtime 与说话人分离

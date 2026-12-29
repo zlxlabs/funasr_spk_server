@@ -272,8 +272,8 @@ class TaskManager:
         if not task:
             raise Exception(f"任务不存在: {task_id}")
         
-        # upload_data 的并发/重发由处理器先返回状态；这里再做无 await 的幂等护栏，
-        # 防止其他调用方在同一 task_id 上重复落盘或入队。
+        # The WebSocket finalize handler returns existing status on replay.
+        # Keep the terminal guard here for callers that submit directly.
         if task.status in _TERMINAL_STATUSES:
             logger.info(f"重复提交任务幂等忽略: {task_id} (status={task.status.value})")
             return None

@@ -141,6 +141,9 @@ class ConcurrentClient:
                 "file_name": file_name,
                 "file_size": file_size,
                 "file_hash": file_hash,
+                "upload_mode": "chunked",
+                "total_chunks": 1,
+                "chunk_size": file_size,
                 "force_refresh": force_refresh
             }
         })
@@ -175,31 +178,32 @@ class ConcurrentClient:
             })
             return result_data
         
-        # 2. 上传文件数据
+        if response["type"] != "upload_ready":
+            raise RuntimeError(f"意外的上传请求响应: {response['type']}")
         task_id = response["data"]["task_id"]
-        
         await self.send_message({
-            "type": "upload_data",
+            "type": "upload_chunk",
             "data": {
                 "task_id": task_id,
-                "file_data": file_data_b64
+                "chunk_index": 0,
+                "chunk_data": file_data_b64,
             }
         })
-        
+
         response = await self.receive_message()
-        
+        if response["type"] == "chunk_received":
+            response = await self.receive_message()
+
+        if response["type"] == "queue_full":
+            logger.warning(f"客户端 {self.client_id} 上传阶段遇到队列满错误: {file_name}")
+            result_data.update({
+                "queue_full_error": True,
+                "success": False,
+                "error": response["data"]["message"],
+            })
+            return result_data
         if response["type"] == "error":
-            error_msg = response['data']['message']
-            if "队列已满" in error_msg:
-                logger.warning(f"客户端 {self.client_id} 上传阶段遇到队列满错误: {file_name}")
-                result_data.update({
-                    "queue_full_error": True,
-                    "success": False,
-                    "error": error_msg
-                })
-                return result_data
-            else:
-                raise Exception(f"文件上传失败: {error_msg}")
+            raise RuntimeError(f"文件上传失败: {response['data']['message']}")
         
         # 检查是否收到排队通知
         if response["type"] == "task_queued":
@@ -213,10 +217,8 @@ class ConcurrentClient:
         elif response["type"] == "upload_complete":
             logger.info(f"客户端 {self.client_id} 文件上传完成，立即开始处理: {file_name}")
         
-        # 3. 等待转写结果
+        # Process the first post-chunk reply too: finalize may hit the cache.
         while True:
-            response = await self.receive_message(timeout=300)
-            
             if response["type"] in ["task_progress", "transcription_progress"]:
                 progress = response["data"]["progress"]
                 logger.debug(f"客户端 {self.client_id} 转写进度: {progress}%")
@@ -244,6 +246,8 @@ class ConcurrentClient:
                     "error": error_msg
                 })
                 return result_data
+
+            response = await self.receive_message(timeout=300)
 
 
 class ConcurrentTranscriptionTester:

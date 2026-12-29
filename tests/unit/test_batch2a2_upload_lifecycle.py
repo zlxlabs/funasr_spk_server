@@ -1,16 +1,18 @@
-"""Batch 2A-2 上传生命周期回归测试。"""
+"""Chunked upload admission, validation, and replay regressions."""
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from src.api.websocket_handler import WebSocketHandler
 from src.core.task_manager import TaskManager
-from src.models.schemas import TaskStatus, TranscriptionTask
+from src.models.schemas import FileUploadRequest, TaskStatus
+from src.utils.file_utils import publish_file_atomically
 
 
 @pytest.fixture
@@ -31,45 +33,81 @@ def upload_request(content: bytes = b"audio"):
         "file_size": len(content),
         "file_hash": hashlib.md5(content).hexdigest(),
         "force_refresh": True,
+        "upload_mode": "chunked",
+        "total_chunks": 1,
+        "chunk_size": len(content),
     }
 
 
 @pytest.fixture
-def real_task_manager(monkeypatch):
-    """用真实任务存储确认校验失败不会留下 PENDING 任务。"""
+def real_task_manager(monkeypatch, tmp_path):
+    from src.core.config import config
     import src.core.task_manager as task_manager_module
 
+    monkeypatch.setattr(config.server, "upload_dir", str(tmp_path / "uploads"))
+    monkeypatch.setattr("src.api.websocket_handler.tempfile.tempdir", str(tmp_path))
     manager = TaskManager()
     monkeypatch.setattr(task_manager_module, "task_manager", manager)
     return manager
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("file_data", "error"),
-    [
-        ("not-base64", "upload_data_error"),
-        (base64.b64encode(b"x").decode(), "size_mismatch"),
-        (base64.b64encode(b"other").decode(), "hash_mismatch"),
-    ],
-)
-async def test_upload_data_validation_failure_leaves_no_pending_task(
-    websocket, real_task_manager, file_data, error
+@pytest.mark.parametrize(("chunk_data", "error", "session_retained"), [
+    ("a", "chunk_upload_error", True),
+    (base64.b64encode(b"too large").decode(), "upload_error", True),
+    (base64.b64encode(b"other").decode(), "file_hash_mismatch", False),
+])
+async def test_chunk_validation_failure_leaves_no_pending_task(
+    websocket, real_task_manager, chunk_data, error, session_retained, tmp_path,
 ):
     handler = WebSocketHandler()
     await handler._handle_upload_request(websocket, "conn-validate", upload_request())
     task_id = messages(websocket)[-1]["data"]["task_id"]
+    staging = Path(handler.upload_sessions[task_id]["temp_file_path"])
 
-    await handler._handle_upload_data(
-        websocket, "conn-validate", {"task_id": task_id, "file_data": file_data}
-    )
+    await handler._handle_chunk_upload(websocket, "conn-validate", {
+        "task_id": task_id, "chunk_index": 0, "chunk_data": chunk_data,
+    })
 
     assert real_task_manager.tasks == {}
+    assert real_task_manager.task_queue.empty()
+    assert not (tmp_path / "uploads").exists()
     assert messages(websocket)[-1]["data"]["error"] == error
+    assert staging.exists() is session_retained
+    if session_retained:
+        assert handler.upload_sessions[task_id]["received_chunks"] == 0
+        assert staging.read_bytes() == b""
+        await handler._cleanup_upload_session(task_id)
+    assert handler.upload_sessions == {}
 
 
 @pytest.mark.asyncio
-async def test_single_upload_rejects_wrong_engine_before_ticket(websocket, real_task_manager):
+@pytest.mark.parametrize("declared_size", [4, 6])
+async def test_chunked_finalize_rejects_declared_size_mismatch(
+    websocket, real_task_manager, tmp_path, declared_size,
+):
+    handler = WebSocketHandler()
+    content = b"audio"
+    request = dict(upload_request(content), file_size=declared_size)
+    await handler._handle_upload_request(websocket, "conn-size", request)
+    task_id = messages(websocket)[-1]["data"]["task_id"]
+    staging = Path(handler.upload_sessions[task_id]["temp_file_path"])
+
+    await handler._handle_chunk_upload(websocket, "conn-size", {
+        "task_id": task_id, "chunk_index": 0, "chunk_data": base64.b64encode(content).decode(),
+    })
+
+    assert messages(websocket)[-1]["type"] == "error"
+    assert messages(websocket)[-1]["data"]["error"] == "size_mismatch"
+    assert handler.upload_sessions == {}
+    assert not staging.exists()
+    assert not (tmp_path / "uploads").exists()
+    assert real_task_manager.tasks == {}
+    assert real_task_manager.task_queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_chunked_upload_rejects_wrong_engine_before_session(websocket, real_task_manager):
     from src.core.config import config
 
     wrong_engine = "qwen3" if config.transcription.default_engine != "qwen3" else "funasr"
@@ -81,108 +119,110 @@ async def test_single_upload_rejects_wrong_engine_before_ticket(websocket, real_
 
     assert messages(websocket)[-1]["type"] == "error"
     assert messages(websocket)[-1]["data"]["error"] == "upload_error"
-    assert handler.pending_uploads == {}
+    assert handler.upload_sessions == {}
     assert real_task_manager.tasks == {}
 
 
 @pytest.mark.asyncio
-async def test_single_upload_request_keeps_only_connection_pending_ticket(websocket):
-    """未收到文件数据前不得把空 PENDING 任务写入 TaskManager。"""
-    from src.core.task_manager import task_manager
-
-    handler = WebSocketHandler()
-    with patch.object(task_manager, "create_task", new=AsyncMock()) as create_task:
-        await handler._handle_upload_request(websocket, "conn-1", upload_request())
-
-    create_task.assert_not_awaited()
-    assert task_manager.get_task(next(iter(handler.pending_uploads["conn-1"]))) is None
-    assert len(handler.pending_uploads["conn-1"]) == 1
-    assert messages(websocket)[-1]["type"] == "upload_ready"
-
-
-@pytest.mark.asyncio
-async def test_connection_cleanup_removes_unsubmitted_single_upload_ticket(websocket):
+async def test_chunked_upload_request_does_not_create_pending_task(websocket, real_task_manager):
     handler = WebSocketHandler()
     await handler._handle_upload_request(websocket, "conn-1", upload_request())
 
+    ready, = messages(websocket)
+    assert ready["type"] == "upload_ready"
+    task_id = ready["data"]["task_id"]
+    assert set(handler.upload_sessions) == {task_id}
+    assert handler.upload_sessions[task_id]["received_chunks"] == 0
+    assert real_task_manager.tasks == {}
+    assert real_task_manager.task_queue.empty()
+    await handler._cleanup_upload_session(task_id)
+
+
+@pytest.mark.asyncio
+async def test_connection_cleanup_detaches_but_preserves_resumable_chunk_session(
+    websocket, real_task_manager,
+):
+    handler = WebSocketHandler()
+    await handler._handle_upload_request(websocket, "conn-1", upload_request())
+    task_id = messages(websocket)[-1]["data"]["task_id"]
+    staging = Path(handler.upload_sessions[task_id]["temp_file_path"])
+
     handler._cleanup_connection("conn-1")
 
-    assert handler.pending_uploads == {}
+    assert handler.task_connections == {}
+    assert set(handler.upload_sessions) == {task_id}
+    assert staging.is_file()
+    assert real_task_manager.tasks == {}
+    await handler._cleanup_upload_session(task_id)
 
 
 @pytest.mark.asyncio
-async def test_upload_data_replay_is_idempotent_before_disk_write(websocket):
-    """同 task_id 重发只允许一次落盘和入队，既有任务状态通过轮询响应。"""
-    from src.core import task_manager as task_manager_module
-
-    content = b"audio"
-    task = TranscriptionTask(
-        task_id="task-1", file_name="audio.wav", file_path="", file_size=len(content),
-        file_hash=hashlib.md5(content).hexdigest(), engine="funasr",
-    )
-    fake_manager = MagicMock()
-    fake_manager.get_task = MagicMock(side_effect=[None, task, task])
-    fake_manager.create_task = AsyncMock(return_value=task)
-    fake_manager.submit_task = AsyncMock(return_value=None)
+async def test_finalize_replay_publishes_and_queues_only_once(websocket, real_task_manager):
     handler = WebSocketHandler()
-    with patch.object(task_manager_module, "task_manager", fake_manager), \
-         patch("src.utils.file_utils.save_uploaded_file", new=AsyncMock(return_value=("/tmp/a.wav", None))) as save:
+    content = b"audio"
+    with patch("src.utils.file_utils.publish_file_atomically", wraps=publish_file_atomically) as publish:
         await handler._handle_upload_request(websocket, "conn-1", upload_request(content))
         task_id = messages(websocket)[-1]["data"]["task_id"]
-        payload = {"task_id": task_id, "file_data": base64.b64encode(content).decode()}
-        await handler._handle_upload_data(websocket, "conn-1", payload)
-        await handler._handle_upload_data(websocket, "conn-1", payload)
+        await handler._handle_chunk_upload(websocket, "conn-1", {
+            "task_id": task_id, "chunk_index": 0, "chunk_data": base64.b64encode(content).decode(),
+        })
+        await handler._handle_finalize_upload(websocket, task_id)
 
-    save.assert_awaited_once()
-    fake_manager.submit_task.assert_awaited_once()
-    assert any(message["type"] in {"upload_complete", "task_queued"} for message in messages(websocket))
-    assert any(message["type"] == "task_status" for message in messages(websocket))
+    publish.assert_called_once()
+    assert real_task_manager.task_queue.qsize() == 1
+    assert real_task_manager.task_queue.get_nowait() == task_id
+    assert Path(real_task_manager.get_task(task_id).file_path).read_bytes() == content
+    assert messages(websocket)[-2]["type"] in {"upload_complete", "task_queued"}
+    assert messages(websocket)[-1]["type"] == "task_status"
 
 
 @pytest.mark.asyncio
-async def test_terminal_upload_data_replay_does_not_touch_file(websocket):
-    """终态任务重发 upload_data 仅返回已有状态，不解码或落盘。"""
-    from src.core import task_manager as task_manager_module
-
-    task = TranscriptionTask(
-        task_id="task-terminal", file_name="audio.wav", file_path="", file_size=5,
-        file_hash=hashlib.md5(b"audio").hexdigest(), engine="funasr",
-    )
+async def test_terminal_finalize_replay_does_not_touch_file(websocket, real_task_manager, tmp_path):
+    path = tmp_path / "completed.wav"
+    path.write_bytes(b"audio")
+    task = await real_task_manager.create_task(FileUploadRequest(**upload_request()), task_id="task-terminal")
+    task.file_path = str(path)
     task.status = TaskStatus.COMPLETED
-    fake_manager = MagicMock()
-    fake_manager.get_task.return_value = task
     handler = WebSocketHandler()
-    with patch.object(task_manager_module, "task_manager", fake_manager), \
-         patch("src.utils.file_utils.save_uploaded_file", new=AsyncMock()) as save:
-        await handler._handle_upload_data(
-            websocket, "conn-1", {"task_id": task.task_id, "file_data": "not-base64"}
-        )
 
-    save.assert_not_awaited()
-    assert messages(websocket)[-1]["type"] == "task_status"
+    with patch.object(handler, "_calculate_file_hash") as calculate_hash, \
+         patch("src.utils.file_utils.publish_file_atomically") as publish:
+        await handler._handle_finalize_upload(websocket, task.task_id)
+
+    calculate_hash.assert_not_called()
+    publish.assert_not_called()
+    assert path.read_bytes() == b"audio"
+    assert real_task_manager.task_queue.empty()
+    reply, = messages(websocket)
+    assert reply["type"] == "task_status"
+    assert reply["data"]["status"] == "completed"
 
 
 @pytest.mark.asyncio
 async def test_chunked_missing_total_chunks_rejected_before_temp_file(websocket):
     handler = WebSocketHandler()
     request = upload_request(b"x")
-    request["upload_mode"] = "chunked"
+    del request["total_chunks"]
     with patch("src.api.websocket_handler.tempfile.NamedTemporaryFile") as create_temp:
         await handler._handle_upload_request(websocket, "conn-1", request)
 
     create_temp.assert_not_called()
     assert handler.upload_sessions == {}
-    assert messages(websocket)[-1]["type"] == "error"
+    reply, = messages(websocket)
+    assert reply["type"] == "error"
+    assert reply["data"]["error"] == "upload_error"
 
 
 @pytest.mark.asyncio
-async def test_chunked_invalid_total_chunks_rejected_before_temp_file(websocket):
+@pytest.mark.parametrize("count", [0, -1, True, 1.0, "1"])
+async def test_chunked_invalid_total_chunks_rejected_before_temp_file(websocket, count):
     handler = WebSocketHandler()
-    request = upload_request(b"x")
-    request.update(upload_mode="chunked", total_chunks=0)
+    request = dict(upload_request(b"x"), total_chunks=count)
     with patch("src.api.websocket_handler.tempfile.NamedTemporaryFile") as create_temp:
         await handler._handle_upload_request(websocket, "conn-1", request)
 
     create_temp.assert_not_called()
     assert handler.upload_sessions == {}
-    assert messages(websocket)[-1]["type"] == "error"
+    reply, = messages(websocket)
+    assert reply["type"] == "error"
+    assert reply["data"]["error"] == "upload_error"

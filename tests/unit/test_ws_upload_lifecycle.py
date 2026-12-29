@@ -65,7 +65,7 @@ def cacheable_result(file_hash: str, file_name: str = "audio.wav") -> Transcript
 
 
 @pytest.mark.asyncio
-async def test_single_upload_cache_hit_does_not_create_a_task(
+async def test_chunked_upload_cache_hit_does_not_create_a_task(
     real_task_manager, real_cache_db, websocket
 ):
     """命中真实 SQLite 缓存时直接完成，TaskManager 不应留下 PENDING 任务。"""
@@ -80,6 +80,8 @@ async def test_single_upload_cache_hit_does_not_create_a_task(
         "file_name": "audio.wav",
         "file_size": 128,
         "file_hash": file_hash,
+        "upload_mode": "chunked",
+        "total_chunks": 1,
         "force_refresh": False,
     })
 
@@ -257,11 +259,16 @@ async def test_queue_full_rejection_preserves_file_used_by_same_hash_pending_tas
         "file_size": len(content),
         "file_hash": file_hash,
         "force_refresh": True,
+        "upload_mode": "chunked",
+        "total_chunks": 1,
+        "chunk_size": len(content),
     })
     ready = next(message for message in sent_messages(websocket) if message["type"] == "upload_ready")
-    await handler._handle_upload_data(websocket, "conn-full", {
-        "task_id": ready["data"]["task_id"],
-        "file_data": base64.b64encode(content).decode("ascii"),
+    task_id = ready["data"]["task_id"]
+    await handler._handle_chunk_upload(websocket, "conn-full", {
+        "task_id": task_id,
+        "chunk_index": 0,
+        "chunk_data": base64.b64encode(content).decode("ascii"),
     })
 
     messages = sent_messages(websocket)
@@ -271,3 +278,13 @@ async def test_queue_full_rejection_preserves_file_used_by_same_hash_pending_tas
     assert existing.status is TaskStatus.PENDING
     assert not any(task.file_hash == file_hash and task.task_id != existing.task_id
                    for task in real_task_manager.tasks.values())
+
+    assert handler.upload_sessions[task_id]["state"] == "ready"
+    real_task_manager.task_queue.get_nowait()
+    await handler._handle_message(websocket, "conn-full", {
+        "type": "finalize_upload", "data": {"task_id": task_id},
+    })
+    assert sent_messages(websocket)[-1]["type"] in {"upload_complete", "task_queued"}
+    assert task_id not in handler.upload_sessions
+    assert real_task_manager.get_task(task_id).file_path == shared_path
+    assert real_task_manager.task_queue.qsize() == queue_capacity

@@ -1,9 +1,6 @@
 """真 server + 真 websocket client 端到端测试的共享 helper（引擎无关）。
 
-被 test_funasr_server_websocket_e2e.py 使用。下划线前缀 → pytest 不收集本文件。
-
-NOTE: test_qwen3_server_websocket_e2e.py 目前仍有一份自带的平行 helper（历史），
-后续可迁移到本模块统一（DRY）。本模块先服务 funasr e2e，不动既有 qwen3 e2e（避免回归既有测试）。
+Used by both real-server ASR suites and the multi-chunk protocol tests.
 """
 from __future__ import annotations
 
@@ -83,73 +80,11 @@ async def client_upload_and_wait(
     output_format: str = "json",
     extra_request: dict | None = None,
 ) -> dict:
-    """完整 client 流程: connect → upload_request → upload_data → 等 task_complete。
-
-    走真 server → task_manager → _process_task 结果处理层（这正是 parity 直调
-    transcribe 覆盖不到的那段）。
-
-    Returns dict: {ok, task_id, wall_time, cached, result, error?}。
-    """
-    t0 = time.time()
-    data = audio.read_bytes()
-    digest = file_hash_md5(audio)
-    b64 = base64.b64encode(data).decode("utf-8")
-
-    request_data = {
-        "file_name": audio.name,
-        "file_size": len(data),
-        "file_hash": digest,
-        "force_refresh": force_refresh,
-        "output_format": output_format,
-    }
-    if extra_request:
-        request_data.update(extra_request)
-
-    async with websockets.connect(ws_url, max_size=200 * 1024 * 1024) as ws:
-        connected = await _recv_json(ws, HANDSHAKE_TIMEOUT_SEC, "connected")
-        assert connected.get("type") == "connected", f"unexpected: {connected}"
-
-        await ws.send(json.dumps({"type": "upload_request", "data": request_data}))
-        resp = await _recv_json(ws, HANDSHAKE_TIMEOUT_SEC, "upload_request 应答")
-        if resp["type"] == "error":
-            return {"ok": False, "error": resp["data"]["message"], "wall_time": time.time() - t0}
-        if resp["type"] == "task_complete":
-            return {
-                "ok": True, "cached": True,
-                "task_id": resp["data"].get("task_id", "cached"),
-                "wall_time": time.time() - t0,
-                "result": resp["data"]["result"],
-            }
-        task_id = resp["data"].get("task_id")
-        assert task_id, f"无 task_id: {resp}"
-
-        await ws.send(json.dumps({
-            "type": "upload_data",
-            "data": {"task_id": task_id, "file_data": b64},
-        }))
-
-        while True:
-            msg = await _recv_json(ws, RESULT_TIMEOUT_SEC, f"task {task_id} 终态")
-            if msg["type"] == "task_progress":
-                status = (msg.get("data") or {}).get("status")
-                if status in TERMINAL_FAILURE_STATUSES:
-                    return {
-                        "ok": False,
-                        "task_id": task_id,
-                        "error": (msg.get("data") or {}).get("message") or status,
-                        "wall_time": time.time() - t0,
-                    }
-                continue
-            if msg["type"] == "task_complete":
-                return {
-                    "ok": True, "cached": False,
-                    "task_id": task_id,
-                    "wall_time": time.time() - t0,
-                    "result": msg["data"]["result"],
-                }
-            if msg["type"] == "error":
-                return {"ok": False, "task_id": task_id, "error": msg["data"]["message"],
-                        "wall_time": time.time() - t0}
+    """Exercise the worker and result path with a one-chunk file."""
+    return await client_chunked_upload_and_wait(
+        ws_url, audio, chunk_size=audio.stat().st_size, force_refresh=force_refresh,
+        output_format=output_format, extra_request=extra_request,
+    )
 
 
 def _split_chunks(data: bytes, chunk_size: int) -> list[bytes]:
@@ -222,6 +157,9 @@ async def client_chunked_upload_and_wait(
             if ack["type"] == "error":
                 return {"ok": False, "task_id": task_id, "error": ack["data"]["message"],
                         "num_chunks": total_chunks, "wall_time": time.time() - t0}
+            assert ack["type"] == "chunk_received", ack
+            assert ack["data"]["task_id"] == task_id
+            assert ack["data"]["chunk_index"] == idx
 
         # 3. 收齐后等终态。cached 判定: finalize 命中缓存时直发 task_complete,
         #    不经 upload_complete/task_queued; fresh 则先有 upload_complete/task_queued
@@ -250,6 +188,6 @@ async def client_chunked_upload_and_wait(
                 return {"ok": True, "cached": not saw_progress, "task_id": task_id,
                         "num_chunks": total_chunks, "wall_time": time.time() - t0,
                         "result": msg["data"]["result"]}
-            if mtype == "error":
+            if mtype in ("error", "queue_full"):
                 return {"ok": False, "task_id": task_id, "error": msg["data"]["message"],
                         "num_chunks": total_chunks, "wall_time": time.time() - t0}

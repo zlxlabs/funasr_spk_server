@@ -1,8 +1,6 @@
 """真 server + 真 websocket client + 真 FunASR 模型的**分片上传**端到端集成测试。
 
-TODOS #24: 长音频主场景走分片上传 (chunked_upload_request → 逐帧 upload_chunk →
-finalize), 但此前**端到端零覆盖** —— 单文件 upload_data 路径覆盖不到分片重组 +
-offset 写盘那段。本次根路径 ws 事故同型 (主路径没真帧序列测试, 只能生产暴露)。
+TODOS #24：用逐帧 `upload_chunk` 覆盖重组与 offset 写盘，再走自动 finalize。
 
 本文件走真帧序列穿过 server → 分片重组 → finalize → task_manager → _process_task,
 把分片重组类回归挡在集成层。逐帧接收的错误分支已由 unit
@@ -67,7 +65,9 @@ async def test_chunked_client_stops_sending_at_cache_hit(tmp_path, at_admission)
                 assert data["task_id"] == "task" and data["chunk_index"] == index
                 assert data["chunk_hash"] == hashlib.md5(chunk).hexdigest()
                 chunks.append(chunk)
-                await ws.send(json.dumps({"type": "chunk_received"}))
+                await ws.send(json.dumps({"type": "chunk_received", "data": {
+                    "task_id": "task", "chunk_index": index,
+                }}))
         await ws.send(json.dumps({"type": "task_complete", "data": {"task_id": "task", "result": result}}))
         async for frame in ws:
             chunks.append(frame)
