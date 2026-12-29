@@ -8,7 +8,7 @@
 
 两条路径:
 1. 精确路径 (n <= max_exact_points 或 max_exact_points <= 0): cosine pdist +
-   linkage + fcluster, 与抽出前的实现逐位一致 — 全部既有单测与 <= 3h 音频不受影响。
+   linkage; untied cuts preserve the existing labels.
 2. 超长路径: 全量紧半径微簇压缩，再对微簇中心精确聚类。
 
 diarize_ort.py 保留 `from src.core.qwen3.diarize_clustering import fast_clustering`
@@ -50,6 +50,16 @@ def _exact_cluster(
     Z = linkage(dist, method=method)
     if num_clusters is not None:
         labels = fcluster(Z, t=num_clusters, criterion="maxclust")
+        if len(np.unique(labels)) < num_clusters:
+            # Cut by merge count when a distance tie prevents a horizontal cut.
+            n = len(embeddings)
+            merges = n - min(num_clusters, n)
+            parents = np.arange(n + merges)
+            for parent, children in enumerate(Z[:merges, :2].astype(np.intp), start=n):
+                parents[children] = parent
+            for i in range(len(parents) - 1, -1, -1):
+                parents[i] = parents[parents[i]]
+            labels = parents[:n]
     else:
         labels = fcluster(Z, t=threshold, criterion="distance")
     uniq = np.unique(labels)
@@ -58,7 +68,7 @@ def _exact_cluster(
 
 
 def _micro_cluster_compress(
-    embeddings: np.ndarray, max_points: int, threshold: float
+    embeddings: np.ndarray, max_points: int, threshold: float, *, floor: int
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """顺序覆盖所有样本；规模过大时逐步合并中心，最终以最远点限制规模。"""
     eps = min(0.05, max(threshold * 0.1, 1e-3))
@@ -92,19 +102,35 @@ def _micro_cluster_compress(
         return centers[:count], mapping
 
     centers, mapping = cover(embeddings, eps)
-    while len(centers) > max_points and eps < limit:
-        eps = min(eps * 2, limit)
-        centers, remap = cover(centers, eps)
+    while len(centers) < floor and eps > 0:
+        eps = eps * 0.5 if eps * 0.5 >= 1e-6 else 0.0
+        centers, mapping = cover(embeddings, eps)
+    if len(centers) < floor:
+        # Identical directions cannot be split by radius; preserve distinct source rows.
+        _, source_rows = np.unique(mapping, return_index=True)
+        remaining = np.ones(len(embeddings), dtype=bool)
+        remaining[source_rows] = False
+        extra = np.flatnonzero(remaining)[:floor - len(centers)]
+        mapping[extra] = np.arange(len(centers), floor)
+        centers = np.concatenate((centers, embeddings[extra]))
+    while len(centers) > max_points and 0.0 < eps < limit:
+        next_eps = min(eps * 2, limit)
+        merged, remap = cover(centers, next_eps)
+        if len(merged) < floor:
+            break
+        centers, eps = merged, next_eps
         mapping = remap[mapping]
     if len(centers) > max_points:
         # 最远点采样确定性覆盖方向，再分块映射全部中心。
         chosen = np.empty(max_points, dtype=np.int32)
         chosen[0] = 0
         nearest = np.full(len(centers), -np.inf, dtype=np.float32)
+        selected = np.zeros(len(centers), dtype=bool)
         for i in range(max_points):
+            selected[chosen[i]] = True
             nearest = np.maximum(nearest, centers @ centers[chosen[i]])
             if i + 1 < max_points:
-                chosen[i + 1] = int(np.argmin(nearest))
+                chosen[i + 1] = int(np.argmin(np.where(selected, np.inf, nearest)))
         representatives = centers[chosen]
         remap = np.empty(len(centers), dtype=np.int32)
         for start in range(0, len(centers), _ASSIGN_CHUNK_ROWS):
@@ -141,14 +167,18 @@ def fast_clustering(
     n = int(embeddings.shape[0])
     if n == 0:
         return np.array([], dtype=np.int32)
+    if num_clusters is not None and num_clusters >= n:
+        return np.arange(n, dtype=np.int32)
     if n == 1:
         return np.array([0], dtype=np.int32)
-    if max_exact_points <= 0 or n <= max_exact_points:
+    if n <= max_exact_points or (num_clusters or 0) > max_exact_points or max_exact_points <= 0:
         return _exact_cluster(embeddings, num_clusters, threshold, method)
 
     normed = embeddings.astype(np.float32)
     normed /= np.maximum(np.linalg.norm(normed, axis=1, keepdims=True), 1e-12)
-    centers, mapping, eps = _micro_cluster_compress(normed, max_exact_points, threshold)
+    centers, mapping, eps = _micro_cluster_compress(
+        normed, max_exact_points, threshold, floor=num_clusters or 1,
+    )
     micro_labels = _exact_cluster(centers, num_clusters, threshold, method)
     _, labels = np.unique(micro_labels[mapping], return_inverse=True)
     labels = labels.astype(np.int32)

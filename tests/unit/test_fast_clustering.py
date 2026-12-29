@@ -80,6 +80,57 @@ def test_fast_clustering_labels_are_zero_based_contiguous():
     assert s == set(range(len(s)))
 
 
+@pytest.mark.parametrize("n,k,cap", [(5, 5, 2), (5, 7, 2), (8, 4, 2), (8, 4, 8), (64, 4, 8)])
+def test_fixed_count_with_duplicate_embeddings(n, k, cap):
+    from src.core.qwen3.diarize_clustering import fast_clustering
+
+    emb = np.tile(np.array([1.0, 0.0], dtype=np.float32), (n, 1))
+    labels = fast_clustering(emb, num_clusters=k, max_exact_points=cap)
+    assert labels.dtype == np.int32
+    assert set(labels) == set(range(min(n, k)))
+    if k >= n:
+        np.testing.assert_array_equal(labels, np.arange(n, dtype=np.int32))
+    if n == 8 and cap == 8:
+        # Complete linkage merges the tied rows in order: after 4 merges rows 0..4 are together.
+        assert labels[:5].tolist() == [labels[0]] * 5
+        assert labels[0] not in labels[5:]
+
+
+def test_fixed_count_tightens_initial_cover_before_clustering():
+    from src.core.qwen3.diarize_clustering import fast_clustering
+
+    angles = np.repeat([0.0, 0.125, 0.25], 10)
+    emb = np.column_stack((np.cos(angles), np.sin(angles))).astype(np.float32)
+    labels = fast_clustering(emb, num_clusters=3, max_exact_points=6)
+    assert len(set(labels)) == 3
+    assert all(len(set(chunk)) == 1 for chunk in labels.reshape(3, -1))
+
+
+def test_fixed_count_keeps_last_cover_if_radius_expansion_would_undershoot():
+    from src.core.qwen3.diarize_clustering import fast_clustering
+
+    emb = np.tile(np.array([[1, 1], [-1, 1], [-1, -1], [1, -1]], dtype=np.float32), (4, 1))
+    labels = fast_clustering(emb, num_clusters=3, max_exact_points=3, threshold=2.5)
+    assert len(set(labels)) == 3
+
+
+def test_zero_radius_compression_terminates_and_selects_unique_source_rows():
+    from subprocess import run
+    import sys
+
+    # Dot product just below 1: every row is covered down to 1e-6, but not at zero.
+    # Run out of process so an accidental eps *= 2 at zero becomes a bounded failure.
+    run([sys.executable, "-c", """
+import numpy as np
+from src.core.qwen3.diarize_clustering import _micro_cluster_compress
+emb = np.tile(np.array([np.nextafter(np.float32(1), np.float32(0)), 0], dtype=np.float32), (8, 1))
+centers, mapping, eps = _micro_cluster_compress(emb, 3, 0.9, floor=3)
+assert eps == 0.0, eps
+assert len(centers) == 3
+assert mapping[:3].tolist() == [0, 1, 2], mapping
+"""], check=True, timeout=10)
+
+
 # ==================== compute_titanet_embedding ====================
 
 
