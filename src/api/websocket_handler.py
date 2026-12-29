@@ -935,8 +935,11 @@ class WebSocketHandler:
                 "status": "received"
             })
             
-            # 检查是否所有分片都已接收
-            if session["received_chunks"] == session["total_chunks"]:
+            # An explicit finalize may already have cleaned up while the chunk ACK was in flight.
+            if (
+                session["received_chunks"] == session["total_chunks"]
+                and self.upload_sessions.get(task_id) is session
+            ):
                 await self._finalize_chunked_upload(websocket, task_id)
                 
         except Exception as e:
@@ -945,11 +948,18 @@ class WebSocketHandler:
     
     async def _finalize_chunked_upload(self, websocket: WebSocketServerProtocol, task_id: str):
         """完成分片上传"""
-        try:
-            session = self.upload_sessions[task_id]
-            session["last_activity_at"] = time.time()
-            session["state"] = "finalizing"
+        from src.core.task_manager import task_manager, QueueFullError
 
+        session = self.upload_sessions[task_id]
+        # Claim before hashing, publishing, or any other yield to another connection.
+        if session.get("state") == "finalizing":
+            logger.info("FINALIZE-IN-PROGRESS task_id={}", task_id)
+            await self._send_error(websocket, "finalize_in_progress", "上传正在完成，请勿重复提交")
+            return
+        session["last_activity_at"] = time.time()
+        session["state"] = "finalizing"
+
+        try:
             logger.info(f"完成分片上传: {task_id}, 验证文件完整性...")
 
             # 将流式 MD5 移出事件循环，避免大文件校验阻塞所有 WebSocket 连接。
@@ -1067,28 +1077,8 @@ class WebSocketHandler:
                 )
 
             # 创建任务 + 提交队列
-            from src.core.task_manager import task_manager, QueueFullError
-            task = await task_manager.create_task(request, task_id=task_id)
-
-            session["state"] = "finalizing"
-            try:
-                queue_info = await task_manager.submit_task(task_id, file_path)
-            except QueueFullError as qe:
-                # 准入控制拒绝：保留 session + 已落地文件，客户端据 retry_after 退避后
-                # 发 finalize_upload 重试（不重传大文件）。self.tasks 回滚已在 task_manager 完成。
-                session["state"] = "ready"
-                session["last_activity_at"] = time.time()
-                logger.warning(f"分片任务入队被拒(queue_full): {task_id}, retry_after={qe.retry_after}s")
-                await self._send_message(websocket, "queue_full", {
-                    "task_id": task_id,
-                    "retry_after": qe.retry_after,
-                    "queue_size": qe.queue_size,
-                    "max_queue_size": qe.max_queue_size,
-                    # 兼容: 老客户端能识别的 error 形态 + 结构化字段（codex: 新消息类型别被旧客户端忽略）
-                    "error": "queue_full",
-                    "message": str(qe),
-                })
-                return
+            await task_manager.create_task(request, task_id=task_id)
+            queue_info = await task_manager.submit_task(task_id, file_path)
 
             # 提交成功：标记 submitted，清理 session（temp 删，finalized 文件交给 task 接管不删）
             session["state"] = "submitted"
@@ -1115,12 +1105,24 @@ class WebSocketHandler:
 
             logger.info(f"分片上传完成: {task_id}, 文件: {session['file_name']}")
 
+        except QueueFullError as qe:
+            # Relinquish the claim before replying; a failed send must not clean up a new owner.
+            session["state"] = "ready"
+            session["last_activity_at"] = time.time()
+            logger.warning(f"分片任务入队被拒(queue_full): {task_id}, retry_after={qe.retry_after}s")
+            await self._send_message(websocket, "queue_full", {
+                "task_id": task_id,
+                "retry_after": qe.retry_after,
+                "queue_size": qe.queue_size,
+                "max_queue_size": qe.max_queue_size,
+                "error": "queue_full",
+                "message": str(qe),
+            })
         except Exception as e:
             logger.error(f"完成分片上传失败: {e}")
             # 错误分级(codex): 提交成功后(submitted)绝不删最终文件——任务要用它；
             # 提交前的真错误 → 清 session(含 temp + 已落地文件)，防泄漏。
-            submitted = self.upload_sessions.get(task_id, {}).get("state") == "submitted"
-            if not submitted:
+            if session["state"] != "submitted":
                 await self._cleanup_upload_session(task_id, delete_finalized=True)
             await self._send_error(websocket, "finalize_error", str(e))
 

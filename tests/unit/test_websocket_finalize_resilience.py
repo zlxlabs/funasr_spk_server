@@ -11,12 +11,16 @@
 
 mock task_manager / save_uploaded_file / db_manager 隔离。
 """
+import asyncio
 import hashlib
+import json
 import shutil
 import time
+from types import SimpleNamespace
 from unittest.mock import patch, AsyncMock, MagicMock
 
 import pytest
+from loguru import logger
 
 from src.api.websocket_handler import WebSocketHandler
 from src.core.task_manager import QueueFullError
@@ -156,6 +160,60 @@ class TestRealErrorCleansUp:
 
 
 class TestFinalizeUploadIdempotent:
+    @pytest.mark.asyncio
+    async def test_two_connections_finalize_only_enqueue_once(self, handler, tmp_path, monkeypatch):
+        from src.core.config import config
+        from src.core.task_manager import TaskManager
+
+        task_id, _ = setup_session(handler, tmp_path)
+        handler.upload_sessions[task_id]["engine"] = "funasr"
+        monkeypatch.setattr(config.transcription, "default_engine", "funasr")
+        monkeypatch.setattr(config.server, "upload_dir", str(tmp_path / "uploads"))
+        manager = TaskManager()
+        monkeypatch.setattr("src.core.task_manager.task_manager", manager)
+        first_in_submit = asyncio.Event()
+        contender_replied_or_submitted = asyncio.Event()
+        created = []
+        submit = manager.submit_task
+
+        async def observe_submit(task_id, file_path):
+            created.append(manager.get_task(task_id))
+            (first_in_submit if len(created) == 1 else contender_replied_or_submitted).set()
+            return await submit(task_id, file_path)
+
+        async def capture_contender(payload):
+            contender_replied_or_submitted.set()
+
+        monkeypatch.setattr(manager, "submit_task", observe_submit)
+        first = SimpleNamespace(send=AsyncMock())
+        contender = SimpleNamespace(send=AsyncMock(side_effect=capture_contender))
+        handler.connections.update(first=first, contender=contender)
+        requests = []
+        received_logs = []
+        sink = logger.add(received_logs.append, format="{message}")
+        finalize = {"type": "finalize_upload", "data": {"task_id": task_id}}
+        try:
+            async with manager._queue_lock:
+                requests.append(asyncio.create_task(handler._handle_message(first, "first", finalize)))
+                await asyncio.wait_for(first_in_submit.wait(), timeout=2)
+                requests.append(asyncio.create_task(handler._handle_message(contender, "contender", finalize)))
+                await asyncio.wait_for(contender_replied_or_submitted.wait(), timeout=2)
+        finally:
+            logger.remove(sink)
+            await asyncio.wait_for(asyncio.gather(*requests), timeout=2)
+
+        assert manager.task_queue.qsize() == 1
+        assert manager.task_queue.get_nowait() == task_id
+        assert manager.get_task(task_id) is created[0]
+        assert len(created) == 1
+        response = json.loads(contender.send.await_args.args[0])
+        assert response["type"] == "error"
+        assert response["data"]["error"] == "finalize_in_progress"
+        assert any(f"FINALIZE-IN-PROGRESS task_id={task_id}" in record for record in received_logs)
+        await handler._handle_message(contender, "contender", finalize)
+        assert json.loads(contender.send.await_args.args[0])["type"] == "task_status"
+        assert manager.task_queue.empty()
+
     @pytest.mark.asyncio
     async def test_retry_when_already_submitted_returns_status(self, handler, fake_ws):
         """已提交：session 已清，task 仍在 → 回 task_status，不二次提交"""
