@@ -23,7 +23,8 @@ from unittest.mock import patch, AsyncMock, MagicMock
 
 import pytest
 
-from src.api.websocket_handler import WebSocketHandler
+from src.api.websocket_handler import UploadSession, WebSocketHandler
+from src.models.schemas import FileUploadRequest, TranscribeOptions
 
 
 @pytest.fixture
@@ -44,15 +45,12 @@ def make_uploading_session(handler, tmp_path, *, total_chunks=2, chunk_size=4):
     temp = tmp_path / "chunk.bin"
     temp.write_bytes(b"")  # r+b 要求文件存在
     task_id = "task-chunk"
+    request = FileUploadRequest(file_name="a.wav", file_size=64, file_hash="deadbeef", force_refresh=True)
     handler.upload_sessions[task_id] = {
-        "task_id": task_id, "file_name": "a.wav", "file_size": 64,
-        "file_hash": "deadbeef",
+        "upload": UploadSession(task_id, request, "qwen3", TranscribeOptions()),
         "chunk_size": chunk_size, "total_chunks": total_chunks, "received_chunks": 0,
         "temp_file_path": str(temp), "chunks_received": set(),
-        "output_format": "json", "force_refresh": True,
-        "connection_id": "c1", "engine": "qwen3", "language": None,
-        "diarize": True, "word_align": None,
-        "state": "uploading", "created_at": time.time(),
+        "state": "uploading", "last_activity_at": time.time(),
         "finalized_file_path": None,
     }
     return task_id, temp

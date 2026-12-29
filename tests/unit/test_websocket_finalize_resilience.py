@@ -21,7 +21,8 @@ from unittest.mock import patch, AsyncMock, MagicMock
 import pytest
 from loguru import logger
 
-from src.api.websocket_handler import WebSocketHandler
+from src.api.websocket_handler import UploadSession, WebSocketHandler
+from src.models.schemas import FileUploadRequest, TranscribeOptions
 from src.core.task_manager import QueueFullError
 
 
@@ -38,20 +39,20 @@ def fake_ws():
     return ws
 
 
-def setup_session(handler, tmp_path, content=b"hello-world-audio", state="uploading", terms=None):
+def setup_session(handler, tmp_path, content=b"hello-world-audio", state="uploading", terms=None, *, force_refresh=True):
     """构造一个分片已收齐、hash 匹配的 session（force_refresh 跳过缓存分支）"""
     temp = tmp_path / "chunk.bin"
     temp.write_bytes(content)
     task_id = "task-xyz"
+    request = FileUploadRequest(
+        file_name="a.wav", file_size=len(content), file_hash=hashlib.md5(content).hexdigest(),
+        engine="qwen3", force_refresh=force_refresh, terms=list(terms or []),
+    )
     handler.upload_sessions[task_id] = {
-        "task_id": task_id, "file_name": "a.wav", "file_size": len(content),
-        "file_hash": hashlib.md5(content).hexdigest(),
+        "upload": UploadSession(task_id, request, "qwen3", TranscribeOptions(terms=list(request.terms))),
         "chunk_size": 1024, "total_chunks": 1, "received_chunks": 1,
-        "temp_file_path": str(temp), "chunks_received": {0},
-        "output_format": "json", "force_refresh": True,
-        "connection_id": "c1", "engine": "qwen3", "language": None,
-        "diarize": True, "word_align": None, "terms": list(terms or []),
-        "state": state, "created_at": time.time(),
+        "temp_file_path": str(temp), "chunks_received": {0}, "finalized_file_path": None,
+        "state": state, "last_activity_at": time.time(),
     }
     return task_id, temp
 
@@ -105,7 +106,7 @@ async def test_queue_full_session_owns_shared_upload_after_cancelled_worker_exit
 ):
     from src.core.config import config
     from src.core.task_manager import TaskManager
-    from src.models.schemas import FileUploadRequest, TranscriptionResult
+    from src.models.schemas import TranscriptionResult
 
     task_id, temp = setup_session(handler, tmp_path)
     session = handler.upload_sessions[task_id]
@@ -117,7 +118,8 @@ async def test_queue_full_session_owns_shared_upload_after_cancelled_worker_exit
     monkeypatch.setattr(config.transcription, "delete_after_transcription", True)
     monkeypatch.setattr(config.server, "upload_dir", str(tmp_path))
     active = await manager.create_task(FileUploadRequest(
-        file_name="a.wav", file_hash=session["file_hash"], file_size=session["file_size"],
+        file_name="a.wav", file_hash=session["upload"].request.file_hash,
+        file_size=session["upload"].request.file_size,
         force_refresh=True,
     ))
     path = tmp_path / f"{active.file_hash}.wav"
@@ -201,15 +203,10 @@ class TestQueueFullMapping:
     async def test_queue_full_finalize_retry_preserves_terms_and_reuses_file(
         self, handler, fake_ws, tmp_path, monkeypatch,
     ):
-        from src.models.schemas import FileUploadRequest, TranscribeOptions, TranscriptionTask
+        from src.models.schemas import TranscriptionTask
 
-        task_id, temp = setup_session(handler, tmp_path, terms=["Alpha", "Beta"])
-        request = FileUploadRequest(
-            file_name="a.wav", file_size=len(b"hello-world-audio"),
-            file_hash=hashlib.md5(b"hello-world-audio").hexdigest(),
-            engine="qwen3", terms=["Alpha", "Beta"],
-        )
-        handler.upload_sessions[task_id]["request"] = request
+        task_id, temp = setup_session(handler, tmp_path, terms=["Alpha", "Beta"], force_refresh=False)
+        request = handler.upload_sessions[task_id]["upload"].request
         upload_dir = tmp_path / "uploads"
         monkeypatch.setattr("src.core.config.config.server.upload_dir", str(upload_dir))
         final = upload_dir / f"{request.file_hash}.wav"
@@ -227,7 +224,7 @@ class TestQueueFullMapping:
             return task
 
         with patch("src.core.task_manager.task_manager") as tm, \
-             patch("src.api.websocket_handler.shutil.copyfile", wraps=shutil.copyfile) as copied, \
+             patch("src.utils.file_utils.shutil.copyfile", wraps=shutil.copyfile) as copied, \
              patch.object(handler, "_send_message", new=AsyncMock()), \
              patch.object(handler, "_send_error", new=AsyncMock()):
             tm.create_task = AsyncMock(side_effect=create_task)
@@ -236,7 +233,7 @@ class TestQueueFullMapping:
             ])
             await handler._handle_finalize_upload(fake_ws, task_id)
             assert handler.upload_sessions[task_id]["state"] == "ready"
-            assert handler.upload_sessions[task_id]["terms"] == ["Alpha", "Beta"]
+            assert handler.upload_sessions[task_id]["upload"].options.terms == ["Alpha", "Beta"]
             await handler._handle_finalize_upload(fake_ws, task_id)
 
         assert len(created) == 2
@@ -336,8 +333,8 @@ class TestSessionSweep:
         from src.core.config import config
         temp = tmp_path / "old.bin"; temp.write_bytes(b"x")
         handler.upload_sessions["old"] = {
-            "task_id": "old", "temp_file_path": str(temp),
-            "created_at": time.time() - (config.transcription.upload_session_ttl_seconds + 100),
+            "temp_file_path": str(temp), "state": "uploading",
+            "last_activity_at": time.time() - (config.transcription.upload_session_ttl_seconds + 100),
         }
         handler._sweep_upload_sessions()
         assert "old" not in handler.upload_sessions
@@ -346,8 +343,8 @@ class TestSessionSweep:
     def test_sweep_keeps_fresh_session(self, handler, tmp_path):
         temp = tmp_path / "fresh.bin"; temp.write_bytes(b"x")
         handler.upload_sessions["fresh"] = {
-            "task_id": "fresh", "temp_file_path": str(temp),
-            "created_at": time.time(),
+            "temp_file_path": str(temp), "state": "uploading",
+            "last_activity_at": time.time(),
         }
         handler._sweep_upload_sessions()
         assert "fresh" in handler.upload_sessions

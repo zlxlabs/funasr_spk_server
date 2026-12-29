@@ -13,7 +13,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from loguru import logger
 
-from src.api.websocket_handler import WebSocketHandler
+from src.api.websocket_handler import UploadSession, WebSocketHandler
+from src.models.schemas import FileUploadRequest, TranscribeOptions
 
 
 @pytest.fixture
@@ -168,26 +169,17 @@ async def test_finalize_hash_runs_off_event_loop_and_mismatch_cleans_session(
     temp_path = tmp_path / "chunk-upload.tmp"
     temp_path.write_bytes(content)
     task_id = "task-finalize-hash"
+    request = FileUploadRequest(
+        file_name="audio.wav", file_size=len(content), file_hash="0" * 32, force_refresh=True,
+    )
     handler.upload_sessions[task_id] = {
-        "task_id": task_id,
-        "file_name": "audio.wav",
-        "file_size": len(content),
-        "file_hash": "0" * 32,
+        "upload": UploadSession(task_id, request, "funasr", TranscribeOptions()),
         "chunk_size": len(content),
         "total_chunks": 1,
         "received_chunks": 1,
         "temp_file_path": str(temp_path),
         "chunks_received": {0},
-        "output_format": "json",
-        "force_refresh": True,
-        "connection_id": "conn-upload",
-        "engine": "funasr",
-        "language": None,
-        "diarize": True,
-        "word_align": None,
-        "terms": [],
         "state": "ready",
-        "created_at": time.time(),
         "last_activity_at": time.time() - 10,
         "finalized_file_path": None,
     }
@@ -228,32 +220,24 @@ async def test_queue_full_receipt_refreshes_session_activity(websocket, tmp_path
     temp_path = tmp_path / "queue-full.tmp"
     temp_path.write_bytes(content)
     task_id = "task-queue-full"
+    request = FileUploadRequest(
+        file_name="audio.wav", file_size=len(content),
+        file_hash=hashlib.md5(content).hexdigest(), force_refresh=True,
+    )
     session = {
-        "task_id": task_id,
-        "file_name": "audio.wav",
-        "file_size": len(content),
-        "file_hash": hashlib.md5(content).hexdigest(),
+        "upload": UploadSession(task_id, request, "funasr", TranscribeOptions()),
         "chunk_size": len(content),
         "total_chunks": 1,
         "received_chunks": 1,
         "temp_file_path": str(temp_path),
         "chunks_received": {0},
-        "output_format": "json",
-        "force_refresh": True,
-        "connection_id": "conn-upload",
-        "engine": "funasr",
-        "language": None,
-        "diarize": True,
-        "word_align": None,
-        "terms": [],
         "state": "ready",
-        "created_at": time.time() - 100,
         "last_activity_at": time.time() - 100,
         "finalized_file_path": None,
     }
     handler = WebSocketHandler()
     handler.upload_sessions[task_id] = session
-    final_path = tmp_path / f"{session['file_hash']}.wav"
+    final_path = tmp_path / f"{request.file_hash}.wav"
     task_manager = TaskManager()
     queue_capacity = task_manager.task_queue.maxsize
     assert queue_capacity > 0
@@ -317,7 +301,7 @@ async def test_queue_full_receipt_refreshes_session_activity(websocket, tmp_path
 async def test_sweep_uses_recent_activity_and_skips_active_finalize(
     websocket, tmp_path
 ):
-    """创建时间超 TTL 但有活动的会话保留；无活动清理，finalize 中跳过。"""
+    """保留近期活跃的会话，清理无活动的会话，finalize 中跳过。"""
     from src.core.config import config
 
     handler = WebSocketHandler()
@@ -330,10 +314,7 @@ async def test_sweep_uses_recent_activity_and_skips_active_finalize(
         path = tmp_path / f"{task_id}.bin"
         path.write_bytes(b"data")
         handler.upload_sessions[task_id] = {
-            "task_id": task_id,
-            "file_hash": task_id,
             "temp_file_path": str(path),
-            "created_at": time.time() - ttl - 100,
             "last_activity_at": time.time() - activity_age,
             "state": state,
         }

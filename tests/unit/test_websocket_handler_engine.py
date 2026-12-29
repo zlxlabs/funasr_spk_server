@@ -4,13 +4,13 @@ PR1 — websocket_handler engine 字段透传测试
 验证：
 1. 单文件上传：cache 查询时把 engine 传给 db_manager
 2. 分片上传：session 字典记录 engine
-3. 分片上传完成：重建 FileUploadRequest 时带上 engine
+3. 分片上传完成：提交时沿用原始 FileUploadRequest
 """
 from unittest.mock import patch, AsyncMock, MagicMock
 
 import pytest
 
-from src.api.websocket_handler import WebSocketHandler
+from src.api.websocket_handler import UploadSession, WebSocketHandler
 from src.models.schemas import FileUploadRequest, TranscribeOptions, TranscriptionTask
 
 
@@ -29,19 +29,21 @@ def fake_websocket():
 
 class TestChunkedUploadSessionCapturesEngine:
     @pytest.mark.asyncio
-    async def test_session_captures_engine_field(self, handler: WebSocketHandler, fake_websocket):
+    async def test_session_captures_engine_field(self, handler: WebSocketHandler, fake_websocket, monkeypatch):
+        monkeypatch.setattr("src.core.config.config.transcription.default_engine", "qwen3")
         data = {
             "file_name": "x.wav",
             "file_size": 10000,
             "file_hash": "h-x",
             "total_chunks": 1,
-            "engine": "qwen3",
+            "engine": "qwen3", "upload_mode": "chunked", "force_refresh": True,
         }
-        await handler._handle_chunked_upload_request(fake_websocket, "conn-1", data, request=FileUploadRequest(**data))
-        # 应该新建一个 session
+        await handler._handle_upload_request(fake_websocket, "conn-1", data)
         assert len(handler.upload_sessions) == 1
-        session = next(iter(handler.upload_sessions.values()))
-        assert session.get("engine") == "qwen3"
+        session = next(iter(handler.upload_sessions.values()))["upload"]
+        assert session.request.engine == "qwen3"
+        assert session.engine == "qwen3"
+        await handler._cleanup_upload_session(session.task_id)
 
     @pytest.mark.asyncio
     async def test_session_engine_defaults_to_none_when_missing(self, handler: WebSocketHandler, fake_websocket):
@@ -49,11 +51,12 @@ class TestChunkedUploadSessionCapturesEngine:
             "file_name": "x.wav",
             "file_size": 10000,
             "file_hash": "h-x",
-            "total_chunks": 1,
+            "total_chunks": 1, "upload_mode": "chunked", "force_refresh": True,
         }
-        await handler._handle_chunked_upload_request(fake_websocket, "conn-1", data, request=FileUploadRequest(**data))
-        session = next(iter(handler.upload_sessions.values()))
-        assert session.get("engine") is None
+        await handler._handle_upload_request(fake_websocket, "conn-1", data)
+        session = next(iter(handler.upload_sessions.values()))["upload"]
+        assert session.request.engine is None
+        await handler._cleanup_upload_session(session.task_id)
 
 
 class TestSingleUploadCacheLookupPassesEngine:
@@ -122,10 +125,8 @@ async def test_nonempty_terms_skip_chunked_finalize_cache_lookup(handler, fake_w
     task = TranscriptionTask(task_id="t-ch-terms", file_name="x.wav", file_path="", file_size=1,
                              file_hash="h-terms", options=TranscribeOptions(terms=["Alpha"]))
     handler.upload_sessions["t-ch-terms"] = {
-        "task_id": "t-ch-terms", "file_name": "x.wav", "file_size": 1, "file_hash": "h-terms",
-        "temp_file_path": str(temp_file), "finalized_file_path": str(temp_file), "force_refresh": False,
-        "output_format": "json", "engine": None, "language": None, "diarize": True,
-        "word_align": None, "terms": ["Alpha"], "request": request,
+        "upload": UploadSession("t-ch-terms", request, "funasr", TranscribeOptions(terms=["Alpha"])),
+        "temp_file_path": str(temp_file), "finalized_file_path": str(temp_file),
         "state": "uploading", "received_chunks": 1, "total_chunks": 1,
     }
     with patch.object(handler, "_calculate_file_hash", return_value="h-terms"), \
@@ -137,5 +138,6 @@ async def test_nonempty_terms_skip_chunked_finalize_cache_lookup(handler, fake_w
         mock_tm.create_task = AsyncMock(return_value=task)
         mock_tm.submit_task = AsyncMock(return_value=None)
         await handler._finalize_chunked_upload(fake_websocket, "t-ch-terms")
+    mock_tm.create_task.assert_awaited_once_with(request, task_id="t-ch-terms")
     db.get_cached_result.assert_not_called()
     params.assert_not_called()

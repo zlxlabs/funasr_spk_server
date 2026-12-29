@@ -62,10 +62,12 @@ async def test_chunked_session_captures_language(fake_ws):
         "file_hash": "h-x",
         "total_chunks": 1,
         "language": "kor",
+        "upload_mode": "chunked", "force_refresh": True,
     }
-    await handler._handle_chunked_upload_request(fake_ws, "conn-1", data, request=FileUploadRequest(**data))
-    session = next(iter(handler.upload_sessions.values()))
-    assert session.get("language") == "kor"
+    await handler._handle_upload_request(fake_ws, "conn-1", data)
+    session = next(iter(handler.upload_sessions.values()))["upload"]
+    assert session.options.language == "kor"
+    await handler._cleanup_upload_session(session.task_id)
 
 
 # ==================== pool transcribe 转发 language ====================
