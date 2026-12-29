@@ -101,15 +101,28 @@ def _env_diarize_backend_override() -> str | None:
     Only an automatic sherpa selection keeps the legacy bare recipe. Any ort_*
     diarizer (whether forced or auto-detected, e.g. CUDA auto-selecting ort_cuda)
     and any explicit runtime override must carry a distinct recipe tag.
+
+    Real Config instances resolve through ``resolve_runtime()``. Test doubles that
+    replace ``config`` with a SimpleNamespace have no resolver; those fall back to
+    ``detect_runtime`` using whatever ``runtime`` / ``qwen3.diarize_backend`` they carry.
     """
     from src.core.config import config
 
-    resolved = config.resolve_runtime().recommend_diarize_backend()
+    if hasattr(config, "resolve_runtime"):
+        runtime = config.resolve_runtime()
+    else:
+        runtime = detect_runtime(
+            getattr(config, "runtime", None),
+            diarize_backend=getattr(getattr(config, "qwen3", None), "diarize_backend", None),
+        )
+    resolved = runtime.recommend_diarize_backend()
     if resolved != "sherpa":
         return resolved
-    if config.runtime in _RUNTIMES:
+    if getattr(config, "runtime", None) in _RUNTIMES:
         return resolved
-    return normalize_diarize_backend(config.qwen3.diarize_backend)
+    return normalize_diarize_backend(
+        getattr(getattr(config, "qwen3", None), "diarize_backend", None)
+    )
 
 
 def _recommend_num_threads_for_vcpu(vcpu: int) -> int:
@@ -216,12 +229,24 @@ def normalize_runtime_override(value: str) -> str:
     return forced if not forced or forced in _RUNTIMES else "unknown"
 
 
-def detect_runtime(forced: str | None = None, *, diarize_backend: str = "auto") -> RuntimeEnvironment:
-    """Use explicit parsed settings, or the process config for existing callers."""
+def detect_runtime(forced: str | None = None, *, diarize_backend: str | None = "auto") -> RuntimeEnvironment:
+    """Use explicit parsed settings, or the process config for existing callers.
+
+    ``forced is None`` on a real Config still delegates to ``resolve_runtime()``.
+    A stand-in without that method (SimpleNamespace test doubles) uses its own
+    ``runtime`` / ``qwen3.diarize_backend`` attributes, then hardware detection.
+    """
+    if diarize_backend is None:
+        diarize_backend = "auto"
     if forced is None:
         from src.core.config import config
 
-        return config.resolve_runtime()
+        if hasattr(config, "resolve_runtime"):
+            return config.resolve_runtime()
+        forced = getattr(config, "runtime", None) or ""
+        stub_backend = getattr(getattr(config, "qwen3", None), "diarize_backend", None)
+        if stub_backend:
+            diarize_backend = stub_backend
     if forced in _RUNTIMES:
         return _RUNTIMES[forced](diarize_backend=diarize_backend)
     if sys.platform == "darwin":
