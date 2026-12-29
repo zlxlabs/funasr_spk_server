@@ -9,7 +9,9 @@
 两条路径:
 1. 精确路径 (n <= max_exact_points 或 max_exact_points <= 0): cosine pdist +
    linkage + fcluster, 与抽出前的实现逐位一致 — 全部既有单测与 <= 3h 音频不受影响。
-2. 超长路径: 全量紧半径微簇压缩，再对微簇中心精确聚类。
+2. 超长路径: 全量紧半径微簇压缩，再对微簇中心精确聚类。固定簇数时压缩保留了
+   `min(num_clusters, max_points)` 个代表点下限，精确切簇按 `n - k` 次合并走
+   linkage 行 (距离平局不会塌成更少簇)。
 
 diarize_ort.py 保留 `from src.core.qwen3.diarize_clustering import fast_clustering`
 re-export, 既有 `from src.core.qwen3.diarize_ort import fast_clustering` 导入零破坏。
@@ -31,6 +33,41 @@ DEFAULT_MAX_EXACT_POINTS = 8000
 _ASSIGN_CHUNK_ROWS = 4096
 
 
+def _cut_fixed_clusters(
+    linkage_matrix: np.ndarray, n: int, num_clusters: int
+) -> np.ndarray:
+    """Cut a linkage matrix into exactly ``min(num_clusters, n)`` flat clusters.
+
+    ``fcluster(..., criterion="maxclust")`` picks one global distance threshold, so
+    equal merge distances are all applied at once and can return fewer clusters than
+    requested (e.g. four equidistant speakers collapse into one). Keep the threshold
+    cut when it already yields the requested count (bit-identical to the legacy path);
+    otherwise walk the linkage rows one merge at a time until ``n - k`` merges are
+    applied, which always leaves exactly ``k`` clusters (ties broken by row order).
+    """
+    from scipy.cluster.hierarchy import fcluster
+
+    target = max(1, min(int(num_clusters), n))
+    labels = fcluster(linkage_matrix, t=target, criterion="maxclust")
+    if len(np.unique(labels)) == target:
+        return labels
+
+    parent = np.arange(2 * n - 1)
+
+    def find(node: int) -> int:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    for row in range(n - target):
+        left, right = int(linkage_matrix[row, 0]), int(linkage_matrix[row, 1])
+        root = find(left)
+        parent[find(right)] = root
+        parent[n + row] = root
+    return np.array([find(i) for i in range(n)])
+
+
 def _exact_cluster(
     embeddings: np.ndarray,
     num_clusters: Optional[int],
@@ -40,6 +77,7 @@ def _exact_cluster(
     """精确路径: cosine pdist + linkage + fcluster, 连续 remap 成 0..K-1 int32.
 
     临时距离矩阵随本函数作用域释放 (子采样路径下只有代表点规模, 不再是全量 N^2)。
+    固定簇数走 :func:`_cut_fixed_clusters`, 避免距离平局时塌成少于请求的簇数。
     """
     from scipy.cluster.hierarchy import fcluster, linkage
     from scipy.spatial.distance import pdist
@@ -49,7 +87,7 @@ def _exact_cluster(
     dist = pdist(embeddings.astype(np.float64), metric="cosine")
     Z = linkage(dist, method=method)
     if num_clusters is not None:
-        labels = fcluster(Z, t=num_clusters, criterion="maxclust")
+        labels = _cut_fixed_clusters(Z, len(embeddings), int(num_clusters))
     else:
         labels = fcluster(Z, t=threshold, criterion="distance")
     uniq = np.unique(labels)
@@ -58,11 +96,20 @@ def _exact_cluster(
 
 
 def _micro_cluster_compress(
-    embeddings: np.ndarray, max_points: int, threshold: float
+    embeddings: np.ndarray,
+    max_points: int,
+    threshold: float,
+    min_centers: int = 1,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """顺序覆盖所有样本；规模过大时逐步合并中心，最终以最远点限制规模。"""
+    """顺序覆盖所有样本；规模过大时逐步合并中心，最终以最远点限制规模。
+
+    ``min_centers`` 是固定簇数模式的代表点下限: 初始紧半径覆盖或扩半径合并一旦会
+    跌破该下限就停手 (必要时保留原样本交给最远点采样), 保证下游精确聚类仍能切出
+    请求的簇数。
+    """
     eps = min(0.05, max(threshold * 0.1, 1e-3))
     limit = max(eps, threshold * 0.5)
+    floor = max(1, min(int(min_centers), len(embeddings), max_points))
 
     def cover(points: np.ndarray, radius: float) -> tuple[np.ndarray, np.ndarray]:
         """按输入顺序建立固定中心，批量处理已覆盖点。"""
@@ -92,10 +139,17 @@ def _micro_cluster_compress(
         return centers[:count], mapping
 
     centers, mapping = cover(embeddings, eps)
+    if len(centers) < floor:
+        # 紧半径已把不同说话人并掉: 放弃压缩, 原样本直接交给最远点采样限规模。
+        centers = embeddings
+        mapping = np.arange(len(embeddings), dtype=np.int32)
     while len(centers) > max_points and eps < limit:
-        eps = min(eps * 2, limit)
-        centers, remap = cover(centers, eps)
-        mapping = remap[mapping]
+        next_eps = min(eps * 2, limit)
+        merged, remap = cover(centers, next_eps)
+        if len(merged) < floor:
+            break
+        eps = next_eps
+        centers, mapping = merged, remap[mapping]
     if len(centers) > max_points:
         # 最远点采样确定性覆盖方向，再分块映射全部中心。
         chosen = np.empty(max_points, dtype=np.int32)
@@ -128,6 +182,7 @@ def fast_clustering(
     Args:
         embeddings: (N, D) float32, 建议 L2-normalized.
         num_clusters: 固定簇数; None 时按 threshold 截断.
+            固定时 threshold 不参与切簇: 代表点下限与切簇次数都按请求簇数算.
         threshold: distance > threshold 时停止合并. cosine distance ∈ [0, 2].
         method: scipy.cluster.hierarchy.linkage method.
             - "complete" (默认): 最远距离合并, 与 sherpa HCLUST_METHOD_COMPLETE 一致
@@ -148,7 +203,11 @@ def fast_clustering(
 
     normed = embeddings.astype(np.float32)
     normed /= np.maximum(np.linalg.norm(normed, axis=1, keepdims=True), 1e-12)
-    centers, mapping, eps = _micro_cluster_compress(normed, max_exact_points, threshold)
+    # 固定簇数模式下 threshold 本应被忽略：代表点不得被压到请求簇数以下。
+    min_centers = max(1, min(int(num_clusters), n)) if num_clusters is not None else 1
+    centers, mapping, eps = _micro_cluster_compress(
+        normed, max_exact_points, threshold, min_centers
+    )
     micro_labels = _exact_cluster(centers, num_clusters, threshold, method)
     _, labels = np.unique(micro_labels[mapping], return_inverse=True)
     labels = labels.astype(np.int32)

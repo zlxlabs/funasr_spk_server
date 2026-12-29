@@ -80,6 +80,76 @@ def test_fast_clustering_labels_are_zero_based_contiguous():
     assert s == set(range(len(s)))
 
 
+# ==================== 固定簇数: 超长音频微簇压缩不得压掉请求的簇数 ====================
+
+
+def _two_speaker_embeddings(
+    n_per: int, sep_cos_dist: float, spread: float, seed: int = 0
+) -> np.ndarray:
+    """两个说话人簇: 簇间余弦距离 sep_cos_dist, 簇内按 spread 扰动."""
+    rng = np.random.RandomState(seed)
+    dim = 8
+    first = np.zeros(dim)
+    first[0] = 1.0
+    theta = np.arccos(1.0 - sep_cos_dist)
+    second = np.zeros(dim)
+    second[0] = np.cos(theta)
+    second[1] = np.sin(theta)
+    points = []
+    for center in (first, second):
+        for _ in range(n_per):
+            vec = center + rng.randn(dim) * spread
+            points.append(vec / np.linalg.norm(vec))
+    return np.asarray(points, dtype=np.float32)
+
+
+def test_fixed_num_clusters_survives_tight_initial_micro_cover():
+    """两位说话人比初始紧半径更近时, 微簇压缩不得合并成 1 个代表点再静默塌成 1 簇."""
+    from src.core.qwen3.diarize_clustering import fast_clustering
+
+    emb = _two_speaker_embeddings(n_per=30, sep_cos_dist=0.02, spread=0.005)
+    labels = fast_clustering(emb, num_clusters=2, threshold=0.9, max_exact_points=8)
+
+    assert len(set(labels.tolist())) == 2
+    assert len(set(labels[:30].tolist())) == 1
+    assert len(set(labels[30:].tolist())) == 1
+    assert labels[0] != labels[30]
+
+
+def test_fixed_num_clusters_survives_eps_expansion():
+    """n > max_exact_points 且簇间距离 < threshold*0.5 时, 扩半径不得把代表点降到簇数以下."""
+    from src.core.qwen3.diarize_clustering import _micro_cluster_compress, fast_clustering
+
+    emb = _two_speaker_embeddings(n_per=60, sep_cos_dist=0.2, spread=0.12)
+    normed = emb / np.linalg.norm(emb, axis=1, keepdims=True)
+    centers, mapping, _eps = _micro_cluster_compress(
+        normed, max_points=2, threshold=0.9, min_centers=2
+    )
+    assert len(centers) >= 2
+    assert mapping.shape == (120,)
+
+    labels = fast_clustering(emb, num_clusters=2, threshold=0.9, max_exact_points=2)
+    assert len(set(labels.tolist())) == 2
+    assert labels[0] != labels[60]
+
+
+def test_exact_cluster_fixed_num_clusters_survives_distance_ties():
+    """4 个两两等距 (余弦距离恒为 1) 的 embedding: 距离平局不得把它们并成 1 簇."""
+    from src.core.qwen3.diarize_clustering import _exact_cluster, fast_clustering
+
+    emb = np.eye(4, 8, dtype=np.float32)
+    for requested in (2, 3, 4):
+        labels = _exact_cluster(emb, requested, threshold=0.9, method="complete")
+        assert len(set(labels.tolist())) == requested, (requested, labels)
+        assert labels.dtype == np.int32
+
+    labels = fast_clustering(emb, num_clusters=2)
+    assert len(set(labels.tolist())) == 2
+    # 请求簇数超出样本数/为 1 时按样本数封顶，不抛错也不多簇。
+    assert len(set(fast_clustering(emb, num_clusters=10).tolist())) == 4
+    assert len(set(fast_clustering(emb, num_clusters=1).tolist())) == 1
+
+
 # ==================== compute_titanet_embedding ====================
 
 
