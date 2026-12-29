@@ -58,7 +58,8 @@ async def test_partial_word_align_metadata_and_cache_are_demoted(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_partial_words_are_not_persisted_in_no_wa_cache(tmp_path):
+@pytest.mark.parametrize("word_split", [0, 1])
+async def test_partial_words_are_not_persisted_in_no_wa_cache(tmp_path, word_split):
     import json
     import sqlite3
     from src.core.database import DatabaseManager
@@ -79,7 +80,9 @@ async def test_partial_words_are_not_persisted_in_no_wa_cache(tmp_path):
         TranscriptionSegment(start_time=1, end_time=2, text="好", speaker="Speaker1")],
         speakers=["Speaker1"], processing_time=0.1)
     transcriber = MagicMock()
-    transcriber.transcribe = AsyncMock(return_value=(result, {"word_align": {"partial": True}}))
+    transcriber.transcribe = AsyncMock(return_value=(result, {
+        "word_align": {"partial": True}, "nospk_split": {"word_split": word_split},
+    }))
     with patch("src.core.transcriber_dispatch.resolve_transcriber", return_value=transcriber), \
          patch("src.core.task_manager.db_manager", db), \
          patch.object(mgr, "_notify_task_progress", new=AsyncMock()), \
@@ -88,11 +91,15 @@ async def test_partial_words_are_not_persisted_in_no_wa_cache(tmp_path):
 
     with sqlite3.connect(db.db_path) as conn:
         rows = conn.execute("SELECT engine, result FROM transcription_cache").fetchall()
-    assert len(rows) == 1
-    assert rows[0][0] == "qwen3"
-    assert all(segment.get("words") is None for segment in json.loads(rows[0][1])["segments"])
     cached = await db.get_cached_result(task.file_hash, engine="qwen3")
-    assert cached is not None
-    assert all(segment.words is None for segment in cached.segments)
+    if word_split:
+        assert rows == []
+        assert cached is None
+    else:
+        assert len(rows) == 1
+        assert rows[0][0] == "qwen3"
+        assert all(segment.get("words") is None for segment in json.loads(rows[0][1])["segments"])
+        assert cached is not None
+        assert all(segment.words is None for segment in cached.segments)
     assert task.result.segments[0].words
     assert result.segments[0].words

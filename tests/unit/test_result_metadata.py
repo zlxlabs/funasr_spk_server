@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from src.core.database import DatabaseManager
-from src.core.result_projection import build_result_metadata, project_result_nospk
+from src.core.result_projection import build_result_metadata
 from src.models.schemas import (
     TranscribeOptions,
     TranscriptionResult,
@@ -221,11 +221,7 @@ class TestFreshExitMetadata:
         )
         mgr.tasks[task.task_id] = task
         source = make_diarized_result("h")
-        returned = (source, []) if output_format == "json" else {
-            "format": "srt", "content": "1\ntext", "file_name": "x.wav", "file_hash": "h",
-            "duration": 10.0, "processing_time": 0.5, "raw_result": [], "segments": source.segments,
-        }
-        fake = MagicMock(transcribe=AsyncMock(return_value=returned))
+        fake = MagicMock(transcribe=AsyncMock(return_value=(source, [])))
         with patch("src.core.transcriber_dispatch.resolve_transcriber", return_value=fake), \
              patch.object(mgr, "_notify_task_progress", new=AsyncMock()), \
              patch.object(mgr, "_notify_task_complete", new=AsyncMock()), \
@@ -310,10 +306,9 @@ class TestCacheHitMetadata:
         f = tmp_path / "x.wav"
         f.write_bytes(b"\x00" * 10)
 
-        projected = project_result_nospk(make_diarized_result("h-ch"))
-        projected.metadata = {"projected": True}  # db 出口标记
+        source = make_diarized_result("h-ch")
         with patch("src.core.task_manager.db_manager") as mock_db:
-            mock_db.get_cached_result = AsyncMock(return_value=projected)
+            mock_db.get_cached_result = AsyncMock(return_value=source)
             with patch.object(mgr, "_notify_task_complete", new=AsyncMock()):
                 await mgr.submit_task("t-ch", str(f))
 
@@ -336,13 +331,9 @@ class TestCacheHitMetadata:
         f = tmp_path / "x.wav"
         f.write_bytes(b"\x00" * 10)
 
-        srt_hit = {
-            "format": "srt", "content": "1\n00:00:00,000 --> 00:00:05,000\n你好\n",
-            "file_name": "x.wav", "file_hash": "h-cs", "duration": 10.0,
-            "projected": True,
-        }
+        source = make_diarized_result("h-cs")
         with patch("src.core.task_manager.db_manager") as mock_db:
-            mock_db.get_cached_result = AsyncMock(return_value=srt_hit)
+            mock_db.get_cached_result = AsyncMock(return_value=source)
             with patch.object(mgr, "_notify_task_complete", new=AsyncMock()):
                 await mgr.submit_task("t-cs", str(f))
 
@@ -362,8 +353,14 @@ class TestProjectedServeCounter:
         await db.save_result(make_diarized_result("h-cnt"), raw_result=None, engine="qwen3")
         stats0 = await db.get_cache_stats()
         assert stats0.get("projected_serves") == 0
-        await db.get_cached_result(
-            "h-cnt", engine="qwen3+nospk", options=TranscribeOptions(diarize=False),
+        from src.core.task_manager import TaskManager
+
+        task = TranscriptionTask(
+            task_id="projected-cache", file_name="x.wav", file_path="", file_size=1,
+            file_hash="h-cnt", engine="qwen3", options=TranscribeOptions(diarize=False),
         )
+        with patch("src.core.task_manager.db_manager", db):
+            assert await TaskManager()._try_complete_from_cache(task)
+        assert task.result.metadata["projected"] is True
         stats1 = await db.get_cache_stats()
         assert stats1.get("projected_serves") == 1

@@ -122,9 +122,11 @@ async def test_srt_millisecond_rounding_and_second_carry(
             processing_time=0.1,
         )
         await database.save_result(cached_result, raw_result=raw_result)
-        result = await database.get_cached_result("srt-hash", output_format="srt")
+        from src.core.result_projection import segments_to_srt_text
+
+        result = await database.get_cached_result("srt-hash")
         assert result is not None
-        srt = result["content"]
+        srt = segments_to_srt_text(result.segments)
 
     assert "00:00:01,235 --> 00:00:01,000" in srt
     assert "00:00:00,000 --> 00:00:01,234" in srt

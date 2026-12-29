@@ -204,7 +204,7 @@ class TestCallSitesUseCacheParams:
             "file_hash": "match", "chunk_size": 8, "total_chunks": 1,
             "received_chunks": 1, "temp_file_path": str(temp_file),
             "chunks_received": {0}, "output_format": "json",
-            "force_refresh": False, "connection_id": "conn-1",
+            "force_refresh": False, "connection_id": "conn-1", "state": "uploading",
             "engine": "qwen3", "language": None, "diarize": False,
         }
         handler.upload_sessions["t-fin2"] = session

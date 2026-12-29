@@ -109,10 +109,11 @@ class TestSaveAndGetWithEngine:
         raw_result = {"sentence_info": [{"start": 0, "end": 1000, "text": "你好", "spk": 0}]}
         await db.save_result(result, raw_result=raw_result, engine="funasr")
 
-        cached = await db.get_cached_result("exact-srt", output_format="srt", engine="funasr")
+        from src.core.result_projection import segments_to_srt_text
 
-        assert cached["format"] == "srt"
-        assert "你好" in cached["content"]
+        cached = await db.get_cached_result("exact-srt", engine="funasr")
+        assert cached is not None
+        assert "Speaker1:你好" in segments_to_srt_text(cached.segments)
 
 
     @pytest.mark.asyncio
@@ -122,7 +123,7 @@ class TestSaveAndGetWithEngine:
         await db.init_db()
         result = make_result(file_hash="cross")
         await db.save_result(result, raw_result={"sentence_info": []}, engine="funasr")
-        assert await db.get_cached_result("cross", output_format="srt", engine="qwen3") is None
+        assert await db.get_cached_result("cross", engine="qwen3") is None
 
     @pytest.mark.asyncio
     async def test_cross_engine_prefers_exact_match_first(self, tmp_db_path: str):

@@ -1051,8 +1051,8 @@ class Qwen3DiarizeTranscriber:
             detection = await loop.run_in_executor(None, _detect_speech, audio_path, asr_result.duration, self)
 
         # Snap before word alignment, then reuse the same detection for splitting.
-        merged_segments, silence_stats = apply_silence_align_to_segments(
-            merged_segments, audio_path, asr_result.duration, self, detection,
+        merged_segments, silence_stats = await loop.run_in_executor(
+            None, apply_silence_align_to_segments, merged_segments, audio_path, asr_result.duration, self, detection,
         )
         if silence_stats.get("enabled"):
             if silence_stats.get("error"):

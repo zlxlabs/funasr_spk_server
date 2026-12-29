@@ -11,12 +11,15 @@
 
 mock task_manager / save_uploaded_file / db_manager 隔离。
 """
+import asyncio
 import hashlib
 import shutil
 import time
+from types import SimpleNamespace
 from unittest.mock import patch, AsyncMock, MagicMock
 
 import pytest
+from loguru import logger
 
 from src.api.websocket_handler import WebSocketHandler
 from src.core.task_manager import QueueFullError
@@ -58,6 +61,139 @@ def sent_types(send_msg_mock, send_err_mock):
     types = [c.args[1] for c in send_msg_mock.call_args_list if len(c.args) >= 2]
     errs = [c.args[1] for c in send_err_mock.call_args_list if len(c.args) >= 2]
     return types, errs
+
+
+@pytest.mark.asyncio
+async def test_double_finalize_claims_one_real_queue_slot(handler, fake_ws, tmp_path, monkeypatch):
+    from src.core.config import config
+    from src.core.task_manager import TaskManager
+
+    task_id, _ = setup_session(handler, tmp_path)
+    manager = TaskManager()
+    monkeypatch.setattr("src.core.task_manager.task_manager", manager)
+    monkeypatch.setattr(config.transcription, "default_engine", "qwen3")
+    monkeypatch.setattr(config.server, "upload_dir", str(tmp_path / "uploads"))
+    submitted = asyncio.Event()
+    release = asyncio.Event()
+    submit = manager.submit_task
+
+    async def blocked_submit(*args):
+        await submit(*args)
+        if not submitted.is_set():
+            submitted.set()
+            await release.wait()
+
+    monkeypatch.setattr(manager, "submit_task", blocked_submit)
+    records = []
+    sink = logger.add(records.append, format="{message}")
+    first = asyncio.create_task(handler._handle_finalize_upload(fake_ws, task_id))
+    try:
+        await asyncio.wait_for(submitted.wait(), 2)
+        await asyncio.wait_for(handler._handle_finalize_upload(MagicMock(send=AsyncMock()), task_id), 2)
+    finally:
+        release.set()
+        await asyncio.wait_for(first, 2)
+        logger.remove(sink)
+    assert manager.task_queue.qsize() == 1
+    assert manager.task_queue.get_nowait() == task_id
+    assert any(f"FINALIZE-IN-PROGRESS task_id={task_id}" in record for record in records)
+
+
+@pytest.mark.asyncio
+async def test_queue_full_session_owns_shared_upload_after_cancelled_worker_exits(
+    handler, fake_ws, tmp_path, monkeypatch,
+):
+    from src.core.config import config
+    from src.core.task_manager import TaskManager
+    from src.models.schemas import FileUploadRequest, TranscriptionResult
+
+    task_id, temp = setup_session(handler, tmp_path)
+    session = handler.upload_sessions[task_id]
+    manager = TaskManager()
+    monkeypatch.setattr("src.core.task_manager.task_manager", manager)
+    monkeypatch.setattr("src.api.websocket_handler.ws_handler", handler)
+    monkeypatch.setattr(config.transcription, "default_engine", "qwen3")
+    monkeypatch.setattr(config.transcription, "max_queue_size", 1)
+    monkeypatch.setattr(config.transcription, "delete_after_transcription", True)
+    monkeypatch.setattr(config.server, "upload_dir", str(tmp_path))
+    active = await manager.create_task(FileUploadRequest(
+        file_name="a.wav", file_hash=session["file_hash"], file_size=session["file_size"],
+        force_refresh=True,
+    ))
+    path = tmp_path / f"{active.file_hash}.wav"
+    path.write_bytes(temp.read_bytes())
+    active.file_path = str(path)
+    manager.task_queue.put_nowait("saturated")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def transcribe(**kwargs):
+        entered.set()
+        await release.wait()
+        assert path.read_bytes() == temp.read_bytes()
+        return TranscriptionResult(
+            task_id=active.task_id, file_hash=active.file_hash, file_name="a.wav", duration=1,
+            processing_time=1, segments=[], speakers=[],
+        ), {}
+
+    monkeypatch.setattr("src.core.transcriber_dispatch.resolve_transcriber", lambda _: SimpleNamespace(transcribe=transcribe))
+    worker = asyncio.create_task(manager._process_task(active.task_id))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        await handler._handle_finalize_upload(fake_ws, task_id)
+        assert session["state"] == "ready" and session["finalized_file_path"] == str(path)
+        assert manager.get_task(task_id) is None
+        assert await manager.cancel_task(active.task_id)
+        assert path.exists()
+    finally:
+        release.set()
+        await asyncio.wait_for(worker, 1)
+    assert path.exists(), "queue_full retry still owns the shared path"
+    assert manager.task_queue.get_nowait() == "saturated"
+    with patch("src.utils.file_utils.publish_file_atomically", side_effect=AssertionError("unexpected republish")):
+        await handler._handle_finalize_upload(fake_ws, task_id)
+    assert manager.task_queue.get_nowait() == task_id
+    assert manager.get_task(task_id).file_path == str(path)
+    assert task_id not in handler.upload_sessions
+
+
+@pytest.mark.asyncio
+async def test_failed_queue_full_reply_cannot_clean_up_new_finalize_owner(handler, fake_ws, tmp_path, monkeypatch):
+    from src.core.config import config
+
+    task_id, temp = setup_session(handler, tmp_path)
+    monkeypatch.setattr(config.server, "upload_dir", str(tmp_path / "uploads"))
+    reply, fail_reply, retry, finish_retry = (asyncio.Event() for _ in range(4))
+
+    async def send(_, kind, data):
+        if kind == "queue_full":
+            reply.set()
+            await fail_reply.wait()
+            raise ConnectionError("first connection closed")
+
+    async def submit(*_):
+        if not reply.is_set():
+            raise QueueFullError(retry_after=1, queue_size=1, max_queue_size=1)
+        retry.set()
+        await finish_retry.wait()
+
+    with patch("src.core.task_manager.task_manager") as manager, \
+         patch.object(handler, "_send_message", side_effect=send):
+        manager.create_task = AsyncMock(return_value=SimpleNamespace(completed_at=None))
+        manager.submit_task = AsyncMock(side_effect=submit)
+        first = asyncio.create_task(handler._handle_finalize_upload(fake_ws, task_id))
+        await asyncio.wait_for(reply.wait(), 1)
+        second = asyncio.create_task(handler._handle_finalize_upload(MagicMock(send=AsyncMock()), task_id))
+        try:
+            await asyncio.wait_for(retry.wait(), 1)
+            fail_reply.set()
+            await asyncio.wait_for(first, 1)
+            assert handler.upload_sessions[task_id]["state"] == "finalizing"
+            assert temp.exists()
+        finally:
+            fail_reply.set()
+            finish_retry.set()
+            await asyncio.wait_for(asyncio.gather(first, second), 2)
+    assert not temp.exists() and task_id not in handler.upload_sessions
 
 
 class TestQueueFullMapping:

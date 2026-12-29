@@ -63,7 +63,7 @@ def test_cache_hit_rebinds_result_without_mutating_shared_cache():
     cached = _result("internal-cache-id")
     task.options.diarize = True
 
-    manager._populate_task_from_cache(task, cached)
+    task.result, task.srt_content = manager._render_task_result(task, cached)
 
     assert task.result.task_id == "public-1"
     assert cached.task_id == "internal-cache-id"

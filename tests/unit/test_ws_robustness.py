@@ -310,7 +310,7 @@ async def test_queue_full_receipt_refreshes_session_activity(websocket, tmp_path
     final_path.unlink()
     temp_path.unlink()
     handler.upload_sessions.pop(task_id)
-    task_manager.executor.shutdown(wait=True)
+    await task_manager.stop()
 
 
 @pytest.mark.asyncio

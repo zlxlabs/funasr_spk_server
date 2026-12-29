@@ -1,13 +1,4 @@
-"""diarize 开关 (落地步骤 5, D3+T-A / E1+T2) — result_projection 纯函数 + 双出口投影
-
-- 纯函数 project_result_nospk: speaker 抹 null + speakers=[] (words/时间保留, 幂等)
-- 出口 1: db_manager.get_cached_result — nospk 请求 exact tag miss → 同引擎同
-  wa-tag diarized 行现场投影返回 (标 projected:true), **不回写**; funasr 免折维
-  行 (本身 diarized) 出口投影; SRT 从投影 segments 重渲染无前缀 (raw 路径旁路)
-- 出口 2: task_manager fresh 结果 — funasr 照算后出口投影, 缓存仍存 diarized 原结果
-- 容错: 投影回退读到坏行 → 具名异常当 miss + warn, 不静默吞
-- metadata 不入库: save_result exclude, 缓存读出不继承上次请求的 projected
-"""
+"""Exercise the canonical cache boundary and shared response projection."""
 from __future__ import annotations
 
 import asyncio
@@ -18,9 +9,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import aiosqlite
 import pytest
 
+from src.core.config import config
 from src.core.database import DatabaseManager
 from src.core.result_projection import (
-    cache_hit_metadata,
+    completion_payload,
+    render_result,
     merge_segments_view,
     project_result_nospk,
     segments_to_srt_text,
@@ -97,82 +90,63 @@ class TestProjectResultNospk:
         assert "00:01:00,000 --> 01:00:00,000" in srt
 
 
-# ==================== 共享纯函数: cache_hit_metadata (3 处出口去重) ====================
+def _render(source, engine, options, output_format="json"):
+    return render_result(
+        source, task_id="public", file_name="request.wav", engine=engine,
+        options=options, output_format=output_format,
+        merge_gap_sec=config.transcription.segment_merge_gap_sec,
+        merge_max_span_sec=config.transcription.segment_merge_max_span_sec,
+        default_word_align_language=config.qwen3.word_align_language,
+    )
 
 
 class TestCacheHitMetadata:
-    """缓存命中出口共享纯逻辑: projected 提取 + metadata 构建 + SRT-dict 校验.
-    codex #7/#8: 统一用 get 不 pop (不改 cached_result); SRT 无副作用; 控制流各出口自理.
-    """
+    def test_json_builds_metadata_from_canonical_speakers(self):
+        source = make_diarized_result("h")
+        rendered, _ = _render(source, "qwen3", NOSPK)
+        assert rendered.metadata["projected"] is True
+        assert rendered.metadata["engine"] == "qwen3"
+        assert rendered.metadata["diarize"] is False
+        assert source.metadata is None
 
-    def test_json_extracts_projected_and_builds_metadata(self):
-        r = make_diarized_result("h")
-        r.metadata = {"projected": True}
-        md, projected, srt_ok = cache_hit_metadata(
-            r, engine="qwen3", options=SPK, output_format="json"
-        )
-        assert srt_ok is True
-        assert projected is True
-        assert md["projected"] is True
-        assert md["engine"] == "qwen3"
-        assert md["diarize"] is True
+    def test_json_ignores_stale_projection_flag(self):
+        source = make_diarized_result("h")
+        source.metadata = {"projected": True}
+        rendered, _ = _render(source, "qwen3", SPK)
+        assert rendered.metadata["projected"] is False
 
-    def test_json_projected_absent_defaults_false(self):
-        r = make_diarized_result("h")  # metadata=None
-        md, projected, srt_ok = cache_hit_metadata(
-            r, engine="qwen3", options=SPK, output_format="json"
-        )
-        assert projected is False
-        assert md["projected"] is False
+    def test_srt_projects_without_mutating_canonical_result(self):
+        source = make_diarized_result("h")
+        snapshot = source.model_dump()
+        rendered, srt = _render(source, "funasr", NOSPK, "srt")
+        assert "Speaker" not in srt
+        assert rendered.metadata["projected"] is True
+        assert rendered.metadata["diarize"] is False
+        assert source.model_dump() == snapshot
 
-    def test_srt_dict_valid_extracts_projected_without_mutating(self):
-        cached = {"format": "srt", "content": "1\n...\n你好\n",
-                  "file_hash": "h", "projected": True, "duration": 10.0}
-        md, projected, srt_ok = cache_hit_metadata(
-            cached, engine="funasr", options=NOSPK, output_format="srt"
-        )
-        assert srt_ok is True
-        assert projected is True
-        assert md["projected"] is True and md["diarize"] is False
-        # codex #7/#8: 不 pop, 原 dict 的 projected 仍在 (调用方负责出口时排除)
-        assert cached.get("projected") is True
+    def test_srt_uses_same_canonical_input_as_json(self):
+        source = make_diarized_result("h")
+        rendered, srt = _render(source, "qwen3", NOSPK, "srt")
+        assert completion_payload(rendered, srt)["format"] == "srt"
+        assert completion_payload(rendered, srt)["content"] == srt
+        assert rendered.task_id == "public"
+        assert source.task_id == "t"
 
-    def test_srt_non_dict_is_invalid(self):
-        """SRT 请求但缓存是 TranscriptionResult (非 srt-dict) → srt_ok=False, 调用方跳过缓存"""
-        r = make_diarized_result("h")
-        md, projected, srt_ok = cache_hit_metadata(
-            r, engine="qwen3", options=NOSPK, output_format="srt"
-        )
-        assert srt_ok is False
-        assert md is None
+    def test_json_does_not_serve_legacy_srt_content(self):
+        source = make_diarized_result("h")
+        source.metadata = {"format": "srt", "content": "stale"}
+        rendered, srt = _render(source, "qwen3", NOSPK)
+        assert srt is None
+        assert "format" not in rendered.metadata and "content" not in rendered.metadata
+        assert completion_payload(rendered, srt)["segments"][0]["text"] == "你好"
 
-    def test_srt_dict_wrong_format_is_invalid(self):
-        cached = {"format": "json", "content": "x"}
-        md, projected, srt_ok = cache_hit_metadata(
-            cached, engine="qwen3", options=NOSPK, output_format="srt"
-        )
-        assert srt_ok is False
-        assert md is None
-
-    def test_json_cap_key_from_segment_merge_applied_channel_not_request_engine(self):
-        """P2: cap 键跟通道 segment_merge_applied, 不跟请求 engine 推断.
-        请求 qwen3 但通道标已 merge → 带 cap; 请求 funasr 但未 merge → 不带.
-        """
-        from src.core.config import config
-
-        r_merged = make_diarized_result("h")
-        r_merged.metadata = {"segment_merge_applied": True}
-        md, _, _ = cache_hit_metadata(
-            r_merged, engine="qwen3", options=SPK, output_format="json",
-        )
-        assert md["segment_merge_max_span_sec"] == config.transcription.segment_merge_max_span_sec
-
-        r_raw = make_diarized_result("h2")
-        r_raw.metadata = None  # 未应用 merge
-        md2, _, _ = cache_hit_metadata(
-            r_raw, engine="funasr", options=SPK, output_format="json",
-        )
-        assert "segment_merge_max_span_sec" not in md2
+    def test_json_cap_key_follows_effective_merge_not_cached_metadata(self):
+        source = make_diarized_result("h")
+        source.metadata = {"segment_merge_applied": True}
+        qwen, _ = _render(source, "qwen3", SPK)
+        assert "segment_merge_max_span_sec" not in qwen.metadata
+        funasr, _ = _render(source, "funasr", SPK)
+        assert funasr.metadata["segment_merge_max_span_sec"] == config.transcription.segment_merge_max_span_sec
 
 
 # ==================== 出口 1: get_cached_result ====================
@@ -202,7 +176,8 @@ class TestCachedProjection:
         cached = await db.get_cached_result("h1", engine="qwen3+nospk", options=NOSPK)
         assert cached is not None
         assert cached.speakers == []
-        assert (cached.metadata or {}).get("projected") is False
+        assert cached.metadata is None
+        assert _render(cached, "qwen3", NOSPK)[0].metadata["projected"] is False
 
     @pytest.mark.asyncio
     async def test_nospk_miss_falls_back_to_diarized_row_projected(self, db):
@@ -210,15 +185,18 @@ class TestCachedProjection:
         await db.save_result(make_diarized_result("h2"), raw_result=None, engine="qwen3")
         cached = await db.get_cached_result("h2", engine="qwen3+nospk", options=NOSPK)
         assert cached is not None
-        assert all(s.speaker is None for s in cached.segments)
-        assert cached.speakers == []
-        assert cached.metadata.get("projected") is True
+        assert cached.metadata is None and cached.speakers == ["Speaker1", "Speaker2"]
+        projected, _ = _render(cached, "qwen3", NOSPK)
+        assert all(s.speaker is None for s in projected.segments)
+        assert projected.speakers == []
+        assert projected.metadata["projected"] is True
 
     @pytest.mark.asyncio
     async def test_projection_does_not_write_back(self, db):
         """T2: 不回写 — 投影 serve 后缓存里仍只有 diarized 行"""
         await db.save_result(make_diarized_result("h3"), raw_result=None, engine="qwen3")
-        await db.get_cached_result("h3", engine="qwen3+nospk", options=NOSPK)
+        hit = await db.get_cached_result("h3", engine="qwen3+nospk", options=NOSPK)
+        assert _render(hit, "qwen3", NOSPK)[0].metadata["projected"]
         async with aiosqlite.connect(db.db_path) as conn:
             cursor = await conn.execute(
                 "SELECT engine FROM transcription_cache WHERE file_hash = ?", ("h3",)
@@ -232,7 +210,7 @@ class TestCachedProjection:
         await db.save_result(make_diarized_result("h4"), raw_result=None, engine="qwen3+wa:eng")
         # 同 wa-tag → 命中投影
         hit = await db.get_cached_result("h4", engine="qwen3+wa:eng+nospk", options=NOSPK)
-        assert hit is not None and hit.metadata.get("projected") is True
+        assert hit is not None and _render(hit, "qwen3", NOSPK)[0].metadata["projected"] is True
         # 不同 wa-tag (plain qwen3 行不存在) → miss
         miss = await db.get_cached_result("h4", engine="qwen3+nospk", options=NOSPK)
         assert miss is None
@@ -250,39 +228,43 @@ class TestCachedProjection:
         await db.save_result(make_diarized_result("h6"), raw_result=None, engine="funasr")
         cached = await db.get_cached_result("h6", engine="funasr", options=NOSPK)
         assert cached is not None
-        assert all(s.speaker is None for s in cached.segments)
-        assert cached.speakers == []
-        assert cached.metadata.get("projected") is True
+        assert cached.metadata is None and cached.speakers == ["Speaker1", "Speaker2"]
+        projected, _ = _render(cached, "funasr", NOSPK)
+        assert all(s.speaker is None for s in projected.segments)
+        assert projected.speakers == []
+        assert projected.metadata["projected"] is True
 
     @pytest.mark.asyncio
     async def test_diarize_on_request_unaffected(self, db):
         """diarize=True 请求行为不变 (不投影)"""
         await db.save_result(make_diarized_result("h7"), raw_result=None, engine="qwen3")
         cached = await db.get_cached_result("h7", engine="qwen3", options=SPK)
-        assert cached.speakers == ["Speaker1", "Speaker2"]
+        assert _render(cached, "qwen3", SPK)[0].speakers == ["Speaker1", "Speaker2"]
 
     @pytest.mark.asyncio
-    async def test_srt_nospk_funasr_bypasses_raw_and_has_no_prefix(self, db):
-        """SRT + nospk: 旁路 funasr raw sentence_info 路径, 从投影 segments 重渲染无前缀"""
+    async def test_srt_nospk_funasr_uses_precise_sentences_without_prefix(self, db):
+        """Recover legacy timestamps before removing speakers in the output view."""
         funasr_raw = [{"sentence_info": [
             {"start": 0, "end": 5000, "text": "你好", "spk": 0},
         ]}]
         await db.save_result(make_diarized_result("h8"), raw_result=funasr_raw, engine="funasr")
-        cached = await db.get_cached_result("h8", output_format="srt", engine="funasr", options=NOSPK)
+        cached = await db.get_cached_result("h8", engine="funasr", options=NOSPK)
         assert cached is not None
-        assert cached["format"] == "srt"
-        assert "Speaker" not in cached["content"]
-        assert "你好" in cached["content"]
-        assert cached.get("projected") is True
+        rendered, srt = _render(cached, "funasr", NOSPK, "srt")
+        assert completion_payload(rendered, srt)["format"] == "srt"
+        assert "Speaker" not in srt
+        assert "你好" in srt
+        assert rendered.metadata["projected"] is True
 
     @pytest.mark.asyncio
     async def test_srt_nospk_fallback_projection(self, db):
         """SRT + qwen3+nospk miss → diarized 行投影重渲染无前缀"""
         await db.save_result(make_diarized_result("h9"), raw_result=None, engine="qwen3")
-        cached = await db.get_cached_result("h9", output_format="srt", engine="qwen3+nospk", options=NOSPK)
+        cached = await db.get_cached_result("h9", engine="qwen3+nospk", options=NOSPK)
         assert cached is not None
-        assert "Speaker" not in cached["content"]
-        assert cached.get("projected") is True
+        rendered, srt = _render(cached, "qwen3", NOSPK, "srt")
+        assert "Speaker" not in srt
+        assert rendered.metadata["projected"] is True
 
     @pytest.mark.asyncio
     async def test_corrupt_diarized_row_treated_as_miss_with_warn(self, db):
@@ -312,6 +294,8 @@ class TestCachedProjection:
         await db.save_result(sentence_level, raw_result=None, engine="funasr")
         cached = await db.get_cached_result("h-merge-fa", engine="funasr", options=SPK)
         assert cached is not None
+        assert len(cached.segments) == 3
+        cached, _ = _render(cached, "funasr", SPK)
         # Speaker1 两句合并, Speaker2 独立
         assert len(cached.segments) == 2
         assert cached.segments[0].text == "你好。世界。"
@@ -331,6 +315,7 @@ class TestCachedProjection:
         )
         await db.save_result(sentence_level, raw_result=None, engine="qwen3")
         cached = await db.get_cached_result("h-merge-q", engine="qwen3", options=SPK)
+        cached, _ = _render(cached, "qwen3", SPK)
         assert len(cached.segments) == 2
         assert cached.segments[0].text == "A"
         assert cached.segments[1].text == "B"
@@ -349,6 +334,7 @@ class TestCachedProjection:
         )
         await db.save_result(sentence_level, raw_result=None, engine="funasr")
         cached = await db.get_cached_result("h-merge-n", engine="funasr", options=NOSPK)
+        cached, _ = _render(cached, "funasr", NOSPK)
         # 若反序 (先 nospk) 会把 null speaker 全并成 1 条; 正确序: 2 条 (AB 合并 + C)
         assert len(cached.segments) == 2
         assert cached.segments[0].text == "AB"
@@ -382,16 +368,13 @@ class TestCachedProjection:
             speakers=["Speaker1"], processing_time=0.5,
         )
         await db.save_result(sentence_level, raw_result=None, engine="funasr")
-        cached = await db.get_cached_result(
-            "h-srt-m", output_format="srt", engine="funasr", options=NOSPK,
-        )
+        cached = await db.get_cached_result("h-srt-m", engine="funasr", options=NOSPK)
         assert cached is not None
-        # 句级两条都出现在 SRT (未合并)
-        assert "句一" in cached["content"]
-        assert "句二" in cached["content"]
-        # 两条独立 cue (编号 1 和 2)
-        assert "\n2\n" in cached["content"] or cached["content"].startswith("1\n")
-        lines = [ln for ln in cached["content"].splitlines() if ln.strip().isdigit()]
+        _, srt = _render(cached, "funasr", NOSPK, "srt")
+        assert "句一" in srt
+        assert "句二" in srt
+        assert "\n2\n" in srt
+        lines = [ln for ln in srt.splitlines() if ln.strip().isdigit()]
         assert lines == ["1", "2"]
 
 
@@ -508,12 +491,11 @@ class TestFreshExitProjection:
 
     @pytest.mark.asyncio
     async def test_funasr_fresh_srt_does_not_apply_merge(self, tmp_path):
-        """SRT 分支不应用 merge 视图 (content 来自引擎 raw 路径 / 投影 segments)."""
+        """SRT keeps canonical sentence boundaries and skips the JSON merge view."""
         from src.core.task_manager import TaskManager
 
         mgr = TaskManager()
         task = self._funasr_task(tmp_path, output_format="srt")
-        # diarize=True 避免 nospk 重渲染, 直接用引擎 content
         task.options = TranscribeOptions(diarize=True)
         mgr.tasks["t-fr"] = task
 
@@ -521,19 +503,9 @@ class TestFreshExitProjection:
             TranscriptionSegment(start_time=0.0, end_time=1.0, text="句一", speaker="Speaker1"),
             TranscriptionSegment(start_time=1.1, end_time=2.0, text="句二", speaker="Speaker1"),
         ]
-        srt_dict = {
-            "format": "srt",
-            "content": (
-                "1\n00:00:00,000 --> 00:00:01,000\nSpeaker1:句一\n\n"
-                "2\n00:00:01,100 --> 00:00:02,000\nSpeaker1:句二\n"
-            ),
-            "file_name": "x.wav", "file_hash": "h-fr", "duration": 10.0,
-            "processing_time": 0.5,
-            "raw_result": [{"sentence_info": []}],
-            "segments": segs,
-        }
+        source = make_diarized_result("h-fr").model_copy(update={"segments": segs, "speakers": ["Speaker1"]})
         fake_transcriber = MagicMock()
-        fake_transcriber.transcribe = AsyncMock(return_value=srt_dict)
+        fake_transcriber.transcribe = AsyncMock(return_value=(source, []))
 
         with patch("src.core.transcriber_dispatch.resolve_transcriber", return_value=fake_transcriber), \
              patch("src.core.task_manager.db_manager") as mock_db:
@@ -542,9 +514,8 @@ class TestFreshExitProjection:
                  patch.object(mgr, "_notify_task_complete", new=AsyncMock()):
                 await mgr._process_task("t-fr")
 
-        # SRT content 原样 (两句未合并)
-        assert "句一" in task.srt_content
-        assert "句二" in task.srt_content
+        assert "1\n00:00:00,000 --> 00:00:01,000\nSpeaker1:句一" in task.srt_content
+        assert "2\n00:00:01,100 --> 00:00:02,000\nSpeaker1:句二" in task.srt_content
         # 缓存存句级
         saved = mock_db.save_result.call_args.args[0]
         assert len(saved.segments) == 2
@@ -559,17 +530,9 @@ class TestFreshExitProjection:
         task = self._funasr_task(tmp_path, output_format="srt")
         mgr.tasks["t-fr"] = task
 
-        diarized_segments = make_diarized_result("h-fr").segments
-        srt_dict = {
-            "format": "srt",
-            "content": "1\n00:00:00,000 --> 00:00:05,000\nSpeaker1:你好\n",
-            "file_name": "x.wav", "file_hash": "h-fr", "duration": 10.0,
-            "processing_time": 0.5,
-            "raw_result": [{"sentence_info": []}],
-            "segments": diarized_segments,
-        }
+        source = make_diarized_result("h-fr")
         fake_transcriber = MagicMock()
-        fake_transcriber.transcribe = AsyncMock(return_value=srt_dict)
+        fake_transcriber.transcribe = AsyncMock(return_value=(source, []))
 
         with patch("src.core.transcriber_dispatch.resolve_transcriber", return_value=fake_transcriber), \
              patch("src.core.task_manager.db_manager") as mock_db:

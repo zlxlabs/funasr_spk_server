@@ -36,7 +36,7 @@ class TestMaybeDeleteTaskFile:
     async def test_deletes_when_no_live_same_hash(self, tm):
         t = _task("t1")
         tm.tasks["t1"] = t
-        with patch("src.utils.file_utils.delete_file", new=AsyncMock()) as df:
+        with patch("src.utils.file_utils.delete_file", new=AsyncMock(return_value=True)) as df:
             deleted = await tm._maybe_delete_task_file(t)
             assert deleted is True
             df.assert_awaited_once_with("/tmp/a.wav")
@@ -59,7 +59,7 @@ class TestMaybeDeleteTaskFile:
         other_done = _task("t2", file_hash="h", status=TaskStatus.FAILED)
         tm.tasks["t1"] = done
         tm.tasks["t2"] = other_done
-        with patch("src.utils.file_utils.delete_file", new=AsyncMock()) as df:
+        with patch("src.utils.file_utils.delete_file", new=AsyncMock(return_value=True)) as df:
             deleted = await tm._maybe_delete_task_file(done)
             assert deleted is True
             df.assert_awaited_once()

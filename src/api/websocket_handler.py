@@ -16,7 +16,6 @@ from src.models.schemas import (
     TaskStatusBatchResponse,
     TaskStatus,
     ErrorResponse,
-    TranscriptionTask,
 )
 from src.core.config import config
 from src.utils.auth import verify_token
@@ -342,44 +341,14 @@ class WebSocketHandler:
                 from src.core.database import db_manager, cache_params
                 _ce = cache_params(engine, options, output_format)
                 cached_result = await db_manager.get_cached_result(
-                    request.file_hash, output_format, engine=_ce, options=options,
+                    request.file_hash, engine=_ce, options=options,
                 )
                 if cached_result:
-                    cache_task_id = str(uuid.uuid4())
-                    logger.info(f"使用缓存结果（upload_request阶段）: {cache_task_id}")
-
-                    # E2: 早返回出口同样组装 effective options 回显
-                    # DRY(commit 1): projected 提取 + metadata 构建走共享纯函数 cache_hit_metadata
-                    from src.core.result_projection import cache_hit_metadata
-                    _md, _proj, _srt_ok = cache_hit_metadata(
-                        cached_result, engine=engine, options=options,
-                        output_format=output_format,
+                    await self._send_cached_completion(
+                        websocket, cached_result, task_id=str(uuid.uuid4()), request=request,
+                        engine=engine, options=options,
                     )
-
-                    # 根据输出格式准备结果
-                    if output_format == "srt":
-                        if _srt_ok:
-                            # cache_hit_metadata 用 get 不 pop, 此处排除 projected key 不泄漏给客户端
-                            result_data = {k: v for k, v in cached_result.items() if k != "projected"}
-                            result_data["metadata"] = _md
-                        else:
-                            # 如果缓存中没有SRT格式，跳过缓存
-                            logger.info("缓存中没有SRT格式，继续处理")
-                            result_data = None
-                    else:
-                        # JSON格式：缓存对象是共享值，必须深拷贝后重绑当前对外 task_id。
-                        cached_result = cached_result.model_copy(deep=True)
-                        cached_result.task_id = cache_task_id
-                        cached_result.metadata = _md
-                        result_data = cached_result.model_dump()
-
-                    if result_data:
-                        # 直接返回缓存结果，不在 TaskManager 登记临时 PENDING 任务
-                        await self._send_message(websocket, "task_complete", {
-                            "task_id": cache_task_id,
-                            "result": result_data
-                        })
-                        return
+                    return
 
             # 未命中缓存只保存连接级票据；收到 upload_data 后再原子认领并创建真实任务。
             task_id = str(uuid.uuid4())
@@ -409,6 +378,24 @@ class WebSocketHandler:
         except Exception as e:
             logger.error(f"处理上传请求失败: {e}")
             await self._send_error(websocket, "upload_error", str(e))
+
+    async def _send_cached_completion(self, websocket, cached_result, *, task_id, request, engine, options):
+        """Render both early cache-hit responses without admitting a transcription task."""
+        from src.core.database import db_manager
+        from src.core.result_projection import completion_payload, render_result
+
+        result, srt = render_result(
+            cached_result, task_id=task_id, file_name=request.file_name, engine=engine,
+            options=options, output_format=request.output_format,
+            merge_gap_sec=config.transcription.segment_merge_gap_sec,
+            merge_max_span_sec=config.transcription.segment_merge_max_span_sec,
+            default_word_align_language=config.qwen3.word_align_language,
+        )
+        if result.metadata["projected"]:
+            db_manager.projected_serves += 1
+        await self._send_message(websocket, "task_complete", {
+            "task_id": task_id, "result": completion_payload(result, srt),
+        })
 
     def _upload_engine_error(self, request: FileUploadRequest) -> Optional[str]:
         """复用 TaskManager.create_task 的 engine 判定，供早期准入检查使用。"""
@@ -538,8 +525,8 @@ class WebSocketHandler:
                 task_id=task.task_id,
                 status=task.status,
                 progress=task.progress,
-                result=task.result if task.output_format != "srt" else None,
-                srt_content=task.srt_content if task.output_format == "srt" else None,
+                result=task.result if task.status == TaskStatus.COMPLETED and task.output_format != "srt" else None,
+                srt_content=task.srt_content if task.status == TaskStatus.COMPLETED and task.output_format == "srt" else None,
                 error=task.error
             )
             
@@ -553,10 +540,6 @@ class WebSocketHandler:
         """批量查询任务状态（异步轮询契约 TODOS #20）。
 
         客户端批量场景必须用此单条消息（禁 per-task 各自轮询），完成项 result 随响应内联。
-        - task_ids 上限 TASK_STATUS_BATCH_MAX（50）：超出截断 + warn，控帧大小。
-        - 逐 id 复用 _build_task_status_batch_item 组装（DRY：result/SRT/expired 形态收拢一处）。
-        - **逐 id 组装是同步循环、中间不 await**：避免撞 task_manager.py:499-500 注释的
-          "COMPLETED 翻转在 result 组装后"窗口，否则会返回 status=completed 但 result=null。
         """
         if not isinstance(task_ids, list) or not task_ids:
             await self._send_error(websocket, "missing_task_ids", "缺少task_ids参数（应为非空列表）")
@@ -577,7 +560,7 @@ class WebSocketHandler:
         await self._send_message(websocket, "task_status_batch", response.model_dump())
 
     def _build_task_status_batch_item(self, task_manager, task_id: str) -> TaskStatusBatchItem:
-        """组装单个 batch 项（**同步**，绝不能 await：钉 task_manager.py:499-500 原子性不变量）。
+        """Read one status/result pair without yielding between fields.
 
         - 不存在：was_evicted → task_expired（曾存在被清），否则 task_not_found（从未存在），
           status=None（不整批失败，client 据 error 凭 file_hash 重投）。
@@ -824,7 +807,7 @@ class WebSocketHandler:
                 "terms": list(request.terms),
                 "request": request,
                 # 高负载止血: session 状态机 + TTL 时间戳
-                # state: uploading → (收齐) ready → (提交成功) submitted；queue_full 时回到 ready 供重试
+                # state: uploading → finalizing → submitted; queue_full releases the claim to ready.
                 "state": "uploading",
                 "created_at": created_at,
                 "last_activity_at": created_at,
@@ -944,11 +927,20 @@ class WebSocketHandler:
             await self._send_error(websocket, "chunk_upload_error", str(e))
     
     async def _finalize_chunked_upload(self, websocket: WebSocketServerProtocol, task_id: str):
-        """完成分片上传"""
+        """Claim the session before yielding to hashing, cache lookup or queue admission."""
+        session = self.upload_sessions.get(task_id)
+        if session is None:
+            return
+        if session["state"] in {"finalizing", "submitted"}:
+            logger.info("FINALIZE-IN-PROGRESS task_id={}", task_id)
+            return
+        if session["received_chunks"] != session["total_chunks"]:
+            await self._send_error(websocket, "finalize_error", "分片尚未收齐")
+            return
+        session["state"] = "finalizing"
+        session["last_activity_at"] = time.time()
+        owns_session = True
         try:
-            session = self.upload_sessions[task_id]
-            session["last_activity_at"] = time.time()
-            session["state"] = "finalizing"
 
             logger.info(f"完成分片上传: {task_id}, 验证文件完整性...")
 
@@ -962,73 +954,36 @@ class WebSocketHandler:
                 await self._send_error(websocket, "file_hash_mismatch", "文件完整性校验失败")
                 return
             
-            # 检查缓存（如果不强制刷新）
-            # cache key 含 engine（session 中已记录，无则回退 default_engine）;
-            # word_align / diarize 折维收拢在 cache_params (D4, 此处无 task 对象走低层入口)
-            if not session["force_refresh"]:
-                from src.core.config import config as _config
+            request = session.get("request")
+            if request is None:
+                # Old in-memory sessions may not have the parsed upload request.
+                request = FileUploadRequest(
+                    file_name=session["file_name"], file_size=session["file_size"],
+                    file_hash=session["file_hash"], force_refresh=session["force_refresh"],
+                    output_format=session["output_format"], engine=session.get("engine"),
+                    language=session.get("language"), diarize=session.get("diarize", True),
+                    word_align=session.get("word_align"), terms=session.get("terms", []),
+                )
+            if not request.force_refresh:
+                from src.core.database import cache_allowed_for, cache_params, db_manager
                 from src.models.schemas import TranscribeOptions, resolve_word_align
-                _engine_for_cache = (
-                    (session.get("engine") or "").strip()
-                    or _config.transcription.default_engine
-                )
-                _session_options = TranscribeOptions(
-                    language=session.get("language"),
-                    diarize=session.get("diarize", True),
-                    terms=list(session.get("terms", [])),
-                    # 决策 1A: 早返回缓存路径同样解析 effective word_align（请求 > config 兜底）
-                    word_align=resolve_word_align(
-                        session.get("word_align"), _config.qwen3.word_align_enabled
-                    ),
-                )
-                from src.core.database import cache_allowed_for
-                if cache_allowed_for(_session_options):
-                    from src.core.database import db_manager, cache_params
-                    _ce = cache_params(
-                        _engine_for_cache, _session_options, session["output_format"]
-                    )
-                    cached_result = await db_manager.get_cached_result(
-                        session["file_hash"], session["output_format"], engine=_ce,
-                        options=_session_options,
-                    )
-                else:
-                    cached_result = None
-                if cached_result:
-                    logger.info(f"使用缓存结果（分片上传阶段）: {task_id}")
 
-                    # E2: 早返回出口组装 effective options 回显 (session 回填值已在
-                    # _session_options 收拢, 优先级 request > session 回填 > config)
-                    # DRY(commit 1): projected 提取 + metadata 构建走共享纯函数 cache_hit_metadata
-                    from src.core.result_projection import cache_hit_metadata
-                    _md, _proj, _srt_ok = cache_hit_metadata(
-                        cached_result, engine=_engine_for_cache, options=_session_options,
-                        output_format=session["output_format"],
+                engine = (request.engine or "").strip() or config.transcription.default_engine
+                options = TranscribeOptions(
+                    language=request.language, diarize=request.diarize, terms=list(request.terms),
+                    word_align=resolve_word_align(request.word_align, config.qwen3.word_align_enabled),
+                )
+                if cache_allowed_for(options):
+                    cached = await db_manager.get_cached_result(
+                        request.file_hash, engine=cache_params(engine, options, request.output_format),
+                        options=options,
                     )
-
-                    # 根据输出格式准备结果
-                    if session["output_format"] == "srt":
-                        if _srt_ok:
-                            # cache_hit_metadata 用 get 不 pop, 此处排除 projected key 不泄漏给客户端
-                            result_data = {k: v for k, v in cached_result.items() if k != "projected"}
-                            result_data["metadata"] = _md
-                        else:
-                            result_data = None
-                    else:
-                        # JSON 缓存对象可能被多个任务共享；深拷贝并绑定当前对外 task_id。
-                        cached_result = cached_result.model_copy(deep=True)
-                        cached_result.task_id = task_id
-                        cached_result.metadata = _md
-                        result_data = cached_result.model_dump()
-                    
-                    if result_data:
-                        # 清理临时文件和会话
+                    if cached is not None:
                         await self._cleanup_upload_session(task_id)
-                        
-                        # 直接返回缓存结果
-                        await self._send_message(websocket, "task_complete", {
-                            "task_id": task_id,
-                            "result": result_data
-                        })
+                        owns_session = False
+                        await self._send_cached_completion(
+                            websocket, cached, task_id=task_id, request=request, engine=engine, options=options,
+                        )
                         return
             
             # 流式复制到内容寻址位置，避免将整个上传文件读入内存。
@@ -1049,28 +1004,8 @@ class WebSocketHandler:
                     file_path,
                 )
 
-            request = session.get("request")
-            if request is None:
-                # 旧内存 session 没有 request 字段时只按旧字段兼容恢复；terms 缺失为空。
-                from src.models.schemas import FileUploadRequest
-                request = FileUploadRequest(
-                    file_name=session["file_name"],
-                    file_size=session["file_size"],
-                    file_hash=session["file_hash"],
-                    force_refresh=session["force_refresh"],
-                    output_format=session["output_format"],
-                    engine=session.get("engine"),
-                    language=session.get("language"),
-                    diarize=session.get("diarize", True),
-                    word_align=session.get("word_align"),
-                    terms=session.get("terms", []),
-                )
-
-            # 创建任务 + 提交队列
             from src.core.task_manager import task_manager, QueueFullError
             task = await task_manager.create_task(request, task_id=task_id)
-
-            session["state"] = "finalizing"
             try:
                 queue_info = await task_manager.submit_task(task_id, file_path)
             except QueueFullError as qe:
@@ -1078,6 +1013,7 @@ class WebSocketHandler:
                 # 发 finalize_upload 重试（不重传大文件）。self.tasks 回滚已在 task_manager 完成。
                 session["state"] = "ready"
                 session["last_activity_at"] = time.time()
+                owns_session = False
                 logger.warning(f"分片任务入队被拒(queue_full): {task_id}, retry_after={qe.retry_after}s")
                 await self._send_message(websocket, "queue_full", {
                     "task_id": task_id,
@@ -1092,7 +1028,10 @@ class WebSocketHandler:
 
             # 提交成功：标记 submitted，清理 session（temp 删，finalized 文件交给 task 接管不删）
             session["state"] = "submitted"
+            owns_session = False
             await self._cleanup_upload_session(task_id, delete_finalized=False)
+            if task.completed_at is not None:
+                await task_manager._maybe_delete_task_file(task)
 
             # 发送上传完成消息
             response_data = {
@@ -1117,11 +1056,9 @@ class WebSocketHandler:
 
         except Exception as e:
             logger.error(f"完成分片上传失败: {e}")
-            # 错误分级(codex): 提交成功后(submitted)绝不删最终文件——任务要用它；
-            # 提交前的真错误 → 清 session(含 temp + 已落地文件)，防泄漏。
-            submitted = self.upload_sessions.get(task_id, {}).get("state") == "submitted"
-            if not submitted:
-                await self._cleanup_upload_session(task_id, delete_finalized=True)
+            # A failed reply must not reclaim a session handed to another connection or task.
+            if owns_session:
+                await self._cleanup_upload_session(task_id)
             await self._send_error(websocket, "finalize_error", str(e))
 
     async def _handle_finalize_upload(self, websocket: WebSocketServerProtocol, task_id: str):
@@ -1166,8 +1103,8 @@ class WebSocketHandler:
                 continue
             last_activity_at = sess.get("last_activity_at", sess.get("created_at", now))
             if now - last_activity_at > ttl:
-                self._remove_session_files(sess, delete_finalized=True)
                 del self.upload_sessions[task_id]
+                self._remove_session_files(sess)
                 logger.info(f"清理遗弃上传会话(TTL): {task_id}")
     
     def _calculate_file_hash(self, file_path: str, chunk_size: int = 8192) -> str:
@@ -1179,58 +1116,31 @@ class WebSocketHandler:
                 hash_md5.update(chunk)
         return hash_md5.hexdigest()
     
-    def _has_live_task_with_hash(self, file_hash: str) -> bool:
-        """确认是否仍有 PENDING/PROCESSING 任务需要该内容寻址上传文件。"""
+    def _remove_session_files(self, session: dict, delete_finalized: bool = True):
+        """Release session files, preserving paths shared with another owner."""
         from src.core.task_manager import task_manager
 
-        return any(
-            task.file_hash == file_hash
-            and task.status in [TaskStatus.PENDING, TaskStatus.PROCESSING]
-            for task in task_manager.tasks.values()
-        )
-
-    def _remove_session_files(
-        self,
-        session: dict,
-        delete_finalized: bool = True,
-        *,
-        delete_temp: bool = True,
-    ):
-        """删除 session 文件；无 task 对象时，最终文件仅在无同 hash live task 时删除。"""
-        keys = []
-        if delete_temp:
-            keys.append("temp_file_path")
+        keys = ["temp_file_path"]
         if delete_finalized:
             keys.append("finalized_file_path")
         for key in keys:
             path = session.get(key)
             if not path or not os.path.exists(path):
                 continue
-            if key == "finalized_file_path" and self._has_live_task_with_hash(session["file_hash"]):
-                logger.debug("保留分片最终文件，还有同 hash live 任务使用: {}", path)
+            if key == "finalized_file_path" and os.path.abspath(path) in task_manager.live_upload_paths():
+                logger.debug("保留仍在使用的分片最终文件: {}", path)
                 continue
             try:
                 os.remove(path)
                 logger.debug(f"清理文件({key}): {path}")
-            except Exception as e:
+            except OSError as e:
                 logger.error(f"清理文件失败({key}): {e}")
 
     async def _cleanup_upload_session(self, task_id: str, delete_finalized: bool = True):
-        """清理上传会话；最终文件存在 task 时统一通过 TaskManager 的共享文件守卫删除。"""
-        if task_id in self.upload_sessions:
-            session = self.upload_sessions[task_id]
-            self._remove_session_files(session, delete_finalized=False)
-            if delete_finalized and session.get("finalized_file_path"):
-                from src.core.task_manager import task_manager
-
-                task = task_manager.get_task(task_id)
-                if isinstance(task, TranscriptionTask) and task.file_path:
-                    await task_manager._maybe_delete_task_file(task, reason="分片会话清理，")
-                else:
-                    self._remove_session_files(
-                        session, delete_finalized=True, delete_temp=False
-                    )
-            del self.upload_sessions[task_id]
+        """Drop this session's ownership before checking for remaining owners."""
+        session = self.upload_sessions.pop(task_id, None)
+        if session is not None:
+            self._remove_session_files(session, delete_finalized=delete_finalized)
             logger.debug(f"清理上传会话: {task_id}")
 
 

@@ -259,14 +259,14 @@ class TestRunRecipeRowsStrictIsolation:
 
         # 精确命中 (生产路径经 cache_params 精确查)
         hit = await db.get_cached_result(
-            "hR", "json", engine=f"qwen3+run:{recipe}",
+            "hR", engine=f"qwen3+run:{recipe}",
             options=TranscribeOptions(),
         )
         assert hit is not None and hit.file_hash == "hR"
 
         # 裸 qwen3 请求 (即使 cross 开启) 不得命中 +run 行 (折维行被回退查询排除)
         miss = await db.get_cached_result(
-            "hR", "json", engine="qwen3",
+            "hR", engine="qwen3",
             options=TranscribeOptions(),
         )
         assert miss is None, "裸请求不得跨引擎命中 +run: 行"
@@ -282,7 +282,7 @@ class TestRunRecipeRowsStrictIsolation:
         )
 
         hit = await db.get_cached_result(
-            "hS", "json", engine="qwen3+run:gguf-abc123def456",
+            "hS", engine="qwen3+run:gguf-abc123def456",
             options=TranscribeOptions(),
         )
         assert hit is None, "+run: 请求 strict, miss 不得回退裸行"
@@ -298,7 +298,7 @@ class TestRunRecipeRowsStrictIsolation:
             engine="qwen3+run:gguf-aaaa11111111",
         )
         hit = await db.get_cached_result(
-            "hT", "json", engine="qwen3+run:gguf-bbbb22222222",
+            "hT", engine="qwen3+run:gguf-bbbb22222222",
             options=TranscribeOptions(),
         )
         assert hit is None, "不同配方 id 之间必须隔离"
@@ -319,15 +319,18 @@ class TestRunRecipeRowsStrictIsolation:
 
         # 同配方 +nospk 查询 → 投影回退命中同配方 diarized 行
         hit = await db.get_cached_result(
-            "hN", "json", engine=f"qwen3+run:{recipe}+wa:chi+nospk",
+            "hN", engine=f"qwen3+run:{recipe}+wa:chi+nospk",
             options=TranscribeOptions(diarize=False, word_align=True),
         )
         assert hit is not None, "nospk 投影回退应命中同配方 diarized 行"
-        assert hit.speakers in (None, []), "投影行应抹 speaker"
+        from src.core.result_projection import project_result_nospk
+
+        assert hit.metadata is None
+        assert project_result_nospk(hit).speakers == [], "投影行应抹 speaker"
 
         # 不同配方 +nospk 查询 → miss
         miss = await db.get_cached_result(
-            "hN", "json", engine="qwen3+run:gguf-bbbb22222222+nospk",
+            "hN", engine="qwen3+run:gguf-bbbb22222222+nospk",
             options=TranscribeOptions(diarize=False),
         )
         assert miss is None, "不同配方的 nospk 查询不得命中他配方行"
@@ -480,17 +483,17 @@ class TestCacheParamsAutoMlxRecipe:
             engine=f"qwen3+run:{recipe}",
         )
         hit = await db.get_cached_result(
-            "hM", "json", engine=f"qwen3+run:{recipe}",
+            "hM", engine=f"qwen3+run:{recipe}",
             options=TranscribeOptions(),
         )
         assert hit is not None and hit.file_hash == "hM"
         miss_bare = await db.get_cached_result(
-            "hM", "json", engine="qwen3",
+            "hM", engine="qwen3",
             options=TranscribeOptions(),
         )
         assert miss_bare is None, "裸请求不得命中 +run:mlx 行"
         miss_other = await db.get_cached_result(
-            "hM", "json", engine="qwen3+run:mlx-000000000000",
+            "hM", engine="qwen3+run:mlx-000000000000",
             options=TranscribeOptions(),
         )
         assert miss_other is None, "不同 MLX 配方之间必须隔离"
@@ -625,12 +628,12 @@ class TestMlxRevisionCacheBypass:
                 engine=tag,
             )
             hit = await db.get_cached_result(
-                "hL", "json", engine=tag,
+                "hL", engine=tag,
                 options=TranscribeOptions(),
             )
             assert hit is not None and hit.file_hash == "hL", "确定 revision 后精确命中"
             other = await db.get_cached_result(
-                "hL", "json", engine="qwen3+run:mlx-000000000000",
+                "hL", engine="qwen3+run:mlx-000000000000",
                 options=TranscribeOptions(),
             )
             assert other is None, "他配方不得命中"

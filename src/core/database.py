@@ -8,6 +8,7 @@ PR1 变更：
 - init_db 对旧 schema 自动迁移（加列 + 重建索引）
 - get_cached_result / save_result 增加 engine 参数（默认 funasr 保持向后兼容）
 """
+import asyncio
 import aiosqlite
 import hashlib
 import json
@@ -17,12 +18,7 @@ from pathlib import Path
 from loguru import logger
 from pydantic import ValidationError
 from src.core.config import config
-from src.core.result_projection import (
-    merge_segments_view,
-    project_result_nospk,
-    segments_to_srt_text,
-)
-from src.models.schemas import TranscribeOptions, TranscriptionResult
+from src.models.schemas import TranscribeOptions, TranscriptionResult, TranscriptionSegment
 
 
 # 数据库 schema 当前期望的引擎列默认值（迁移和旧调用兼容时使用）
@@ -264,6 +260,26 @@ def cache_save_engine_for(task, has_words: bool) -> str:
     return tag
 
 
+def restore_funasr_timings(result: TranscriptionResult, raw_result) -> TranscriptionResult:
+    """Decode canonical sentence timings before persistence or when reading legacy rows."""
+    raw = raw_result[0] if isinstance(raw_result, list) and raw_result else raw_result
+    sentences = raw.get("sentence_info") if isinstance(raw, dict) else None
+    if not sentences:
+        return result
+    segments = []
+    for sentence in sentences:
+        text = sentence.get("text", "").strip()
+        if text:
+            speaker_id = sentence.get("spk", 0)
+            segments.append(TranscriptionSegment(
+                start_time=sentence.get("start", 0) / 1000,
+                end_time=sentence.get("end", 0) / 1000,
+                text=text,
+                speaker=f"Speaker{speaker_id + 1}" if isinstance(speaker_id, int) else "Speaker1",
+            ))
+    return result.model_copy(update={"segments": segments, "speakers": sorted({s.speaker for s in segments})})
+
+
 class DatabaseManager:
     """数据库管理器"""
 
@@ -406,24 +422,11 @@ class DatabaseManager:
     async def get_cached_result(
         self,
         file_hash: str,
-        output_format: str = "json",
+        *,
         engine: str = DEFAULT_ENGINE,
         options=None,
     ) -> Optional[TranscriptionResult]:
-        """
-        获取缓存的转录结果
-
-        Args:
-            file_hash: 文件 MD5
-            output_format: 返回格式(json / srt), 影响返回结构
-            engine: 精确缓存标签 (cache_params_for 输出, 可能带 +wa/+nospk 后缀)
-            options: per-request TranscribeOptions. diarize=False 时本出口做 nospk
-                投影 (D3 双出口之一): exact +nospk tag miss → 回退同引擎同 wa-tag
-                diarized 行现场投影 (标 projected, **不回写**, E1+T2); funasr 免折维
-                行 (本身 diarized) 直接出口投影.
-
-        跨引擎 SRT 命中时从 TranscriptionResult.segments 重建(不依赖 raw_result 引擎特定结构).
-        """
+        """Read canonical segments by exact recipe, with same-recipe diarized fallback."""
         if not config.transcription.cache_enabled:
             return None
 
@@ -433,19 +436,17 @@ class DatabaseManager:
             async with aiosqlite.connect(self.db_path) as db:
                 # 1) 先精确匹配 (file_hash, engine)
                 cursor = await db.execute(
-                    "SELECT result, raw_result, file_name, duration, engine "
+                    "SELECT result, CASE WHEN engine = 'funasr' THEN raw_result END, engine "
                     "FROM transcription_cache WHERE file_hash = ? AND engine = ?",
                     (file_hash, engine),
                 )
                 row = await cursor.fetchone()
 
-                # 1.5) nospk 投影回退 (E1): exact +nospk miss → 显式只查同引擎同
-                #      wa-tag 的 diarized 行 (strip "+nospk" 后缀), 禁 cross-engine.
-                #      命中后在出口投影返回, 不回写 (T2: 缓存里永远只有真算结果).
+                # Only the speaker dimension may fall back; never look up another recipe.
                 if row is None and nospk and engine.endswith("+nospk"):
                     diarized_tag = engine[: -len("+nospk")]
                     cursor = await db.execute(
-                        "SELECT result, raw_result, file_name, duration, engine "
+                        "SELECT result, CASE WHEN engine = 'funasr' THEN raw_result END, engine "
                         "FROM transcription_cache WHERE file_hash = ? AND engine = ?",
                         (file_hash, diarized_tag),
                     )
@@ -453,13 +454,13 @@ class DatabaseManager:
                     if row is not None:
                         logger.info(
                             f"nospk 投影回退命中: file_hash={file_hash} "
-                            f"diarized_tag={diarized_tag} (现场投影, 不回写)"
+                            f"diarized_tag={diarized_tag}"
                         )
 
                 if row is None:
                     return None
 
-                result_json, raw_result_json, file_name, duration, cached_engine = row
+                result_json, legacy_raw, cached_engine = row
 
                 # 更新 accessed_at(用 cached_engine 定位实际那行)
                 await db.execute(
@@ -469,83 +470,9 @@ class DatabaseManager:
                 )
                 await db.commit()
 
-                if output_format == "json":
-                    result_data = json.loads(result_json)
-                    result = TranscriptionResult(**result_data)
-                    # D3: funasr 行 JSON 出口先 merge 视图 (句级→合并, 带 span cap),
-                    # 再 nospk。顺序铁律: merge 需要 speaker; 反序会把 null speaker 全并成一条.
-                    # 以行的 engine 列判定, 不看请求; qwen3 家族 (含折维 tag) 一律不过.
-                    merge_applied = False
-                    if cached_engine == "funasr":
-                        result.segments = merge_segments_view(
-                            result.segments,
-                            gap_sec=config.transcription.segment_merge_gap_sec,
-                            max_span_sec=config.transcription.segment_merge_max_span_sec,
-                        )
-                        merge_applied = True
-                    was_projected = False
-                    if nospk:
-                        # 出口投影 (D8): 投影回退行 / funasr diarized 行 → 抹 speaker.
-                        # projected=True 表示"由 diarized 行投影而来"; exact nospk 行
-                        # (真算的) 为 False. metadata 是请求级属性, 不入库.
-                        was_projected = bool(result.speakers)
-                        result = project_result_nospk(result)
-                        if was_projected:
-                            self.projected_serves += 1
-                    # serve 层通道 (与 projected 同形, get 不 pop; 不入库):
-                    # segment_merge_applied 让 cache_hit_metadata 按事实回显 cap 键。
-                    channel = {}
-                    if nospk:
-                        channel["projected"] = was_projected
-                    if merge_applied:
-                        channel["segment_merge_applied"] = True
-                    result.metadata = channel or None
-                    return result
-                if output_format == "srt":
-                    if nospk:
-                        # nospk SRT: 旁路 raw 路径 (funasr raw 会渲染出 SpeakerN: 前缀),
-                        # 从投影 segments 重渲染无前缀 (D8 + T-D #4 渲染点).
-                        # **不过 merge 视图** — SRT 语义是原始分割; 句级直接渲染
-                        # (canonical 改句级后从粗变细是预期修正).
-                        result_data = json.loads(result_json)
-                        tr = TranscriptionResult(**result_data)
-                        was_projected = bool(tr.speakers)
-                        tr = project_result_nospk(tr)
-                        if was_projected:
-                            self.projected_serves += 1
-                        return {
-                            "format": "srt",
-                            "content": self._segments_to_srt(tr.segments),
-                            "file_name": file_name,
-                            "file_hash": file_hash,
-                            "duration": duration,
-                            "projected": was_projected,
-                        }
-                    # SRT 重建分流按 raw 结构而非引擎名 (T-B)：
-                    # raw 含 sentence_info 时走 FunASR 原始重建，否则用 schema 中立 segments。
-                    srt_content = None
-                    if raw_result_json:
-                        raw_result = json.loads(raw_result_json)
-                        raw_data = (
-                            raw_result[0]
-                            if isinstance(raw_result, list) and raw_result
-                            else raw_result
-                        )
-                        if isinstance(raw_data, dict) and "sentence_info" in raw_data:
-                            srt_content = self._generate_srt_from_raw_result(raw_result)
-                    if srt_content is None:
-                        result_data = json.loads(result_json)
-                        tr = TranscriptionResult(**result_data)
-                        srt_content = self._segments_to_srt(tr.segments)
-                    return {
-                        "format": "srt",
-                        "content": srt_content,
-                        "file_name": file_name,
-                        "file_hash": file_hash,
-                        "duration": duration,
-                    }
-
-                return None
+                result = TranscriptionResult(**json.loads(result_json))
+                result.metadata = None
+                return restore_funasr_timings(result, json.loads(legacy_raw)) if legacy_raw else result
         except (aiosqlite.Error, json.JSONDecodeError, ValidationError) as e:
             # 具名异常 (T-B): DB 不可用 / 坏缓存行 (非法 JSON / schema 不符) → 当 miss
             # 处理但必须留日志; 其余异常 (编程错误) 冒泡, 禁止 catch-all 静默吞.
@@ -558,47 +485,39 @@ class DatabaseManager:
     async def save_result(
         self,
         result: TranscriptionResult,
-        raw_result: dict = None,
+        raw_result: dict | list | None = None,
         engine: str = DEFAULT_ENGINE,
-    ):
-        """
-        保存转录结果到缓存
-
-        Args:
-            result: TranscriptionResult 对象
-            raw_result: FunASR 原始输出（用于格式转换；其它引擎可能传 None）
-            engine: ASR 引擎名，作为缓存 key 的一部分
-        """
-        if not config.transcription.cache_enabled:
-            return
-
-        try:
-            async with aiosqlite.connect(self.db_path) as db:
-                # metadata 是请求级属性 (projected 等), 禁止入库 (T-D #9):
-                # 否则缓存读出会继承上次请求的 projected, 污染后续请求.
-                result_json = result.model_dump_json(exclude={"metadata"})
-                raw_result_json = json.dumps(raw_result) if raw_result else None
-
-                await db.execute(
-                    """
-                    INSERT OR REPLACE INTO transcription_cache
-                    (file_hash, file_name, result, raw_result, duration, processing_time, engine)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        result.file_hash,
-                        result.file_name,
-                        result_json,
-                        raw_result_json,
-                        result.duration,
-                        result.processing_time,
-                        engine,
-                    ),
-                )
-                await db.commit()
-                logger.debug(f"转录结果已缓存: {result.file_hash} (engine={engine})")
-        except Exception as e:
-            logger.error(f"保存缓存结果失败: {e}")
+        *,
+        deadline: float | None = None,
+    ) -> None:
+        """Persist canonical data; database and serialization failures reach the caller."""
+        result_json = result.model_dump_json(exclude={"metadata"})
+        raw_result_json = json.dumps(raw_result) if raw_result else None
+        loop = asyncio.get_running_loop()
+        lock_timeout = 5.0 if deadline is None else deadline - loop.time()
+        if lock_timeout <= 0:
+            raise TimeoutError("缓存提交超时")
+        async with aiosqlite.connect(self.db_path, timeout=lock_timeout) as db:
+            await db.execute(
+                """
+                INSERT OR REPLACE INTO transcription_cache
+                (file_hash, file_name, result, raw_result, duration, processing_time, engine)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    result.file_hash,
+                    result.file_name,
+                    result_json,
+                    raw_result_json,
+                    result.duration,
+                    result.processing_time,
+                    engine,
+                ),
+            )
+            if deadline is not None and loop.time() >= deadline:
+                raise TimeoutError("缓存提交超时")
+            await db.commit()
+        logger.debug(f"转录结果已缓存: {result.file_hash} (engine={engine})")
 
     async def clean_old_cache(self):
         """清理缓存:① TTL 过期清理 ② size-cap 数量上限挤出(LRU)。
@@ -674,62 +593,6 @@ class DatabaseManager:
                 "today_count": 0,
                 "projected_serves": self.projected_serves,
             }
-
-    def _segments_to_srt(self, segments) -> str:
-        """从 TranscriptionResult.segments 重建 SRT 字符串(引擎中立).
-
-        该路径不依赖 raw_result 的引擎私有结构，适用于缓存行的 schema 中立渲染。
-        speaker=None (diarize=false 的 nospk 行) 渲染纯文本行。
-
-        实现委托给 result_projection.segments_to_srt_text (渲染点收拢).
-        """
-        return segments_to_srt_text(segments)
-
-    def _generate_srt_from_raw_result(self, raw_result: dict) -> str:
-        """从原始 FunASR 结果生成 SRT 格式字符串"""
-        srt_lines = []
-
-        if isinstance(raw_result, list) and len(raw_result) > 0:
-            result_data = raw_result[0]
-        elif isinstance(raw_result, dict):
-            result_data = raw_result
-        else:
-            logger.warning(f"未知的结果格式: {type(raw_result)}")
-            return ""
-
-        if 'sentence_info' not in result_data:
-            logger.warning("结果中没有sentence_info字段，可能转录失败")
-            return ""
-
-        sentences = result_data.get('sentence_info', [])
-
-        for idx, sentence in enumerate(sentences, 1):
-            start_ms = sentence.get('start', 0)
-            end_ms = sentence.get('end', 0)
-            start_time = self._ms_to_srt_time(start_ms)
-            end_time = self._ms_to_srt_time(end_ms)
-            text = sentence.get('text', '').strip()
-            speaker_id = sentence.get('spk', 0)
-            if isinstance(speaker_id, int):
-                speaker = f"Speaker{speaker_id + 1}"
-            else:
-                speaker = "Speaker1"
-
-            if text:
-                srt_lines.append(f"{idx}")
-                srt_lines.append(f"{start_time} --> {end_time}")
-                srt_lines.append(f"{speaker}:{text}")
-                srt_lines.append("")
-
-        return "\n".join(srt_lines)
-
-    def _ms_to_srt_time(self, milliseconds: int) -> str:
-        """将毫秒四舍五入为整数后转换成 SRT 时间格式。"""
-        total_ms = round(milliseconds)
-        hours, remainder = divmod(total_ms, 3_600_000)
-        minutes, remainder = divmod(remainder, 60_000)
-        seconds, ms = divmod(remainder, 1_000)
-        return f"{hours:02d}:{minutes:02d}:{seconds:02d},{ms:03d}"
 
 
 # 全局数据库管理器实例
