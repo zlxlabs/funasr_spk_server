@@ -132,6 +132,8 @@ class TaskManager:
         # Worker ownership outlives status changes and eviction from self.tasks.
         self._active_tasks: dict[str, TranscriptionTask] = {}
         self._committing_task_ids: set[str] = set()
+        # 缓存提交超时上限（秒），防止 DB 写锁卡死时无限期屏蔽看门狗与取消。
+        self._cache_commit_timeout: float = 30.0
         self._queue_lock = asyncio.Lock()  # 队列操作锁
         # 处理时长 EMA（None=冷启动，用 _COLD_START_TASK_SECONDS）。驱动 retry_after / estimated_wait。
         self._processing_seconds_ema: Optional[float] = None
@@ -881,7 +883,15 @@ class TaskManager:
             if cache_result is not None:
                 self._committing_task_ids.add(task_id)
                 try:
-                    await db_manager.save_result(cache_result, raw_result, engine=save_tag)
+                    await asyncio.wait_for(
+                        db_manager.save_result(cache_result, raw_result, engine=save_tag),
+                        timeout=self._cache_commit_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "CACHE-COMMIT-TIMEOUT task_id={} timeout_s={} engine={}",
+                        task_id, self._cache_commit_timeout, save_tag,
+                    )
                 finally:
                     self._committing_task_ids.remove(task_id)
 

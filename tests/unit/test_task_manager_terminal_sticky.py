@@ -544,3 +544,55 @@ async def test_cancel_during_cache_lookup_cannot_become_completed(config_guard, 
     assert mgr._terminal_counter[TaskStatus.CANCELLED.value] == 1
     assert mgr._terminal_counter[TaskStatus.COMPLETED.value] == 0
     notify_complete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cache_commit_timeout_releases_watchdog_guard(config_guard, tmp_path, monkeypatch):
+    """DB 写锁卡死时缓存提交超时释放 _committing_task_ids，不无限屏蔽看门狗或重跑推理。"""
+    monkeypatch.setattr(config_guard, "default_engine", "funasr")
+    monkeypatch.setattr(config_guard, "cache_enabled", True)
+    mgr = TaskManager()
+    mgr._cache_commit_timeout = 0.02
+    monkeypatch.setattr("src.core.task_manager.task_manager", mgr)
+    await _submit(mgr, "commit-timeout", tmp_path)
+
+    fake = _BlockedTranscriber()
+    fake.release.set()
+    monkeypatch.setattr("src.core.transcriber_dispatch.resolve_transcriber", lambda engine: fake)
+    monkeypatch.setattr(mgr, "_notify_task_progress", AsyncMock())
+    monkeypatch.setattr(mgr, "_notify_task_complete", AsyncMock())
+
+    entered = asyncio.Event()
+    never = asyncio.Event()
+    cancelled = False
+
+    async def hung_save(*args, **kwargs):
+        nonlocal cancelled
+        entered.set()
+        try:
+            await never.wait()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    monkeypatch.setattr("src.core.task_manager.db_manager.save_result", hung_save)
+    records = []
+    sink = logger.add(records.append, level="WARNING", format="{message}")
+    worker = asyncio.create_task(mgr._process_task("commit-timeout"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        assert await asyncio.wait_for(worker, timeout=1.0) is False
+    finally:
+        never.set()
+        if not worker.done():
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+        logger.remove(sink)
+
+    task = mgr.get_task("commit-timeout")
+    assert cancelled is True
+    assert "commit-timeout" not in mgr._committing_task_ids
+    assert mgr.processing_tasks == 0
+    assert task.status is TaskStatus.COMPLETED
+    assert fake.calls == 1
+    assert any("CACHE-COMMIT-TIMEOUT" in str(record) for record in records)
