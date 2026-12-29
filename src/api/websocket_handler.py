@@ -873,6 +873,16 @@ class WebSocketHandler:
         try:
             logger.info(f"完成分片上传: {task_id}, 验证文件完整性...")
 
+            actual_size = os.path.getsize(session["temp_file_path"])
+            if actual_size != upload.request.file_size:
+                await self._cleanup_upload_session(task_id)
+                owns_session = False
+                await self._send_error(
+                    websocket, "size_mismatch",
+                    f"文件大小不匹配: 期望{upload.request.file_size}, 实际{actual_size}",
+                )
+                return
+
             # 将流式 MD5 移出事件循环，避免大文件校验阻塞所有 WebSocket 连接。
             loop = asyncio.get_running_loop()
             file_hash = await loop.run_in_executor(

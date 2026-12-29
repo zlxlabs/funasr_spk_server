@@ -82,6 +82,31 @@ async def test_chunk_validation_failure_leaves_no_pending_task(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("declared_size", [4, 6])
+async def test_chunked_finalize_rejects_declared_size_mismatch(
+    websocket, real_task_manager, tmp_path, declared_size,
+):
+    handler = WebSocketHandler()
+    content = b"audio"
+    request = dict(upload_request(content), file_size=declared_size)
+    await handler._handle_upload_request(websocket, "conn-size", request)
+    task_id = messages(websocket)[-1]["data"]["task_id"]
+    staging = Path(handler.upload_sessions[task_id]["temp_file_path"])
+
+    await handler._handle_chunk_upload(websocket, "conn-size", {
+        "task_id": task_id, "chunk_index": 0, "chunk_data": base64.b64encode(content).decode(),
+    })
+
+    assert messages(websocket)[-1]["type"] == "error"
+    assert messages(websocket)[-1]["data"]["error"] == "size_mismatch"
+    assert handler.upload_sessions == {}
+    assert not staging.exists()
+    assert not (tmp_path / "uploads").exists()
+    assert real_task_manager.tasks == {}
+    assert real_task_manager.task_queue.empty()
+
+
+@pytest.mark.asyncio
 async def test_chunked_upload_rejects_wrong_engine_before_session(websocket, real_task_manager):
     from src.core.config import config
 
