@@ -92,6 +92,17 @@ def test_gguf_prefill_nonzero_decode_code_fails_loud(monkeypatch, gguf_asr_modul
         )
 
 
+def test_gguf_rejects_retired_aligner_before_loading_models(monkeypatch, gguf_asr_module):
+    def unexpected_encoder(**kwargs):
+        pytest.fail("unsupported aligner option must fail before loading models")
+
+    monkeypatch.setattr(gguf_asr_module, "QwenAudioEncoder", unexpected_encoder)
+    with pytest.raises(ValueError, match="QWEN3-GGUF-ALIGNER-REMOVED"):
+        gguf_asr_module.QwenASREngine(
+            gguf_asr_module.ASREngineConfig(model_dir="unused", enable_aligner=True)
+        )
+
+
 def test_gguf_abort_result_is_not_a_successful_transcribe_result(gguf_asr_module):
     engine = object.__new__(gguf_asr_module.QwenASREngine)
     engine._safe_decode = lambda *args, **kwargs: gguf_asr_module.DecodeResult(
@@ -100,7 +111,6 @@ def test_gguf_abort_result_is_not_a_successful_transcribe_result(gguf_asr_module
     engine.encoder = type("Encoder", (), {"encode": lambda self, chunk: (np.zeros((1, 2)), 0.0)})()
     engine.config = _EngineConfig()
     engine.verbose = False
-    engine.aligner = None
     engine._build_prompt_embd = lambda *args, **kwargs: np.zeros((1, 2), dtype=np.float32)
 
     with pytest.raises(RuntimeError, match="QWEN3-GGUF-DECODE-ABORTED"):

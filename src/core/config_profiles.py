@@ -8,8 +8,8 @@ from typing import Any
 PROFILES: dict[str, dict[str, Any]] = {
     "mac_prod": {
         "server": {"port": 8767},
-        "transcription": {"default_engine": "funasr", "qwen3_pool_size": 1},
-        "qwen3": {"asr_encoder_provider": "coreml_ane_full"},
+        "transcription": {"default_engine": "qwen3", "qwen3_pool_size": 1},
+        "qwen3": {"asr_backend": "mlx"},
     },
     "mac_dev": {
         "server": {"port": 8867},

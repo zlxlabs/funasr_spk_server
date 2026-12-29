@@ -1,29 +1,6 @@
 # coding=utf-8
 from dataclasses import dataclass, field
-from enum import Enum, auto
-from typing import Any, List, Optional
-import numpy as np
-
-class MsgType(Enum):
-    CMD_ENCODE = auto()   # 主进程 -> Encoder: 编码请求
-    CMD_ALIGN = auto()    # 主进程 -> Aligner: 对齐请求
-    CMD_STOP = auto()     # 主进程 -> Worker: 停止请求
-    MSG_EMBD = auto()     # Worker -> 主进程: 返回特征 (Encoder)
-    MSG_ALIGN = auto()    # Worker -> 主进程: 返回对齐结果 (Aligner)
-    MSG_READY = auto()    # Worker -> 主进程: 就绪信号
-    MSG_DONE = auto()     # Worker -> 主进程: 已退出信号
-    MSG_ERROR = auto()    # Worker -> 主进程: 错误信号
-
-@dataclass
-class StreamingMessage:
-    """音频编码/对齐进程通用通信协议"""
-    msg_type: MsgType
-    data: Any = None         # 存放音频 chunk 或 embedding/align 结果
-    text: Optional[str] = None # 用于对齐的文本
-    offset_sec: float = 0.0  # 对齐的时间轴偏移
-    language: Optional[str] = None # 语言
-    is_last: bool = False    # 标记是否为最后一段音频
-    encode_time: float = 0.0 # 耗时统计
+from typing import List, Optional
 
 @dataclass
 class DecodeResult:
@@ -88,6 +65,7 @@ class ASREngineConfig:
     chunk_size: float = 40.0    # 每个片段 40s，对应 800 个 token
     memory_num: int = 1         # 记忆一个片段，转录一个片段，对应 1600 个 token
     verbose: bool = True
+    # Keep accepting legacy constructor arguments; the engine rejects enabling the retired aligner.
     enable_aligner: bool = False
     align_config: Optional[AlignerConfig] = None
     # 治理 (上层 Qwen3Config D4): COREML_ANE_FULL backend mlpackage compute_units, 老 env
@@ -100,16 +78,6 @@ class ASREngineConfig:
         # 如果没有显式设置 Encoder 填充时长，则默认与 LLM 分段识别时长对齐
         if self.dml_pad_to is None:
             object.__setattr__(self, 'pad_to', int(self.chunk_size))
-            
-        if self.align_config is None:
-            object.__setattr__(self, 'align_config', AlignerConfig(
-                model_dir=self.model_dir,
-                onnx_provider=self.onnx_provider,
-                llm_use_gpu=self.llm_use_gpu,
-                dml_pad_to=self.dml_pad_to # Aligner 默认也跟随主 pad_to
-            ))
-        elif self.align_config.dml_pad_to is None:
-             object.__setattr__(self.align_config, 'dml_pad_to', int(self.chunk_size))
 
 @dataclass
 class TranscribeResult:

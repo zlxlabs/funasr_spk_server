@@ -5,12 +5,10 @@ import re
 import codecs
 import dataclasses
 import numpy as np
-import multiprocessing as mp
-from pathlib import Path
 from collections import deque
 from typing import Optional, List
 
-from .schema import MsgType, StreamingMessage, DecodeResult, ASREngineConfig, TranscribeResult, ForcedAlignItem, ForcedAlignResult, ASRChunk
+from .schema import DecodeResult, ASREngineConfig, TranscribeResult, ASRChunk
 from .utils import normalize_language_name, validate_language
 from .encoder import QwenAudioEncoder
 from . import llama
@@ -22,11 +20,12 @@ class ASRS_Segment:
     audio_start: float
     audio_end: float
     text: str = ""
-    items: List[ForcedAlignItem] = None   
 
 class QwenASREngine:
-    """Qwen3-ASR 流式转录引擎 (GGUF 后端) - 统一辅助进程架构"""
+    """Recognize audio with the GGUF decoder and ONNX or CoreML encoder."""
     def __init__(self, config: ASREngineConfig):
+        if config.enable_aligner:
+            raise ValueError("QWEN3-GGUF-ALIGNER-REMOVED: use service-level word alignment instead")
         self.config = config
         self.verbose = config.verbose
         if self.verbose: print(f"--- [QwenASR] 初始化引擎 (Provider: {config.onnx_provider}) ---")
@@ -48,13 +47,7 @@ class QwenASREngine:
             encoder_timing_enabled=getattr(config, "encoder_timing_enabled", False),
         )
 
-        # 2. 初始化 Aligner (可选)
-        self.aligner = None
-        if config.enable_aligner and config.align_config:
-            from .aligner import QwenForcedAligner
-            self.aligner = QwenForcedAligner(config.align_config)
-        
-        # 3. 加载识别 LLM
+        # Load the recognition model.
         self.model = llama.LlamaModel(llm_gguf, use_gpu=config.llm_use_gpu)
         self.embedding_table = llama.get_token_embeddings_gguf(llm_gguf)
         self.ctx = llama.LlamaContext(self.model, n_ctx=config.n_ctx, n_batch=4096, embeddings=False)
@@ -220,8 +213,6 @@ class QwenASREngine:
         print(f"  🔹 RTF (实时率) : {rtf:.3f} (越小越快)")
         print(f"  🔹 音频时长    : {audio_duration:.2f} 秒")
         print(f"  🔹 总处理耗时  : {t_total:.2f} 秒")
-        if stats.get("align_time"):
-            print(f"  🔹 对齐耗时    : {stats['align_time']:.3f} 秒")
         print(f"  🔹 编码耗时    : {stats['encode_time']:.3f} 秒")
         print(f"  🔹 LLM 预填充  : {stats['prefill_time']:.3f} 秒 ({stats['prefill_tokens']} tokens, {pre_speed:.1f} tokens/s)")
         print(f"  🔹 LLM 生成    : {stats['decode_time']:.3f} 秒 ({stats['decode_tokens']} tokens, {gen_speed:.1f} tokens/s)")
@@ -263,7 +254,7 @@ class QwenASREngine:
         rollback_num: int = 5,
         streaming: bool = False,
     ) -> TranscribeResult:
-        """运行完整转录流水线 (三级流水线：i+1 预取, i 识别, i-1 对齐)"""
+        """Encode and decode audio chunks in order, retaining context between chunks."""
         # 语言归一化与校验
         if language is not None and str(language).strip().lower() in ("", "auto", "none"):
             language = None
@@ -287,13 +278,12 @@ class QwenASREngine:
         ]
         asr_memory = deque(maxlen=memory_chunks) # 存储 (embd, text)
         total_full_text = ""
-        all_aligned_items: List[ForcedAlignItem] = []
         
         # 统计指标
         stats = {
             "prefill_time": 0.0, "decode_time": 0.0,
             "prefill_tokens": 0, "decode_tokens": 0,
-            "encode_time": 0.0, "align_time": 0.0,
+            "encode_time": 0.0,
         }
         t_main_start = time.time()
 
@@ -333,32 +323,11 @@ class QwenASREngine:
             stats["prefill_tokens"] += res.n_prefill; stats["prefill_time"] += res.t_prefill
             stats["decode_tokens"] += res.n_generate; stats["decode_time"] += res.t_generate
 
-            # 3. 对齐第 i 片段 (同步)
-            if self.aligner and res.text.strip():
-                t_align_start = time.time()
-                # 计算偏移（同步版本逻辑简化：直接使用片起点，不考虑前片动态边界）
-                offset_sec = all_segments[i].audio_start
-                s_smpl, e_smpl = int(offset_sec * sr), int(all_segments[i].audio_end * sr)
-                audio_slice = audio[s_smpl:e_smpl]
-                
-                align_res = self.aligner.align(
-                    audio_slice, 
-                    res.text, 
-                    language=language, 
-                    offset_sec=float(offset_sec)
-                )
-                all_segments[i].items = align_res.items
-                all_aligned_items.extend(align_res.items)
-                stats["align_time"] += (time.time() - t_align_start)
-
-        # 4. 结果整理
-        all_aligned_items.sort(key=lambda x: x.start_time)
         t_total = time.time() - t_main_start
         if self.verbose: self._print_stats(stats, total_duration, t_total)
             
         return TranscribeResult(
             text=total_full_text,
-            alignment=ForcedAlignResult(items=all_aligned_items) if all_aligned_items else None,
             performance=stats,
             chunks=[
                 ASRChunk(

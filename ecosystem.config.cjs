@@ -1,5 +1,5 @@
 // PM2 ecosystem 配置 — PROD 环境
-// 进程名 funasr-server / 端口由 .env 中 FUNASR_SERVER_PORT=8767 决定
+// Mac production: use the isolated MLX environment described in docs/部署.md.
 
 module.exports = {
   apps: [
@@ -7,13 +7,13 @@ module.exports = {
       name: "funasr-server",
       cwd: __dirname,
       script: "run_server.py",
-      interpreter: `${__dirname}/venv/bin/python`,
+      interpreter: `${__dirname}/venv_qwen3_mlx/bin/python`,
 
-      // PROD 自动拉起
+      // Leave headroom for MLX and long-audio decoding on unified memory.
       autorestart: true,
-      max_memory_restart: "8G",
+      max_memory_restart: "24G",
 
-      // 优雅停机给 funasr 足够时间释放模型/MPS
+      // Give workers time to release model and accelerator resources.
       kill_timeout: 10000,
 
       // PM2 日志(只记 stdout/stderr,业务日志走 prod/logs/funasr_server.log)
