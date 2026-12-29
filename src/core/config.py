@@ -220,7 +220,8 @@ class Qwen3Config(Qwen3MlxConfigMixin):
             v = self.num_threads.strip().lower()
             if v == "auto":
                 from src.core.runtime import detect_runtime
-                self.num_threads = detect_runtime((info.context or {}).get("runtime", "")).recommend_num_threads()
+                runtime_override = info.context.get("runtime") if info.context else None
+                self.num_threads = detect_runtime(runtime_override).recommend_num_threads()
             else:
                 self.num_threads = int(v)
         if isinstance(self.provider, str) and self.provider.strip().lower() == "auto":
