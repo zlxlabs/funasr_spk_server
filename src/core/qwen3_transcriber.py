@@ -41,7 +41,6 @@ from src.core.qwen3.merge import (
     merge_asr_chunks_and_diarize,
     merge_asr_and_diarize,
     relabel_segments_by_duration_desc,
-    segments_to_srt,
     snap_segments_to_silence,
 )
 from src.core.qwen3.postprocess import apply_short_segment_guard
@@ -187,11 +186,25 @@ def apply_cluster_centroid_merge_to_turns(
     return out, log
 
 
+def _detect_speech(audio_path, audio_duration, qwen3_config):
+    """Share the speech table (or detection failure) across both postprocessing stages."""
+    try:
+        return ffmpeg_speech_regions(
+            audio_path,
+            audio_duration,
+            noise_db=qwen3_config.silence_vad_noise_db,
+            min_silence_sec=qwen3_config.silence_vad_min_silence_sec,
+        ), None
+    except Exception as exc:
+        return [], str(exc)
+
+
 def apply_silence_align_to_segments(
     segments: list[Segment],
     audio_path: str,
     audio_duration: float,
     qwen3_config,
+    detection=None,
 ) -> tuple[list[Segment], dict]:
     """对 Segment 列表做 silence-aware 切点吸附 (enabled=False 零开销; ffmpeg
     silencedetect 60min ~2s, RTF 影响 <1%).
@@ -204,16 +217,9 @@ def apply_silence_align_to_segments(
         return segments, {"enabled": False}
     if not segments:
         return segments, {"enabled": True, "skipped": "empty_segments"}
-    try:
-        speech_regions = ffmpeg_speech_regions(
-            audio_path,
-            audio_duration,
-            noise_db=qwen3_config.silence_vad_noise_db,
-            min_silence_sec=qwen3_config.silence_vad_min_silence_sec,
-        )
-    except Exception as exc:
-        # ffmpeg 失败不应阻塞转录, 退化为不做 snap
-        return segments, {"enabled": True, "error": str(exc)}
+    speech_regions, error = detection or _detect_speech(audio_path, audio_duration, qwen3_config)
+    if error is not None:
+        return segments, {"enabled": True, "error": error}
     new_segs, stats = snap_segments_to_silence(
         segments,
         speech_regions,
@@ -228,30 +234,18 @@ def apply_silence_align_to_segments(
 
 def apply_nospk_split_to_segments(
     segments: list[Segment],
-    audio_path: str,
     audio_duration: float,
     qwen3_config,
+    detection,
 ) -> tuple[list[Segment], dict]:
-    """diarize=false 超长段分层切分 wrapper (词隙切→静音切→硬切, 见 segment_split.py).
-
-    enabled=False / 空输入 / ffmpeg 异常 → fallback to input 不阻塞; 与 silence_align
-    各自独立调 ffmpeg (不共享 speech_regions).
-    segments: nospk 路径 Segment 列表; qwen3_config: 读 nospk_split_* + silence_vad_*.
-    Returns: (new_segments, stats).
-    """
+    """Split long no-speaker segments using the shared speech table."""
     if not getattr(qwen3_config, "nospk_split_enabled", True):
         return segments, {"enabled": False}
     if not segments:
         return segments, {"enabled": True, "skipped": "empty_segments"}
-    try:
-        speech_regions = ffmpeg_speech_regions(
-            audio_path,
-            audio_duration,
-            noise_db=qwen3_config.silence_vad_noise_db,
-            min_silence_sec=qwen3_config.silence_vad_min_silence_sec,
-        )
-    except Exception as exc:
-        return segments, {"enabled": True, "error": str(exc)}
+    speech_regions, error = detection
+    if error is not None:
+        return segments, {"enabled": True, "error": error}
     from src.core.qwen3.segment_split import split_long_segments
 
     new_segs, stats = split_long_segments(
@@ -1052,15 +1046,13 @@ class Qwen3DiarizeTranscriber:
             else:
                 merged_segments = []
 
-        # silence-aware 切点对齐 (spike 405abf6): 段切点吸附到最近静音中点
-        # (60min +33pp); short-guard 之后的干净段上跑, ffmpeg 失败不阻塞主流程.
-        merged_segments, silence_stats = await loop.run_in_executor(
-            None,
-            apply_silence_align_to_segments,
-            merged_segments,
-            audio_path,
-            asr_result.duration,
-            self,
+        detection = None
+        if merged_segments and (self.silence_align_enabled or (not do_diarize and self.nospk_split_enabled)):
+            detection = await loop.run_in_executor(None, _detect_speech, audio_path, asr_result.duration, self)
+
+        # Snap before word alignment, then reuse the same detection for splitting.
+        merged_segments, silence_stats = apply_silence_align_to_segments(
+            merged_segments, audio_path, asr_result.duration, self, detection,
         )
         if silence_stats.get("enabled"):
             if silence_stats.get("error"):
@@ -1096,9 +1088,9 @@ class Qwen3DiarizeTranscriber:
                 None,
                 apply_nospk_split_to_segments,
                 merged_segments,
-                audio_path,
                 asr_result.duration,
                 self,
+                detection,
             )
             if nospk_split_stats.get("enabled"):
                 if nospk_split_stats.get("error"):
@@ -1162,8 +1154,8 @@ class Qwen3DiarizeTranscriber:
         # 挂的 words 转 WordTimestamp, confidence 暂留 None (MMS score 非 0-1 校准置信度).
         segments = [
             TranscriptionSegment(
-                start_time=round(s.start, 2),
-                end_time=round(s.end, 2),
+                start_time=round(s.start, 3),
+                end_time=round(s.end, 3),
                 text=s.text,
                 # diarize=False 出口转 null (D8): 未做说话人区分, 与"真只有一人"可区分
                 speaker=f"Speaker{s.speaker + 1}" if do_diarize else None,
@@ -1187,7 +1179,9 @@ class Qwen3DiarizeTranscriber:
         speakers = sorted(set(seg.speaker for seg in segments)) if do_diarize else []
 
         if output_format == "srt":
-            srt_content = segments_to_srt(merged_segments, include_speaker=do_diarize)
+            from src.core.result_projection import segments_to_srt_text
+
+            srt_content = segments_to_srt_text(segments)
             await self._report_progress(progress_callback, 100, task_id)
             rtf = processing_time / asr_result.duration if asr_result.duration > 0 else 0.0
             logger.info(
