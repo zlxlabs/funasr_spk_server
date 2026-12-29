@@ -1,15 +1,4 @@
-"""T-B (diarize 开关前置 commit 0) — qwen3 + SRT 缓存命中返回空 bug 复现与修复
-
-现行 bug 链:
-1. task_manager._process_task SRT 模式存 TranscriptionResult(segments=[]) 进缓存
-2. qwen3 raw_result 无 sentence_info (qwen3_transcriber raw 是 asr_text/turns 结构)
-3. database.get_cached_result SRT exact-hit 同引擎走 _generate_srt_from_raw_result
-   (funasr 私有 sentence_info 重建路径) → 返回 ""
-
-修法: SRT 模式 engine 返回携真 segments、缓存存真 segments; database SRT 重建
-按 raw 结构分流 (sentence_info → funasr raw 路径, 否则 → schema 中立 segments 路径).
-同时把 get_cached_result 的 catch-all 换成具名异常 (坏行不静默吞).
-"""
+"""Verify canonical segments survive storage and feed both JSON and SRT views."""
 from __future__ import annotations
 
 import json
@@ -107,18 +96,14 @@ class TestTaskManagerSrtCachesRealSegments:
             TranscriptionSegment(start_time=0.0, end_time=5.0, text="你好", speaker="Speaker1"),
             TranscriptionSegment(start_time=5.0, end_time=10.0, text="再见", speaker="Speaker2"),
         ]
-        srt_dict = {
-            "format": "srt",
-            "content": "1\n00:00:00,000 --> 00:00:05,000\nSpeaker1:你好\n",
-            "file_name": "x.wav",
-            "file_hash": "h-srt",
-            "duration": 10.0,
-            "processing_time": 0.5,
-            "raw_result": {"asr_text": "你好再见", "engine": "qwen3"},
-            "segments": real_segments,
-        }
+        source = TranscriptionResult(
+            task_id="srt1", file_name="x.wav", file_hash="h-srt", duration=10,
+            processing_time=.5, speakers=["Speaker1", "Speaker2"], segments=real_segments,
+        )
         fake_transcriber = MagicMock()
-        fake_transcriber.transcribe = AsyncMock(return_value=srt_dict)
+        fake_transcriber.transcribe = AsyncMock(
+            return_value=(source, {"asr_text": "你好再见", "engine": "qwen3"}),
+        )
 
         with patch("src.core.transcriber_dispatch.resolve_transcriber", return_value=fake_transcriber), \
              patch("src.core.task_manager.db_manager") as mock_db:
@@ -161,15 +146,17 @@ class TestDatabaseSrtHitQwen3Raw:
         qwen3_raw = {"asr_text": "你好再见", "turns": [], "engine": "qwen3"}
         await db.save_result(result, raw_result=qwen3_raw, engine="qwen3")
 
-        cached = await db.get_cached_result(result.file_hash, output_format="srt", engine="qwen3")
+        from src.core.result_projection import segments_to_srt_text
+
+        cached = await db.get_cached_result(result.file_hash, engine="qwen3")
         assert cached is not None
-        assert cached["format"] == "srt"
-        assert cached["content"].strip(), "qwen3 SRT 缓存命中不能返回空 content (T-B bug)"
-        assert "Speaker1:你好" in cached["content"]
+        srt = segments_to_srt_text(cached.segments)
+        assert srt.strip(), "qwen3 SRT 缓存命中不能返回空 content (T-B bug)"
+        assert "Speaker1:你好" in srt
 
     @pytest.mark.asyncio
-    async def test_srt_hit_with_funasr_raw_keeps_raw_path(self, tmp_path):
-        """funasr 行 (raw 有 sentence_info) 仍走原 raw 重建路径, 行为不变"""
+    async def test_srt_hit_restores_legacy_funasr_sentences(self, tmp_path):
+        """Legacy FunASR rows recover precise sentences before the common renderer."""
         db = DatabaseManager(db_path=str(tmp_path / "t.db"))
         await db.init_db()
         result = make_result_with_segments(file_hash="h-fun")
@@ -180,10 +167,11 @@ class TestDatabaseSrtHitQwen3Raw:
         }]
         await db.save_result(result, raw_result=funasr_raw, engine="funasr")
 
-        cached = await db.get_cached_result("h-fun", output_format="srt", engine="funasr")
+        from src.core.result_projection import segments_to_srt_text
+
+        cached = await db.get_cached_result("h-fun", engine="funasr")
         assert cached is not None
-        # raw 路径: 文本来自 sentence_info, 不是 result.segments
-        assert "Speaker1:原始句子" in cached["content"]
+        assert "Speaker1:原始句子" in segments_to_srt_text(cached.segments)
 
 
 # ==================== 4. 坏缓存行: 具名异常, 不静默吞 ====================
@@ -203,7 +191,7 @@ class TestBadCacheRowNamedExceptions:
                 ("h-bad", "x.wav", "{not-json", "qwen3"),
             )
             await conn.commit()
-        cached = await db.get_cached_result("h-bad", output_format="json", engine="qwen3")
+        cached = await db.get_cached_result("h-bad", engine="qwen3")
         assert cached is None
 
     @pytest.mark.asyncio
@@ -216,4 +204,4 @@ class TestBadCacheRowNamedExceptions:
 
         with patch("src.core.database.json.loads", side_effect=RuntimeError("boom")):
             with pytest.raises(RuntimeError):
-                await db.get_cached_result("h-prop", output_format="json", engine="qwen3")
+                await db.get_cached_result("h-prop", engine="qwen3")

@@ -133,7 +133,7 @@ class TestCrossEngineExcludesFoldedRows:
         )
         await db.save_result(wa_result, raw_result={"engine": "qwen3"}, engine="qwen3+wa:chi")
         hit = await db.get_cached_result(
-            "hX", "json", engine="qwen3", options=TranscribeOptions(word_align=False),
+            "hX", engine="qwen3", options=TranscribeOptions(word_align=False),
         )
         assert hit is None, "base 请求不应命中其他标签"
 

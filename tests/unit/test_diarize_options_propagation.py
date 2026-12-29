@@ -118,7 +118,7 @@ async def test_chunked_finalize_builds_request_with_diarize(fake_ws, tmp_path):
         "received_chunks": 1, "temp_file_path": str(temp_file),
         "chunks_received": {0}, "output_format": "json",
         "force_refresh": True,  # 跳过缓存查询路径
-        "connection_id": "conn-1", "engine": None,
+        "connection_id": "conn-1", "engine": None, "state": "uploading",
         "language": "eng", "diarize": False,
     }
     handler.upload_sessions["t-fin"] = session
@@ -177,7 +177,7 @@ async def test_chunked_finalize_builds_request_with_word_align(fake_ws, tmp_path
         "received_chunks": 1, "temp_file_path": str(temp_file),
         "chunks_received": {0}, "output_format": "json",
         "force_refresh": True,  # 跳过缓存查询路径
-        "connection_id": "conn-1", "engine": None,
+        "connection_id": "conn-1", "engine": None, "state": "uploading",
         "language": "eng", "diarize": True, "word_align": True,
     }
     handler.upload_sessions["t-finwa"] = session

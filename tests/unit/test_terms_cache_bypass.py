@@ -6,6 +6,7 @@ import pytest
 from src.core.database import cache_allowed_for
 from src.core.task_manager import TaskManager
 from src.models.schemas import (
+    TaskStatus,
     TranscribeOptions,
     TranscriptionResult,
     TranscriptionSegment,
@@ -23,19 +24,13 @@ def _task(tmp_path, *, task_id="terms-cache", output_format="json", terms=None, 
     )
 
 
-def _result(task_id, output_format):
+def _result(task_id):
     segment = TranscriptionSegment(start_time=0, end_time=1, text="ok", speaker="Speaker1")
     result = TranscriptionResult(
         task_id=task_id, file_name="x.wav", file_hash=task_id, duration=1,
         segments=[segment], speakers=["Speaker1"], processing_time=0.1,
     )
-    if output_format == "json":
-        return result, {}
-    return {
-        "segments": [segment], "file_name": "x.wav", "file_hash": task_id,
-        "duration": 1, "processing_time": 0.1, "content": "1\ntext",
-        "raw_result": [],
-    }
+    return result, {}
 
 
 def test_cache_allowed_for_terms_is_pure_and_empty_compatible():
@@ -67,7 +62,7 @@ async def test_worker_terms_skips_second_read_and_result_write(tmp_path, output_
         terms=["Alpha"], engine=engine,
     )
     manager.tasks[task.task_id] = task
-    transcriber = MagicMock(transcribe=AsyncMock(return_value=_result(task.task_id, output_format)))
+    transcriber = MagicMock(transcribe=AsyncMock(return_value=_result(task.task_id)))
     with patch("src.core.transcriber_dispatch.resolve_transcriber", return_value=transcriber), \
          patch("src.core.task_manager.db_manager") as db, \
          patch("src.core.database.cache_params_for") as params, \
@@ -79,6 +74,7 @@ async def test_worker_terms_skips_second_read_and_result_write(tmp_path, output_
              patch.object(manager, "_maybe_delete_task_file", new=AsyncMock()):
             await manager._process_task(task.task_id)
     transcriber.transcribe.assert_awaited_once()
+    assert task.status == TaskStatus.COMPLETED
     db.get_cached_result.assert_not_called()
     db.save_result.assert_not_called()
     params.assert_not_called()
@@ -94,7 +90,7 @@ async def test_empty_terms_preserves_submit_worker_reads_and_final_write(tmp_pat
     )
     manager.tasks[task.task_id] = task
     transcriber = MagicMock(
-        transcribe=AsyncMock(return_value=_result(task.task_id, output_format)),
+        transcribe=AsyncMock(return_value=_result(task.task_id)),
     )
     with patch("src.core.transcriber_dispatch.resolve_transcriber", return_value=transcriber), \
          patch("src.core.task_manager.db_manager") as db, \

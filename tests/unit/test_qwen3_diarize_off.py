@@ -234,12 +234,11 @@ async def test_word_align_still_runs_with_diarize_off(tmp_path):
 # ==================== database SRT 渲染点容忍 speaker=None ====================
 
 
-def test_database_segments_to_srt_renders_none_speaker_without_prefix():
-    from src.core.database import DatabaseManager
+def test_segments_to_srt_renders_none_speaker_without_prefix():
+    from src.core.result_projection import segments_to_srt_text
 
-    db = DatabaseManager.__new__(DatabaseManager)
     segs = [TranscriptionSegment(start_time=0, end_time=1, text="你好", speaker=None)]
-    srt = db._segments_to_srt(segs)
+    srt = segments_to_srt_text(segs)
     assert "None" not in srt
     assert "Speaker" not in srt
     assert "你好" in srt

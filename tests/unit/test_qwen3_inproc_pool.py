@@ -742,14 +742,14 @@ class TestMlxEndToEndChain:
         await db.save_result(result, raw_result=raw, engine=cache_engine)
 
         hit = await db.get_cached_result(
-            result.file_hash, "json", engine=cache_params_for(task),
+            result.file_hash, engine=cache_params_for(task),
             options=TranscribeOptions(),
         )
         assert hit is not None, "+run:mlx 配方精确命中"
         assert hit.file_hash == result.file_hash
 
         bare = await db.get_cached_result(
-            result.file_hash, "json", engine="qwen3",
+            result.file_hash, engine="qwen3",
             options=TranscribeOptions(),
         )
         assert bare is None, "裸 qwen3 不得跨配方命中 MLX 行"

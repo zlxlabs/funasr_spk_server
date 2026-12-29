@@ -100,13 +100,12 @@ async def test_finalize_cache_lookup_strips_whitespace_engine_to_default(tmp_pat
     with (
         patch("src.core.database.cache_params", side_effect=fake_cache_params),
         patch("src.core.database.db_manager.get_cached_result", new=AsyncMock(return_value=None)),
-        patch("src.core.result_projection.cache_hit_metadata", return_value=({}, None, False)),
         patch("src.core.task_manager.task_manager") as tm,
         patch.object(handler, "_send_message", new=AsyncMock()),
         patch.object(handler, "_send_error", new=AsyncMock()),
     ):
         monkeypatch.setattr("src.core.config.config.server.upload_dir", str(tmp_path / "uploads"))
-        tm.create_task = AsyncMock(return_value=MagicMock(task_id=task_id))
+        tm.create_task = AsyncMock(return_value=MagicMock(task_id=task_id, completed_at=None))
         tm.submit_task = AsyncMock(return_value=None)
         await handler._finalize_chunked_upload(ws, task_id)
 
@@ -131,13 +130,12 @@ async def test_finalize_cache_lookup_strips_padded_engine(tmp_path, monkeypatch)
     with (
         patch("src.core.database.cache_params", side_effect=fake_cache_params),
         patch("src.core.database.db_manager.get_cached_result", new=AsyncMock(return_value=None)),
-        patch("src.core.result_projection.cache_hit_metadata", return_value=({}, None, False)),
         patch("src.core.task_manager.task_manager") as tm,
         patch.object(handler, "_send_message", new=AsyncMock()),
         patch.object(handler, "_send_error", new=AsyncMock()),
     ):
         monkeypatch.setattr("src.core.config.config.server.upload_dir", str(tmp_path / "uploads"))
-        tm.create_task = AsyncMock(return_value=MagicMock(task_id=task_id))
+        tm.create_task = AsyncMock(return_value=MagicMock(task_id=task_id, completed_at=None))
         tm.submit_task = AsyncMock(return_value=None)
         await handler._finalize_chunked_upload(ws, task_id)
 

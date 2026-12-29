@@ -124,6 +124,7 @@ async def test_nonempty_terms_skip_chunked_finalize_cache_lookup(handler, fake_w
         "temp_file_path": str(temp_file), "finalized_file_path": str(temp_file), "force_refresh": False,
         "output_format": "json", "engine": None, "language": None, "diarize": True,
         "word_align": None, "terms": ["Alpha"], "request": request,
+        "state": "uploading", "received_chunks": 1, "total_chunks": 1,
     }
     with patch.object(handler, "_calculate_file_hash", return_value="h-terms"), \
          patch.object(handler, "_cleanup_upload_session", new=AsyncMock()), \

@@ -56,18 +56,24 @@ def _patches(regions):
 
 
 @pytest.mark.asyncio
-async def test_nospk_long_chunk_split_by_silence(tmp_path):
+@pytest.mark.parametrize("silence_align", [False, True])
+async def test_nospk_long_chunk_split_by_silence(tmp_path, silence_align):
     audio = tmp_path / "x.wav"
     audio.write_bytes(b"\x00")
-    tx = _make_tx(nospk_split_max_segment_sec=15.0)
+    tx = _make_tx(nospk_split_max_segment_sec=15.0, silence_align_enabled=silence_align)
     from contextlib import ExitStack
     with ExitStack() as st:
         for p in _patches(_regions_with_gaps(13.0, 26.0)):
             st.enter_context(p)
+        detect = st.enter_context(patch(
+            "src.core.qwen3_transcriber.ffmpeg_speech_regions",
+            return_value=_regions_with_gaps(13.0, 26.0),
+        ))
         result, raw = await tx.transcribe(
             audio_path=str(audio), task_id="t", output_format="json",
             options=TranscribeOptions(diarize=False),
         )
+    detect.assert_called_once()
     assert len(result.segments) == 3, "40s chunk 应按静音中点切成 3 片"
     assert result.segments[0].end_time == pytest.approx(13.0, abs=0.01)
     assert all(s.speaker is None for s in result.segments)
