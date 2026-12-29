@@ -54,15 +54,29 @@ class TestProfileDefaults:
 
     def test_mac_prod_profile(self, monkeypatch, tmp_path):
         monkeypatch.setenv("FUNASR_PROFILE", "mac_prod")
+        monkeypatch.setenv("FUNASR_RUNTIME", "mac_ane")
+        monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "ort_cpu")
+        from src.core.qwen3 import mlx_config
+        from src.core.runtime import detect_runtime
+
+        # Stand in for the two packages installed in the Mac production venv.
+        monkeypatch.setattr(mlx_config.importlib.util, "find_spec", lambda _: object())
         cfg = Config.load_from_file(_write_config(tmp_path, {}))
         assert cfg.server.port == 8767
-        # Mac 生产主力引擎 = funasr(速度快、大内存并发友好); qwen3 在 Mac 仅按需用
-        # FUNASR_DEFAULT_ENGINE=qwen3 临时切. CUDA profile 才默认 qwen3.
-        assert cfg.transcription.default_engine == "funasr"
-        # qwen3 配置(pool/encoder)保留, 供 env 临时切 qwen3 时即用
-        assert cfg.qwen3.asr_encoder_provider == "coreml_ane_full"
-        # Mac CPU word_align +17% RTF, profile 保持关 (字段默认 False)
+        assert cfg.transcription.default_engine == "qwen3"
+        assert cfg.transcription.qwen3_pool_size == 1
+        assert cfg.qwen3.asr_backend == "mlx"
+        assert detect_runtime().recommend_diarize_backend() == "ort_cpu"
         assert cfg.qwen3.word_align_enabled is False
+
+    def test_mac_prod_profile_allows_funasr_rollback(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("FUNASR_PROFILE", "mac_prod")
+        monkeypatch.setenv("FUNASR_RUNTIME", "cpu")
+        monkeypatch.setenv("FUNASR_DEFAULT_ENGINE", "funasr")
+        cfg = Config.load_from_file(_write_config(tmp_path, {}))
+        assert cfg.server.port == 8767
+        assert cfg.transcription.default_engine == "funasr"
+        assert cfg.qwen3.asr_backend == "mlx"
 
     def test_mac_dev_profile(self, monkeypatch, tmp_path):
         monkeypatch.setenv("FUNASR_PROFILE", "mac_dev")
