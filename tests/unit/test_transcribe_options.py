@@ -161,6 +161,9 @@ async def test_cache_lookup_uses_options_language(tmp_path, monkeypatch):
             mock_db.get_cached_result = AsyncMock(return_value=None)
             await tm.submit_task("t-cache", str(fake_file))
             engine_arg = mock_db.get_cached_result.call_args.kwargs.get("engine")
-            assert engine_arg == "qwen3+wa:eng", f"cache tag 应折 options.language: {engine_arg}"
+            from src.core.database import cache_params
+
+            base = cache_params("qwen3", TranscribeOptions(word_align=False))
+            assert engine_arg == f"{base}+wa:eng", f"cache tag 应折 options.language: {engine_arg}"
     finally:
         config.transcription.default_engine = original_engine

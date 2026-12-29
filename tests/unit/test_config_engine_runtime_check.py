@@ -11,7 +11,7 @@ A3 — startup engine ↔ runtime 兼容性 fail-fast
 1. default_engine=qwen3 + mock CudaRuntime.validate() raise → errors 含 "onnxruntime-gpu"
 2. default_engine=funasr + 同条件 → 不挂 (FunASR 不用 ORT CUDA)
 3. default_engine=qwen3 + mock CudaRuntime.validate() OK → 不挂
-4. default_engine=qwen3 + Mac runtime → 不挂 (走 sherpa CPU, 跟 ORT 无关)
+4. default_engine=qwen3 + Mac runtime → CPU diarization does not require the CUDA EP
 """
 import os
 import pytest
@@ -93,7 +93,7 @@ class TestEngineRuntimeFailFast:
         assert cfg.transcription.default_engine == "qwen3"
 
     def test_qwen3_engine_mac_runtime_ok(self, monkeypatch, tmp_path):
-        """default_engine=qwen3 + Mac runtime → 不挂 (sherpa CPU 路径不需要 ORT CUDA EP)"""
+        """The Mac CPU diarization path does not require the ORT CUDA EP."""
         monkeypatch.setattr(runtime_module, "detect_runtime", lambda *args, **kw: runtime_module.MacRuntime())
         cfg = Config.load_from_file(
             _write_config(tmp_path, {"transcription": {"default_engine": "qwen3"}})

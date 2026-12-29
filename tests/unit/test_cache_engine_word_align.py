@@ -12,8 +12,17 @@ from __future__ import annotations
 
 import pytest
 
-from src.core.database import compute_cache_engine, cache_params
+from src.core.database import build_qwen3_run_recipe, compute_cache_engine, cache_params
 from src.models.schemas import TranscribeOptions
+
+
+@pytest.fixture
+def ort_cpu_tag(monkeypatch):
+    from src.core.config import config
+
+    monkeypatch.setattr(config, "runtime", "cpu")
+    monkeypatch.setattr(config.qwen3, "diarize_backend", "auto")
+    return f"qwen3+run:{build_qwen3_run_recipe(diarize_backend='ort_cpu')}"
 
 
 class TestComputeCacheEngine:
@@ -94,20 +103,20 @@ class TestComputeCacheEngine:
 class TestCacheParamsReadsOptions:
     """决策 1A: cache_params 读 options.word_align (非全局 config)."""
 
-    def test_cache_params_uses_options_word_align_on(self):
+    def test_cache_params_uses_options_word_align_on(self, ort_cpu_tag):
         opts = TranscribeOptions(language="eng", word_align=True)
         engine = cache_params("qwen3", opts)
-        assert engine == "qwen3+wa:eng"
+        assert engine == f"{ort_cpu_tag}+wa:eng"
 
-    def test_cache_params_uses_options_word_align_off(self):
+    def test_cache_params_uses_options_word_align_off(self, ort_cpu_tag):
         opts = TranscribeOptions(language="eng", word_align=False)
         engine = cache_params("qwen3", opts)
-        assert engine == "qwen3"
+        assert engine == ort_cpu_tag
 
-    def test_cache_params_srt_drops_wa(self):
+    def test_cache_params_srt_drops_wa(self, ort_cpu_tag):
         opts = TranscribeOptions(language="eng", word_align=True)
         engine = cache_params("qwen3", opts, output_format="srt")
-        assert engine == "qwen3"
+        assert engine == ort_cpu_tag
 
 
 class TestCrossEngineExcludesFoldedRows:
@@ -150,14 +159,13 @@ class TestCacheSaveEngineDecisionB:
             options=TranscribeOptions(language=language, diarize=diarize, word_align=word_align),
         )
 
-    def test_has_words_keeps_wa_tag(self):
+    def test_has_words_keeps_wa_tag(self, ort_cpu_tag):
         from src.core.database import cache_save_engine_for
-        assert cache_save_engine_for(self._task(word_align=True), has_words=True) == "qwen3+wa:chi"
+        assert cache_save_engine_for(self._task(word_align=True), has_words=True) == f"{ort_cpu_tag}+wa:chi"
 
-    def test_no_words_demotes_wa_tag(self):
+    def test_no_words_demotes_wa_tag(self, ort_cpu_tag):
         from src.core.database import cache_save_engine_for
-        # 请求 +wa 但无词 → 降回 base qwen3 (不毒化)
-        assert cache_save_engine_for(self._task(word_align=True), has_words=False) == "qwen3"
+        assert cache_save_engine_for(self._task(word_align=True), has_words=False) == ort_cpu_tag
 
     def test_no_words_keeps_other_dims(self):
         from src.core.database import cache_save_engine_for
@@ -165,6 +173,6 @@ class TestCacheSaveEngineDecisionB:
         tag = cache_save_engine_for(self._task(word_align=True, diarize=False), has_words=False)
         assert tag == "qwen3+nospk"
 
-    def test_non_wa_request_unaffected(self):
+    def test_non_wa_request_unaffected(self, ort_cpu_tag):
         from src.core.database import cache_save_engine_for
-        assert cache_save_engine_for(self._task(word_align=False), has_words=False) == "qwen3"
+        assert cache_save_engine_for(self._task(word_align=False), has_words=False) == ort_cpu_tag

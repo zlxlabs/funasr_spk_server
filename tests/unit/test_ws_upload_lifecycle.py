@@ -134,13 +134,15 @@ async def test_chunked_srt_cache_key_includes_output_format(
 ):
     """分片 SRT 缓存查询须以 SRT 折维，避免误查 JSON word-align 缓存 tag。"""
     from src.core.config import config
+    from src.core.database import cache_params
+    from src.models.schemas import TranscribeOptions
 
     monkeypatch.setattr(config.transcription, "default_engine", "qwen3")
     content = b"chunked cache payload"
     file_hash = hashlib.md5(content).hexdigest()
-    await real_cache_db.save_result(
-        cacheable_result(file_hash), raw_result=None, engine="qwen3"
-    )
+    # Seed the actual SRT key, leaving the JSON +wa key empty.
+    engine = cache_params("qwen3", TranscribeOptions(word_align=True), output_format="srt")
+    await real_cache_db.save_result(cacheable_result(file_hash), raw_result=None, engine=engine)
     handler = WebSocketHandler()
 
     await handler._handle_message(websocket, "conn-chunk-cache", {

@@ -69,7 +69,7 @@ def test_diarize_backend_auto_is_none_and_unknown_is_fail_fast(monkeypatch, tmp_
     monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", " AUTO ")
     assert runtime_module.normalize_diarize_backend(" AUTO ") is None
     assert runtime_module.CudaRuntime().recommend_diarize_backend() == "ort_cuda"
-    assert runtime_module.CpuRuntime().recommend_diarize_backend() == "sherpa"
+    assert runtime_module.CpuRuntime().recommend_diarize_backend() == "ort_cpu"
     Config.load_from_file(_config(tmp_path))
 
     monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "mystery")
@@ -77,6 +77,19 @@ def test_diarize_backend_auto_is_none_and_unknown_is_fail_fast(monkeypatch, tmp_
         runtime_module.normalize_diarize_backend("mystery")
     with pytest.raises(ValueError, match="QWEN3-UNKNOWN-DIARIZE-BACKEND"):
         Config.load_from_file(_config(tmp_path))
+
+
+@pytest.mark.parametrize("source", ["env", "json"])
+def test_retired_diarize_backend_fails_at_config_load(monkeypatch, tmp_path, source):
+    configured = {"qwen3": {"diarize_backend": " ShErPa "}} if source == "json" else {}
+    if source == "env":
+        monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", " ShErPa ")
+    message = r"QWEN3-RETIRED-DIARIZE-BACKEND:.*sherpa.*ort_cpu.*ort_cuda.*auto"
+    # Refuse the retired value even on a FunASR instance, before loading any models.
+    with pytest.raises(ValueError, match=message):
+        Config.load_from_file(_config(tmp_path, configured))
+    with pytest.raises(ValueError, match=message):
+        runtime_module.normalize_diarize_backend(" ShErPa ")
 
 
 def test_threads_auto_resolves_to_runtime_recommendation(monkeypatch, tmp_path):
@@ -97,14 +110,14 @@ def test_diarize_backend_env_is_single_source_for_runtime_and_cache(monkeypatch,
     monkeypatch.setattr(config_module, "config", cfg)
     assert cfg.runtime == "cpu"
     assert cfg.qwen3.diarize_backend == "auto"
-    assert runtime_module.detect_runtime().recommend_diarize_backend() == "sherpa"
-    sherpa_recipe = build_qwen3_run_recipe(diarize_backend="sherpa")
-    assert _qwen3_effective_run_recipe(TranscribeOptions()) == sherpa_recipe
+    assert runtime_module.detect_runtime().recommend_diarize_backend() == "ort_cpu"
+    cpu_recipe = build_qwen3_run_recipe(diarize_backend="ort_cpu")
+    assert _qwen3_effective_run_recipe(TranscribeOptions()) == cpu_recipe
 
     monkeypatch.delenv("FUNASR_RUNTIME")
     monkeypatch.delenv("FUNASR_QWEN3_DIARIZE_BACKEND")
     assert runtime_module.detect_runtime().name == "cpu"
-    assert _qwen3_effective_run_recipe(TranscribeOptions()) == sherpa_recipe
+    assert _qwen3_effective_run_recipe(TranscribeOptions()) == cpu_recipe
 
     cfg = Config.load_from_file(path)
     monkeypatch.setattr(config_module, "config", cfg)
@@ -136,28 +149,28 @@ async def test_configured_diarize_backend_switch_rejects_old_sqlite_cache_row(mo
     )
 
     monkeypatch.setattr(config_module, "config", Config.load_from_file(path))
-    assert runtime_module.detect_runtime().recommend_diarize_backend() == "sherpa"
-    sherpa_tag = cache_params("qwen3", options)
-    await db.save_result(result, engine=sherpa_tag)
-    assert await db.get_cached_result(result.file_hash, engine=sherpa_tag, options=options) is not None
+    assert runtime_module.detect_runtime().recommend_diarize_backend() == "ort_cpu"
+    cpu_tag = cache_params("qwen3", options)
+    await db.save_result(result, engine=cpu_tag)
+    assert await db.get_cached_result(result.file_hash, engine=cpu_tag, options=options) is not None
 
     monkeypatch.setenv("FUNASR_PROFILE", "test_runtime")
     monkeypatch.setattr(config_module, "config", Config.load_from_file(path))
     assert runtime_module.detect_runtime().recommend_diarize_backend() == "ort_cuda"
     cuda_tag = cache_params("qwen3", options)
-    assert cuda_tag != sherpa_tag
+    assert cuda_tag != cpu_tag
     assert await db.get_cached_result(result.file_hash, engine=cuda_tag, options=options) is None
     nospk = options.model_copy(update={"diarize": False})
     assert cache_params("qwen3", nospk) == "qwen3+nospk"
 
-    monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "sherpa")
+    monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "ort_cpu")
     monkeypatch.setattr(config_module, "config", Config.load_from_file(path))
-    assert runtime_module.detect_runtime().recommend_diarize_backend() == "sherpa"
-    assert cache_params("qwen3", options) == sherpa_tag
+    assert runtime_module.detect_runtime().recommend_diarize_backend() == "ort_cpu"
+    assert cache_params("qwen3", options) == cpu_tag
 
 
 @pytest.mark.asyncio
-async def test_auto_detected_cuda_does_not_hit_legacy_bare_sherpa_cache(monkeypatch, tmp_path):
+async def test_auto_detected_ort_backends_do_not_hit_legacy_bare_sherpa_cache(monkeypatch, tmp_path):
     from src.core.database import DatabaseManager, cache_params
     from src.models.schemas import TranscribeOptions, TranscriptionResult, TranscriptionSegment
 
@@ -189,8 +202,10 @@ async def test_auto_detected_cuda_does_not_hit_legacy_bare_sherpa_cache(monkeypa
     assert await db.get_cached_result(result.file_hash, engine=cuda_tag, options=options) is None
 
     monkeypatch.setattr(runtime_module, "_has_cuda_runtime_available", lambda: False)
-    assert runtime_module.detect_runtime().recommend_diarize_backend() == "sherpa"
-    assert cache_params("qwen3", options) == "qwen3"
+    assert runtime_module.detect_runtime().recommend_diarize_backend() == "ort_cpu"
+    cpu_tag = cache_params("qwen3", options)
+    assert cpu_tag.startswith("qwen3+run:") and cpu_tag != cuda_tag
+    assert await db.get_cached_result(result.file_hash, engine=cpu_tag, options=options) is None
 
 
 def test_doctor_backend_matrix_skips_gguf_asr_artifact_for_mlx():

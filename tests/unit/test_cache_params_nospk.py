@@ -9,6 +9,7 @@ language 规范化: strip() or fallback, None/""/" eng " 三态 (T-D #8).
 """
 from __future__ import annotations
 
+import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -127,7 +128,7 @@ class TestCacheParamsFor:
 
     def test_plain_task(self, wa_off):
         tag = cache_params_for(self._task())
-        assert tag == "qwen3"
+        assert re.fullmatch(r"qwen3\+run:gguf-[0-9a-f]{12}", tag)
 
     def test_cache_params_without_task_object(self, wa_off):
         """分片 finalize 阶段无 task 对象, 用 (engine, options) 低层入口"""

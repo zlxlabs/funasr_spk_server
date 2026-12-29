@@ -94,7 +94,9 @@ class TestSingleUploadCacheLookupPassesEngine:
             engine_arg = kwargs.get("engine")
             if engine_arg is None and len(call.args) >= 3:
                 engine_arg = call.args[2]
-            assert engine_arg == "qwen3", f"cache lookup 应带 engine=qwen3，调用: {call}"
+            from src.core.database import cache_params_for
+
+            assert engine_arg == cache_params_for(fake_task), f"cache lookup: {call}"
 
 
 @pytest.mark.asyncio

@@ -113,6 +113,8 @@ class TestSubmitTaskCacheLookupEngineAware:
     @pytest.mark.asyncio
     async def test_cache_lookup_includes_engine(self, server_engine_qwen3, tmp_path):
         """submit_task 触发 cache lookup 时必须传 engine"""
+        from src.core.database import cache_params_for
+
         mgr = TaskManager()
         req = make_request(engine="qwen3", file_hash="h1")
         await mgr.create_task(req, task_id="ts1")
@@ -130,7 +132,7 @@ class TestSubmitTaskCacheLookupEngineAware:
             kwargs = call.kwargs
             args = call.args
             engine_arg = kwargs.get("engine") if "engine" in kwargs else (args[2] if len(args) >= 3 else None)
-            assert engine_arg == "qwen3", f"engine 应传入 get_cached_result，调用: {call}"
+            assert engine_arg == cache_params_for(mgr.tasks["ts1"]), f"cache lookup: {call}"
 
 
 class TestProcessTaskUsesDispatch:
@@ -186,6 +188,7 @@ class TestProcessTaskUsesDispatch:
 class TestSaveResultPassesEngine:
     @pytest.mark.asyncio
     async def test_save_result_propagates_engine_to_db(self, tmp_path):
+        from src.core.database import cache_params_for
         from src.core.task_manager import TaskManager
         from src.models.schemas import TranscriptionTask
         from src.models.schemas import TranscriptionResult, TranscriptionSegment
@@ -227,4 +230,4 @@ class TestSaveResultPassesEngine:
             call = mock_db.save_result.call_args
             kwargs = call.kwargs
             engine_arg = kwargs.get("engine")
-            assert engine_arg == "qwen3", f"save_result 应收到 engine 参数，调用: {call}"
+            assert engine_arg == cache_params_for(task), f"cache save: {call}"

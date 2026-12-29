@@ -12,12 +12,13 @@ import pytest
 
 from src.core.qwen3.asr import ASRResult
 from src.core.qwen3.audio_io import DecodedAudio
-from src.core.qwen3.diarize import run_diarization
+from src.core.qwen3.diarize import run_diarization_dispatched
 from src.core.qwen3.diarize_ort import (
     _get_cached_ort_session,
-    _get_titanet_session,
     build_ort_cpu_embedding_extractor_fn,
+    build_ort_cuda_embedding_extractor_fn,
     reset_session_cache,
+    run_diarization_ort_cpu,
     run_diarization_ort_cuda,
 )
 from src.core.qwen3_transcriber import (
@@ -87,7 +88,7 @@ async def test_full_pipeline_decodes_once_and_reuses_same_samples(backend, monke
     monkeypatch.setattr(tx_mod, "calculate_file_hash", AsyncMock(return_value="hash"))
     monkeypatch.setattr(
         "src.core.runtime.detect_runtime",
-        lambda: SimpleNamespace(recommend_diarize_backend=lambda: "sherpa"),
+        lambda: SimpleNamespace(recommend_diarize_backend=lambda: "ort_cpu"),
     )
 
     tx = Qwen3DiarizeTranscriber(
@@ -98,7 +99,9 @@ async def test_full_pipeline_decodes_once_and_reuses_same_samples(backend, monke
         word_align_sidecar_enabled=False, word_align_preflight_enabled=False,
     )
     monkeypatch.setattr(tx, "_ensure_engine", lambda: object())
-    monkeypatch.setattr(tx, "_ensure_embedding_extractor_fn", lambda: lambda *args: None)
+    extractor = lambda *args: None
+    extractor._qwen3_ort_extractor = True
+    monkeypatch.setattr(tx, "_ensure_embedding_extractor_fn", lambda: extractor)
     monkeypatch.setattr(tx, "_ensure_word_aligner", lambda: aligner)
     try:
         await tx.transcribe(
@@ -164,24 +167,24 @@ def test_run_asr_vllm_injected_audio_skips_loader(monkeypatch):
     assert result.duration == 1.0
 
 
-def test_sherpa_diarize_injected_audio_skips_loader(monkeypatch):
+def test_ort_cpu_dispatched_injected_audio_skips_loader(monkeypatch):
     import src.core.qwen3.diarize as diarize_mod
+    import src.core.qwen3.diarize_ort as ort_mod
 
     samples = np.zeros(16000, dtype=np.float32)
     seen = []
-
-    class Result:
-        def sort_by_start_time(self):
-            return []
-
-    pipeline = SimpleNamespace(process=lambda audio: seen.append(audio) or Result())
-    monkeypatch.setattr(diarize_mod, "_build_pipeline", lambda **_kwargs: pipeline)
+    monkeypatch.setattr(ort_mod, "_get_pyannote_session", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(ort_mod, "_get_titanet_session", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(
+        ort_mod, "run_segmentation_chunks",
+        lambda audio, *_args, **_kwargs: seen.append(audio) or ([], []),
+    )
     monkeypatch.setattr(
         diarize_mod, "_load_audio_mono_16k",
         lambda _path: (_ for _ in ()).throw(AssertionError("unexpected reload")),
     )
-    assert run_diarization("/fake/audio.wav", "seg", "emb", audio=samples) == []
-    assert seen == [samples]
+    assert run_diarization_dispatched("/fake/audio.wav", "seg", "emb", backend="ort_cpu", audio=samples) == []
+    assert len(seen) == 1 and seen[0] is samples
 
 
 def test_ort_diarize_injected_audio_skips_loader(monkeypatch):
@@ -204,7 +207,8 @@ def test_ort_diarize_injected_audio_skips_loader(monkeypatch):
     assert seen == [samples]
 
 
-def test_ort_cpu_diarize_and_cluster_extractor_share_titanet_session(monkeypatch):
+@pytest.mark.parametrize("backend,num_threads", [("ort_cpu", 1), ("ort_cpu", 4), ("ort_cuda", None)])
+def test_diarize_and_cluster_extractor_share_titanet_session(monkeypatch, backend, num_threads):
     import onnxruntime
     import src.core.qwen3.diarize_ort as ort_mod
 
@@ -221,13 +225,27 @@ def test_ort_cpu_diarize_and_cluster_extractor_share_titanet_session(monkeypatch
         ort_mod, "_build_ort_embedding_extractor_fn_from_session",
         lambda sess, max_segment_sec: extractor_sessions.append(sess) or (lambda *_args: None),
     )
-    diarize_session = _get_titanet_session(
-        "/fake/emb.onnx", providers=["CPUExecutionProvider"],
-        intra_threads=1, inter_threads=1, enable_cpu_mem_arena=False,
+    diarize_sessions = []
+    monkeypatch.setattr(ort_mod, "_get_pyannote_session", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(
+        ort_mod, "run_segmentation_chunks",
+        lambda *_args, **_kwargs: ([], [np.ones((2, 1), dtype=np.int8)] * 2),
     )
-    build_ort_cpu_embedding_extractor_fn("/fake/emb.onnx")
+
+    def capture_embed(_audio, _pairs, _ranges, emb_sess, *_args, **_kwargs):
+        diarize_sessions.append(emb_sess)
+        return [], []
+
+    monkeypatch.setattr(ort_mod, "_extract_titanet_embeddings_ordered", capture_embed)
+    kwargs = {"audio": np.zeros(16000, dtype=np.float32)}
+    if backend == "ort_cpu":
+        run_diarization_ort_cpu("/fake.wav", "seg.onnx", "/fake/emb.onnx", num_threads=num_threads, **kwargs)
+        build_ort_cpu_embedding_extractor_fn("/fake/emb.onnx")
+    else:
+        run_diarization_ort_cuda("/fake.wav", "seg.onnx", "/fake/emb.onnx", **kwargs)
+        build_ort_cuda_embedding_extractor_fn("/fake/emb.onnx")
     assert len(constructed) == 1
-    assert diarize_session is session
+    assert diarize_sessions == [session]
     assert extractor_sessions == [session]
 
 

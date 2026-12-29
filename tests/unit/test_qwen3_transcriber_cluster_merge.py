@@ -27,11 +27,7 @@ class TestApplyClusterCentroidMergeToTurns:
         assert log == []
 
     async def test_initialize_eager_warms_up_extractor(self, monkeypatch) -> None:
-        """transcriber.initialize() 应同时 eager warm ASR engine + sherpa extractor.
-
-        worker_loop 启动时调 initialize() 让两者都 ready, 第一个 task 不再含
-        extractor build 的 3-5s overhead.
-        """
+        """Warm both the ASR engine and the ORT TitaNet extractor before the first task."""
         import src.core.qwen3_transcriber as qwen3_tx_mod
         from src.core.qwen3_transcriber import Qwen3DiarizeTranscriber
 
@@ -73,8 +69,7 @@ class TestApplyClusterCentroidMergeToTurns:
     ) -> None:
         """extractor warmup 失败不影响 ASR engine warmup — fail-soft 设计.
 
-        生产场景: sherpa 模型缺失时, ASR 应仍可用, cluster_merge 在 task 内
-        再 lazy 尝试 (那里再失败有 try/except 兜底).
+        The ASR engine remains available if TitaNet fails to warm up.
         """
         import src.core.qwen3_transcriber as qwen3_tx_mod
         from src.core.qwen3_transcriber import Qwen3DiarizeTranscriber
@@ -82,7 +77,7 @@ class TestApplyClusterCentroidMergeToTurns:
         monkeypatch.setattr(qwen3_tx_mod, "build_engine", lambda md: object())
 
         def _stub_build_extractor_fails(cfg_like):
-            raise RuntimeError("sherpa model missing")
+            raise RuntimeError("TitaNet model missing")
 
         monkeypatch.setattr(
             qwen3_tx_mod, "build_embedding_extractor_fn", _stub_build_extractor_fails
@@ -161,6 +156,7 @@ class TestApplyClusterCentroidMergeToTurns:
                     return emb_map[t["speaker"]]
             return None
 
+        fake_extractor_fn._qwen3_ort_extractor = True
         monkeypatch.setattr(
             qwen3_tx_mod,
             "build_embedding_extractor_fn",

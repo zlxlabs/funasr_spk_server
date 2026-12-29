@@ -197,7 +197,7 @@ class TestExactLengthCudaTitaNetBatching:
 
 
 class TestOrtCudaClusterMergeExtractor:
-    """ort_cuda backend 下 cluster_merge 复用 ORT CUDA TitaNet 提取器而非 CPU sherpa."""
+    """CUDA cluster merge uses the CUDA TitaNet session rather than the CPU one."""
 
     def test_transcriber_routes_ort_cuda_to_ort_cuda_extractor(self):
         from src.core.qwen3_transcriber import Qwen3DiarizeTranscriber
@@ -215,13 +215,13 @@ class TestOrtCudaClusterMergeExtractor:
             "src.core.qwen3.diarize_ort.build_ort_cuda_embedding_extractor_fn",
             return_value=sentinel_fn,
         ) as cuda_builder, patch(
-            "src.core.qwen3_transcriber.build_embedding_extractor_fn"
-        ) as sherpa_builder:
+            "src.core.qwen3.diarize_ort.build_ort_cpu_embedding_extractor_fn"
+        ) as cpu_builder:
             fn = tr._ensure_embedding_extractor_fn()
 
         assert fn is sentinel_fn
         cuda_builder.assert_called_once_with("/fake/emb.onnx")
-        sherpa_builder.assert_not_called()
+        cpu_builder.assert_not_called()
 
     def test_build_ort_cuda_extractor_contract_short_long_and_nan(self):
         rng = np.random.default_rng(99)

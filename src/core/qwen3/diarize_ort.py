@@ -687,6 +687,15 @@ def _get_titanet_session(model_path: str, providers: Optional[list] = None,
     )
 
 
+def _get_cpu_titanet_session(model_path: str):
+    """Share the single-threaded session between CPU diarization and cluster merge."""
+    return _get_titanet_session(
+        model_path, providers=["CPUExecutionProvider"], intra_threads=1, inter_threads=1,
+        # Disable the arena to avoid retaining large allocations from variable-length speech.
+        enable_cpu_mem_arena=False,
+    )
+
+
 def reset_session_cache() -> None:
     """测试 helper / 进程结束清理用 (ORT session + hann/mel 构造缓存一并重置)."""
     _PYANNOTE_SESSION_CACHE.clear()
@@ -698,7 +707,7 @@ def reset_session_cache() -> None:
 def _build_ort_embedding_extractor_fn_from_session(
     emb_sess, max_segment_sec: float = 120.0,
 ):
-    """按给定 ORT TitaNet session 构造 cluster_merge 提取器（契约同 _cap_extractor_fn）。"""
+    """Window long turns before inference to stay under TitaNet's frame limit."""
 
     def extractor_fn(audio_16k, start, end) -> Optional[np.ndarray]:
         sr = 16000
@@ -730,14 +739,8 @@ def _build_ort_embedding_extractor_fn_from_session(
 def build_ort_cpu_embedding_extractor_fn(
     embedding_model: str, max_segment_sec: float = 120.0,
 ):
-    """ort_cpu cluster_merge 用的 TitaNet embedding 提取器 (Card A3): 复用
-    _get_titanet_session 的 (path, CPUExecutionProvider, intra=1, inter=1) 缓存
-    session (与 diarize 内部同 key 不重复加载, 并发时 ORT run 释放 GIL)。
-    """
-    emb_sess = _get_titanet_session(
-        embedding_model, providers=["CPUExecutionProvider"], intra_threads=1, inter_threads=1,
-        enable_cpu_mem_arena=False,
-    )
+    """Reuse the CPU diarizer's TitaNet session and stay below its 122.88s input limit."""
+    emb_sess = _get_cpu_titanet_session(embedding_model)
     return _build_ort_embedding_extractor_fn_from_session(emb_sess, max_segment_sec=max_segment_sec)
 
 
@@ -745,7 +748,7 @@ def build_ort_cuda_embedding_extractor_fn(
     embedding_model: str, max_segment_sec: float = 10.0,
 ):
     """ort_cuda cluster_merge 用的 TitaNet embedding 提取器 (Card C1/C2): 复用
-    _get_titanet_session 的默认 CUDA 缓存 session，避免额外加载 CPU sherpa 模型。
+    _get_titanet_session 的默认 CUDA 缓存 session。
 
     默认 max_segment_sec=10.0 对齐 pyannote 10s 分段窗长：超长段由
     _build_ort_embedding_extractor_fn_from_session 等宽拆窗后平均（centroid 语义无损），
@@ -764,14 +767,10 @@ def run_diarization_ort_cuda(
     pyannote_intra_threads: int = 0, titanet_embed_workers: int = 1,
     audio: Optional[np.ndarray] = None,
 ) -> list[dict]:
-    """ORT 直 wrap diarize 端到端 (sherpa pipeline 忠实移植).
+    """Return {start: float, end: float, speaker: int} turns using ORT.
 
-    跟 src.core.qwen3.diarize.run_diarization (sherpa-onnx) 行为 parity, 输出 schema
-    一致: [{"start": float, "end": float, "speaker": int}, ...]
-    providers 没传时按 CUDA → CoreML → CPU fallback. step_samples 透传分段滑窗
-    步长 (默认 16000 = 1s, 不改 sherpa 默认行为). pyannote_intra_threads>0 给
-    pyannote session 设 intra_op_num_threads; titanet_embed_workers>1 时 TitaNet
-    切 intra=1/inter=1 单段 session + ThreadPoolExecutor 并发提取 (ort_cpu 路径).
+    Explicit providers control both models; the CPU wrapper uses a single-threaded
+    TitaNet session that can be shared across embedding workers.
     """
     if audio is None:
         from src.core.qwen3.diarize import _load_audio_mono_16k
@@ -781,13 +780,15 @@ def run_diarization_ort_cuda(
     seg_sess = _get_pyannote_session(
         segmentation_model, providers=providers, intra_threads=pyannote_intra_threads
     )
-    titanet_intra = 1 if titanet_embed_workers > 1 else 0
-    emb_sess = _get_titanet_session(
-        embedding_model, providers=providers,
-        intra_threads=titanet_intra, inter_threads=titanet_intra,
-        # 多 worker 变长 TitaNet 推理下 ORT arena 囤积堆内存不归还 (3h 真机 +4,046 MB)
-        enable_cpu_mem_arena=False if titanet_embed_workers > 1 else None,
-    )
+    if providers == ["CPUExecutionProvider"]:
+        emb_sess = _get_cpu_titanet_session(embedding_model)
+    else:
+        parallel = titanet_embed_workers > 1
+        emb_sess = _get_titanet_session(
+            embedding_model, providers=providers,
+            intra_threads=int(parallel), inter_threads=int(parallel),
+            enable_cpu_mem_arena=False if parallel else None,
+        )
 
     # 1. 批量分段 (每 chunk 独立 argmax — 不跨 chunk 平均)
     _starts, chunk_labels = run_segmentation_chunks(audio, seg_sess, step_samples=step_samples)

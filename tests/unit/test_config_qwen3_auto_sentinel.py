@@ -3,8 +3,7 @@ A2 上 — Qwen3Config num_threads/provider "auto" sentinel via Pydantic model_v
 
 设计 (decision D1):
 - num_threads="auto" → 在 Pydantic model_validator 时一次性解析 = detect_runtime().recommend_num_threads()
-- provider="auto" → 解析成 "cpu" (sherpa embedding extractor 在所有 runtime 都用 cpu;
-  cuda runtime 上 sherpa diarize 已被 ort_cuda 替代, embedding 只在 cluster_merge 用一次)
+- provider="auto" retains the serialized legacy value "cpu"; it no longer selects the backend.
 - 字段类型仍是 int (Pydantic Union 解析时 "8" 字符串数字也会转 int, 只有 "auto" 走 fallback str)
 - 下游 5 个消费点 (transcriber:58/237/399/575, inproc_pool:117) 零改动, 永远拿到 int
 
@@ -15,7 +14,7 @@ A2 上 — Qwen3Config num_threads/provider "auto" sentinel via Pydantic model_v
 4. num_threads=2 (显式 int) → 2 (不被覆盖)
 5. provider="auto" + 任意 runtime → "cpu"
 6. provider="cuda" (显式) → "cuda" (不被覆盖)
-7. [回归] build_embedding_extractor_fn 用 cfg.num_threads, 不硬编码 4
+7. CPU diarization forwards cfg.num_threads instead of hardcoding 4
 8. [回归] Qwen3DiarizeTranscriber.__init__ 默认 num_threads=4 (跟 Qwen3Config 一致)
 """
 import os
@@ -115,7 +114,7 @@ class TestProviderAuto:
         assert cfg.provider == "cpu"
 
     def test_provider_auto_resolves_to_cpu_on_cuda(self, monkeypatch):
-        """cuda runtime 上 sherpa embedding 仍用 cpu (sherpa diarize 已被 ort_cuda 替代)"""
+        """The legacy provider field retains its value even on CUDA runtimes."""
         _mock_runtime(monkeypatch, runtime_module.CudaRuntime())
         cfg = Qwen3Config(provider="auto")
         assert cfg.provider == "cpu"
@@ -129,34 +128,21 @@ class TestProviderAuto:
 class TestDownstreamRegression:
     """D5: 顺手修 hardcode num_threads=4 + Qwen3DiarizeTranscriber 默认 8"""
 
-    def test_build_embedding_extractor_reads_cfg_num_threads(self, monkeypatch):
-        """qwen3_transcriber.py:58 不再硬编码 num_threads=4, 应从 cfg_like 读"""
-        import sherpa_onnx
-        from src.core.qwen3_transcriber import build_embedding_extractor_fn
+    def test_cpu_diarizer_reads_cfg_num_threads(self, monkeypatch):
+        from src.core.qwen3 import diarize_ort
+        from src.core.qwen3.diarize import run_diarization_dispatched
 
+        cfg = Qwen3Config(num_threads=7, diarize_backend="ort_cpu")
         captured = {}
 
-        class _FakeCfg:
-            embedding_model = "/tmp/fake_emb.onnx"
-            provider = "cpu"
-            num_threads = 7  # 任意非 4 值, 验证 cfg 被读到
+        def run_cpu(_audio_path, *, num_threads, **kwargs):
+            captured["num_threads"] = num_threads
+            return []
 
-        # mock sherpa_onnx 避免真实加载
-        class _FakeExtractorConfig:
-            def __init__(self, model, num_threads, provider, debug):
-                captured["num_threads"] = num_threads
-
-            def validate(self):
-                return True
-
-        class _FakeExtractor:
-            def __init__(self, _cfg):
-                pass
-
-        monkeypatch.setattr(sherpa_onnx, "SpeakerEmbeddingExtractorConfig", _FakeExtractorConfig)
-        monkeypatch.setattr(sherpa_onnx, "SpeakerEmbeddingExtractor", _FakeExtractor)
-
-        build_embedding_extractor_fn(_FakeCfg())
+        monkeypatch.setattr(diarize_ort, "run_diarization_ort_cpu", run_cpu)
+        run_diarization_dispatched(
+            "/fake.wav", "seg", "emb", num_threads=cfg.num_threads, backend=cfg.diarize_backend,
+        )
         assert captured["num_threads"] == 7
 
     def test_qwen3_diarize_transcriber_default_num_threads_matches_config(self):

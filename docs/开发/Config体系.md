@@ -33,19 +33,11 @@ pool 全 profile 默认 1（2026-06-10 拍板）：3060 12GB 实测 pool=2 + wor
 
 用法: `FUNASR_PROFILE=cuda_dev venv/bin/python run_server.py`. 未知 profile name → warn + ignore, 不挂. 加新 profile 改 `src/core/config_profiles.py` 的 `PROFILES` dict.
 
-## "auto" sentinel 字段 (Pydantic model_validator 解析)
+## Qwen3 设备与自动选择
 
-`Qwen3Config.num_threads` / `provider` 默认 `"auto"`, 在 model load 时一次性解析:
+说话人分离由 `src/core/runtime.py:recommend_diarize_backend()` 选择设备，配置入口为 `Qwen3Config.diarize_backend` / `FUNASR_QWEN3_DIARIZE_BACKEND`；迁移步骤见 [部署手册](../部署.md#qwen3-说话人分离升级)。`FUNASR_QWEN3_PROVIDER` 保留配置兼容，不再控制分离设备。
 
-```python
-num_threads="auto" → detect_runtime().recommend_num_threads()
-  · MacRuntime  → 4 (PoC: t=4 比 t=8 wall -11.5%)
-  · CudaRuntime → 2/4 按 vCPU (≤4=2, ≥5=4)
-
-provider="auto" → "cpu"  # sherpa embedding extractor 跨 runtime 都 cpu
-```
-
-字段类型 `int | str`, 解析后保证 int, 下游 5 个消费点 (transcriber:58/237/399/575, inproc_pool:117) 永远拿到具体 int. 显式 int / 显式 provider 字符串不被覆盖.
+`Qwen3Config.num_threads` 的 `auto` 解析见 `src/core/config.py:_resolve_auto_sentinels()`；设备线程建议见 `src/core/runtime.py:recommend_num_threads()`。
 
 ## vendor 字段进 Pydantic
 
