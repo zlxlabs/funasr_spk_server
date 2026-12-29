@@ -913,15 +913,18 @@ def test_dispatch_config_override_ort_cpu_routes_to_ort_cpu(monkeypatch):
 # ==================== 旧 run_diarization 入口兼容 (离线脚本仍在 import) ====================
 
 
-def test_run_diarization_wrapper_delegates_to_dispatched():
-    """tests/manual 与 spikes 仍 import run_diarization；薄包装必须原样转调 ORT dispatch."""
+def test_run_diarization_dispatched_delegates_to_run_diarization():
+    """run_diarization_dispatched 必须调用模块级 run_diarization 符号.
+
+    spikes/qwen3_mac_hw_accel/timing_hooks.py 通过 patch
+    ``src.core.qwen3.diarize.run_diarization`` 采集 diarize 阶段耗时; 转调方向
+    反了就会采集到零耗时。这里锁定 monkeypatch 能拦截 dispatched 调用。
+    """
     from src.core.qwen3 import diarize as diarize_mod
 
     expected = [{"start": 0.0, "end": 1.5, "speaker": 0}]
-    with patch.object(
-        diarize_mod, "run_diarization_dispatched", return_value=expected
-    ) as dispatched:
-        turns = diarize_mod.run_diarization(
+    with patch.object(diarize_mod, "run_diarization", return_value=expected) as core:
+        turns = diarize_mod.run_diarization_dispatched(
             "/fake.wav",
             segmentation_model="/seg.onnx",
             embedding_model="/emb.onnx",
@@ -931,10 +934,13 @@ def test_run_diarization_wrapper_delegates_to_dispatched():
             provider="coreml",
             min_duration_on=0.2,
             min_duration_off=0.4,
+            backend="ort_cpu",
+            step_samples=32000,
+            audio=None,
         )
 
     assert turns == expected
-    dispatched.assert_called_once_with(
+    core.assert_called_once_with(
         "/fake.wav",
         segmentation_model="/seg.onnx",
         embedding_model="/emb.onnx",
@@ -945,6 +951,8 @@ def test_run_diarization_wrapper_delegates_to_dispatched():
         min_duration_on=0.2,
         min_duration_off=0.4,
         audio=None,
+        backend="ort_cpu",
+        step_samples=32000,
     )
 
 
