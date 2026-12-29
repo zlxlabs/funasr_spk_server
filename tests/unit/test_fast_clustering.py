@@ -80,7 +80,7 @@ def test_fast_clustering_labels_are_zero_based_contiguous():
     assert s == set(range(len(s)))
 
 
-@pytest.mark.parametrize("n,k,cap", [(5, 5, 2), (5, 7, 2), (8, 4, 2), (8, 4, 8), (64, 4, 8)])
+@pytest.mark.parametrize("n,k,cap", [(5, 5, 5), (5, 7, 6), (8, 4, 0), (8, 4, 8), (64, 4, 8)])
 def test_fixed_count_with_duplicate_embeddings(n, k, cap):
     from src.core.qwen3.diarize_clustering import fast_clustering
 
@@ -94,6 +94,15 @@ def test_fixed_count_with_duplicate_embeddings(n, k, cap):
         # Complete linkage merges the tied rows in order: after 4 merges rows 0..4 are together.
         assert labels[:5].tolist() == [labels[0]] * 5
         assert labels[0] not in labels[5:]
+
+
+@pytest.mark.parametrize("n,k,cap", [(5, 5, 2), (5, 7, 2), (8, 4, 2)])
+def test_fixed_count_above_memory_cap_is_rejected(n, k, cap):
+    from src.core.qwen3.diarize_clustering import fast_clustering
+
+    emb = np.tile(np.array([1.0, 0.0], dtype=np.float32), (n, 1))
+    with pytest.raises(ValueError, match="max_exact_points"):
+        fast_clustering(emb, num_clusters=k, max_exact_points=cap)
 
 
 def test_fixed_count_tightens_initial_cover_before_clustering():

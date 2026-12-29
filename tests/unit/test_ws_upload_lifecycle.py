@@ -12,9 +12,11 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from src.api.websocket_handler import WebSocketHandler
-from src.core.database import DatabaseManager
+from src.core.database import DatabaseManager, cache_params
 from src.core.task_manager import TaskManager
-from src.models.schemas import FileUploadRequest, TaskStatus, TranscriptionResult, TranscriptionSegment
+from src.models.schemas import (
+    FileUploadRequest, TaskStatus, TranscribeOptions, TranscriptionResult, TranscriptionSegment,
+)
 
 
 @pytest.fixture
@@ -138,8 +140,10 @@ async def test_chunked_srt_cache_key_includes_output_format(
     monkeypatch.setattr(config.transcription, "default_engine", "qwen3")
     content = b"chunked cache payload"
     file_hash = hashlib.md5(content).hexdigest()
+    options = TranscribeOptions(word_align=True)
+    engine = cache_params("qwen3", options, output_format="srt")
     await real_cache_db.save_result(
-        cacheable_result(file_hash), raw_result=None, engine="qwen3"
+        cacheable_result(file_hash), raw_result=None, engine=engine,
     )
     handler = WebSocketHandler()
 

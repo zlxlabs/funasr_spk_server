@@ -54,7 +54,16 @@ def cpu_turns(audio_path, model_options):
 
 
 @pytest.fixture(scope="module")
-def cuda_turns(audio_path, model_options):
+def require_cuda():
+    """Skip CUDA cases only when this ORT build does not offer a CUDA provider."""
+    import onnxruntime
+
+    if "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
+        pytest.skip("CUDAExecutionProvider unavailable on this host")
+
+
+@pytest.fixture(scope="module")
+def cuda_turns(require_cuda, audio_path, model_options):
     from src.core.qwen3 import diarize_ort
 
     turns = diarize_ort.run_diarization_ort_cuda(str(audio_path), **model_options)
@@ -138,14 +147,16 @@ def test_independent_golden_mean_iou(request, golden_turns, turns_fixture):
     assert mean_iou >= 0.65, f"independent baseline {turns_fixture}: {mean_iou=:.3f}"
 
 
-def test_diarize_dispatched_routes_consistently(audio_path, model_options):
+@pytest.mark.parametrize("backend", ["ort_cpu", "ort_cuda"])
+def test_diarize_dispatched_routes_consistently(request, audio_path, model_options, backend):
     from src.core.config import config
     from src.core.qwen3.diarize import run_diarization_dispatched
 
-    for backend in ("ort_cpu", "ort_cuda"):
-        out = run_diarization_dispatched(
-            str(audio_path), backend=backend, num_threads=config.qwen3.num_threads, **model_options,
-        )
-        assert isinstance(out, list) and out
-        for turn in out:
-            assert {"start", "end", "speaker"} <= turn.keys()
+    if backend == "ort_cuda":
+        request.getfixturevalue("require_cuda")
+    out = run_diarization_dispatched(
+        str(audio_path), backend=backend, num_threads=config.qwen3.num_threads, **model_options,
+    )
+    assert isinstance(out, list) and out
+    for turn in out:
+        assert {"start", "end", "speaker"} <= turn.keys()

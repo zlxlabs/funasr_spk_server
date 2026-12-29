@@ -161,17 +161,22 @@ def fast_clustering(
         max_exact_points: 精确路径的样本数上限; N 超过时走微簇压缩聚类.
             <= 0 表示永远走精确路径 (旧行为).
 
+    Raises:
+        ValueError: Both the input size and the requested cluster count exceed the enabled cap.
+
     Returns:
         (N,) int32 labels in [0, K) — 0-based 连续.
     """
     n = int(embeddings.shape[0])
     if n == 0:
         return np.array([], dtype=np.int32)
+    if 0 < max_exact_points < n and num_clusters is not None and num_clusters > max_exact_points:
+        raise ValueError(f"num_clusters ({num_clusters}) exceeds max_exact_points ({max_exact_points}) memory cap")
     if num_clusters is not None and num_clusters >= n:
         return np.arange(n, dtype=np.int32)
     if n == 1:
         return np.array([0], dtype=np.int32)
-    if n <= max_exact_points or (num_clusters or 0) > max_exact_points or max_exact_points <= 0:
+    if max_exact_points <= 0 or n <= max_exact_points:
         return _exact_cluster(embeddings, num_clusters, threshold, method)
 
     normed = embeddings.astype(np.float32)
