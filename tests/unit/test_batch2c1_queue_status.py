@@ -44,7 +44,7 @@ async def test_all_workers_busy_and_empty_queue_reports_task_queued(cfg_guard, t
     cfg_guard.max_concurrent_tasks = 2
     cfg_guard.max_queue_size = 4
     mgr = TaskManager()
-    mgr.processing_tasks = 2
+    mgr._active_tasks.update({tid: _task(tid) for tid in ("busy-1", "busy-2")})
 
     queue_info = await _submit(mgr, "waiting", tmp_path)
 
@@ -61,7 +61,7 @@ async def test_idle_worker_with_empty_queue_reports_upload_complete(cfg_guard, t
     cfg_guard.max_concurrent_tasks = 2
     cfg_guard.max_queue_size = 4
     mgr = TaskManager()
-    mgr.processing_tasks = 1
+    mgr._active_tasks["busy"] = _task("busy")
 
     queue_info = await _submit(mgr, "starts-now", tmp_path)
 
@@ -78,7 +78,7 @@ async def test_wait_estimate_combines_processing_and_waiting_without_double_coun
     cfg_guard.max_concurrent_tasks = 2
     cfg_guard.max_queue_size = 4
     mgr = TaskManager()
-    mgr.processing_tasks = 1
+    mgr._active_tasks["busy"] = _task("busy")
     mgr.task_queue.put_nowait("already-waiting")
 
     queue_info = await _submit(mgr, "last-in-line", tmp_path)

@@ -5,10 +5,10 @@ import asyncio
 import re
 import uuid
 from collections import Counter, OrderedDict
+from collections.abc import Iterator
 from datetime import datetime
 from enum import Enum
 from typing import Dict, Optional, List
-from concurrent.futures import ThreadPoolExecutor
 from loguru import logger
 from src.core.config import config
 from src.core.database import db_manager
@@ -127,9 +127,9 @@ class TaskManager:
         self.tasks: Dict[str, TranscriptionTask] = {}
         self.task_queue = asyncio.Queue(maxsize=config.transcription.max_queue_size)
         self.workers = []
-        self.executor = ThreadPoolExecutor(max_workers=config.transcription.max_concurrent_tasks)
         self.is_running = False
-        self.processing_tasks = 0  # 当前正在处理的任务数
+        # Worker ownership outlives status changes and eviction from self.tasks.
+        self._active_tasks: dict[str, TranscriptionTask] = {}
         self._queue_lock = asyncio.Lock()  # 队列操作锁
         # 处理时长 EMA（None=冷启动，用 _COLD_START_TASK_SECONDS）。驱动 retry_after / estimated_wait。
         self._processing_seconds_ema: Optional[float] = None
@@ -143,13 +143,17 @@ class TaskManager:
         self._terminal_counter: "Counter[str]" = Counter()  # {status_value: 累计数}
         self._error_counter: "Counter[str]" = Counter()     # {kind: 累计数}
     
+    @property
+    def processing_tasks(self) -> int:
+        """Return occupied worker slots, including logically terminal tasks still draining."""
+        return len(self._active_tasks)
+
     async def start(self):
         """启动任务管理器"""
         if self.is_running:
             return
 
         self.is_running = True
-        self.processing_tasks = 0
         effective_concurrency = self._effective_concurrency()
         configured_concurrency = config.transcription.max_concurrent_tasks
         if effective_concurrency != configured_concurrency:
@@ -172,20 +176,15 @@ class TaskManager:
         """停止任务管理器"""
         self.is_running = False
 
-        # 取消所有工作线程
-        for worker in self.workers:
-            worker.cancel()
-        # 取消维护循环
+        # Drain in-flight workers: cancelling an executor await does not stop its thread.
+        # Idle workers leave after the queue poll times out.
         if self._maintenance_task is not None:
             self._maintenance_task.cancel()
-            self.workers.append(self._maintenance_task)
-
-        # 等待所有工作线程结束
+            await asyncio.gather(self._maintenance_task, return_exceptions=True)
+            self._maintenance_task = None
         await asyncio.gather(*self.workers, return_exceptions=True)
-        
-        # 关闭线程池
-        self.executor.shutdown(wait=True)
-        
+        self.workers.clear()
+
         logger.info("任务管理器已停止")
     
     async def create_task(self, request: FileUploadRequest, task_id: str = None) -> TranscriptionTask:
@@ -499,8 +498,8 @@ class TaskManager:
         永远看到 processing。终态化后该任务能被 _evict_terminal_tasks 正常回收，
         客户端轮询也能拿到明确的 timed_out 状态。
 
-        注：本方法只改任务状态（内存 + 客户端可见性），不强杀在途的 worker await
-        （真正卡死的 worker 槽位回收需 worker 级取消，超本轮止血范围）。
+        The watchdog never cancels a native inference await. Its slot remains visible
+        in tasks_inflight until the worker exits the attempt; never oversubscribe it.
         返回本轮被终态化的任务列表，供锁外发送终态通知。
         """
         limit = config.transcription.task_max_processing_seconds
@@ -512,25 +511,33 @@ class TaskManager:
             started = task.started_at or task.created_at
             if (now - started).total_seconds() > limit:
                 task.status = TaskStatus.TIMED_OUT
-                task.error = f"任务处理超时（>{limit}s），被看门狗强制终止"
+                task.error = f"任务处理超时（>{limit}s），看门狗已标记超时"
                 task.completed_at = now
                 self._record_terminal(TaskStatus.TIMED_OUT)  # 终态化点 5: 看门狗
                 self.record_error(ErrorKind.TIMEOUT.value)
                 timed_out_tasks.append(task)
-                logger.warning(f"看门狗终态化卡死任务: {task.task_id}")
+                logger.warning(
+                    "WATCHDOG-TASK-TIMED-OUT task_id={} slot_held={} occupied_slots={}",
+                    task.task_id, task.task_id in self._active_tasks, self.processing_tasks,
+                )
         return timed_out_tasks
 
+    def _tasks_using_upload_files(self) -> Iterator[TranscriptionTask]:
+        """Yield worker-owned tasks and live tasks that may still need their upload."""
+        yield from self._active_tasks.values()
+        for task in self.tasks.values():
+            if task.status in (TaskStatus.PENDING, TaskStatus.PROCESSING):
+                yield task
+
+    def has_live_task_with_hash(self, file_hash: str, *, excluding: str | None = None) -> bool:
+        """Check ownership of a content-addressed upload, even after task eviction."""
+        return any(
+            task.file_hash == file_hash and task.task_id != excluding
+            for task in self._tasks_using_upload_files()
+        )
+
     async def _sweep_orphan_upload_files(self) -> int:
-        """孤儿上传文件 sweeper(P4 A2):删 upload_dir 里 mtime 超宽限期 且 无 live 引用的文件。
-
-        孤儿来源:看门狗标 TIMED_OUT 不删文件 / 删失败 / 进程重启前未删的终态文件。
-        文件系统 sweeper(非内存 task 兜底):扛进程重启(文件系统为准)+ 删失败下轮重试,
-        宽限期 >> task_max_processing 规避 unlink-under-worker(codex 二审定案)。
-
-        live 引用 = 任一 PENDING/PROCESSING 任务的 file_path, 或任一 upload session 的
-        finalized_file_path。delete_after_transcription off 时整体不跑(尊重"用户要留文件")。
-        返回实际回收数。本方法在 _queue_lock 外调:引用集快照无 await(原子), 文件 I/O 不占锁。
-        """
+        """Remove old uploads not referenced by a task, active worker, or upload session."""
         if not config.transcription.delete_after_transcription:
             return 0
         import os
@@ -542,10 +549,10 @@ class TaskManager:
             return 0
 
         # ① 快照 live 引用集(无 await, 单线程原子, 不会撞 dict 改动)
-        referenced = set()
-        for t in self.tasks.values():
-            if t.status in (TaskStatus.PENDING, TaskStatus.PROCESSING) and t.file_path:
-                referenced.add(os.path.abspath(t.file_path))
+        referenced = {
+            os.path.abspath(task.file_path)
+            for task in self._tasks_using_upload_files() if task.file_path
+        }
         try:
             from src.api.websocket_handler import ws_handler
             for sess in ws_handler.upload_sessions.values():
@@ -617,23 +624,12 @@ class TaskManager:
         logger.info("任务维护循环已停止")
 
     async def _maybe_delete_task_file(self, task, *, reason: str = "") -> bool:
-        """删上传文件:delete_after_transcription on + 有 file_path + 无其他 live
-        (PENDING/PROCESSING)同 hash 任务 → best-effort 删。返回是否发起删除。
-
-        DRY(F1):cancel / complete / failed 三处终态删除逻辑此前各写一份, 统一到此。
-        注:cancel 删 PROCESSING 任务文件本就有 worker race(既有, 看门狗/取消不杀在途
-        worker 的已知范围);本 helper 仅去重, 不改变该行为。
-        """
+        """Delete an upload only after its last owner is done with it."""
         if not (config.transcription.delete_after_transcription and task.file_path):
             return False
-        # 同 file_hash 仍有 live(PENDING/PROCESSING)任务 → 别人还要用, 不删
-        has_live_same_hash = any(
-            t.file_hash == task.file_hash
-            and t.status in [TaskStatus.PENDING, TaskStatus.PROCESSING]
-            for t in self.tasks.values()
-            if t.task_id != task.task_id
-        )
-        if has_live_same_hash:
+        if task.task_id in self._active_tasks or self.has_live_task_with_hash(
+            task.file_hash, excluding=task.task_id,
+        ):
             logger.debug(f"保留文件，还有其他任务使用: {task.file_path}")
             return False
         from src.utils.file_utils import delete_file
@@ -706,9 +702,9 @@ class TaskManager:
         if self._keep_terminal_task(task, "worker 开始处理"):
             return False
         
-        # 增加处理任务计数
-        async with self._queue_lock:
-            self.processing_tasks += 1
+        if task_id in self._active_tasks:
+            return False
+        self._active_tasks[task_id] = task
 
         try:
             # #22 in-flight 去重(只堵错开传): 同 hash 前序任务在本任务排队期间已转完写缓存,
@@ -717,22 +713,23 @@ class TaskManager:
             # 永久泄漏, codex #1)。"几乎同时到达"(多 worker 并发取出)堵不住 — 已知局限。
             try:
                 if await self._try_complete_from_cache(task):
-                    if task.status == TaskStatus.COMPLETED:
-                        await self._maybe_delete_task_file(task)  # 命中即终态, 与正常完成一致删文件
                     return False
             except Exception as e:
                 logger.warning(f"开工前查缓存失败, 降级继续转录 {task_id}: {e}")
 
-            # 更新任务状态
+            if self._keep_terminal_task(task, "worker 缓存检查后"):
+                return False
             task.status = TaskStatus.PROCESSING
             task.started_at = datetime.now()
             
             # 通知开始处理
             await self._notify_task_progress(task, 0, "开始处理")
-            
-            # 定义进度回调
+            if self._keep_terminal_task(task, "引擎开始前"):
+                return False
+
             async def progress_callback(progress: float):
-                await self._notify_task_progress(task, progress, f"转录进度: {progress:.1f}%")
+                if task.status == TaskStatus.PROCESSING:
+                    await self._notify_task_progress(task, progress, f"转录进度: {progress:.1f}%")
             
             # 执行转录（PR1: 用 dispatch 函数根据 task.engine 选择 transcriber）
             from src.core.transcriber_dispatch import resolve_transcriber
@@ -744,6 +741,9 @@ class TaskManager:
                 output_format=task.output_format,
                 options=task.options,
             )
+            if self._keep_terminal_task(task, "转写成功"):
+                return False
+
             # file-based Qwen3 pool 使用内部调度 UUID；JSON 出口深拷贝后绑定当前公开 task_id，
             # 防止内部 UUID 泄露，也不修改池/缓存持有的共享结果。
             if task.engine == "qwen3" and task.output_format == "json":
@@ -753,11 +753,10 @@ class TaskManager:
                 transcription_result.task_id = task.task_id
                 result = (transcription_result, raw_result)
             
-            # 更新任务结果
-            # 注: status=COMPLETED 在 task.result 组装完成后才翻转 (见下), 否则
-            # save_result 的 await 窗口里轮询方会看到 COMPLETED 但 result=None.
             from src.core.database import cache_allowed_for
             cache_allowed = cache_allowed_for(task.options)
+            cache_result = None
+            srt_content = None
             fresh_projected = False  # fresh 出口是否做了投影 (funasr 照算路径)
             has_words = None         # JSON 出口词级时间戳是否实际挂上 (驱动 metadata delivered)
             word_align_error_msg = None  # word_align 失败原因 (回显 metadata.word_align_error)
@@ -783,8 +782,8 @@ class TaskManager:
 
                 if cache_allowed:
                     from src.core.database import cache_params_for
-                    cache_engine_tag = cache_params_for(task)
-                    await db_manager.save_result(transcription_result, result["raw_result"], engine=cache_engine_tag)
+                    save_tag = cache_params_for(task)
+                    cache_result, raw_result = transcription_result, result["raw_result"]
 
                 # fresh 结果出口投影 (D3 双出口之二): funasr 照算带 speaker,
                 # diarize=false 请求需投影抹 speaker + SRT 重渲染无前缀.
@@ -795,11 +794,10 @@ class TaskManager:
                         segments_to_srt_text,
                     )
                     transcription_result = project_result_nospk(transcription_result)
-                    task.srt_content = segments_to_srt_text(transcription_result.segments)
+                    srt_content = segments_to_srt_text(transcription_result.segments)
                     fresh_projected = True
                 else:
-                    task.srt_content = result["content"]
-                task.result = transcription_result
+                    srt_content = result["content"]
             else:
                 # JSON格式结果
                 transcription_result, raw_result = result
@@ -830,8 +828,6 @@ class TaskManager:
                         cache_result = transcription_result.model_copy(deep=True)
                         for segment in cache_result.segments:
                             segment.words = None
-                    # 保存到缓存（先于投影, 同上）— funasr 存句级真值, 合并视图只在 serve 出口
-                    await db_manager.save_result(cache_result, raw_result, engine=save_tag)
                 # word_align 失败原因 (fresh 出口回显 metadata.word_align_error, codex #11)
                 # funasr 的 raw_result 是 model.generate() 原始 list (非 dict), word_align 是
                 # qwen3 专属字段 → 仅 dict 形态才取, 否则 None (修生产事故: 'list' object has no attribute 'get')
@@ -841,8 +837,7 @@ class TaskManager:
                 )
 
                 # D3: funasr JSON 出口应用 merge 视图 (先 merge 后 nospk; SRT 分支不应用).
-                # deep copy 后再改 segments, 避免 mutate 已交给 save_result 的对象引用
-                # (save 虽已 model_dump_json 序列化, 但 mock/后续路径可能仍持有原对象).
+                # deep copy 后再改 segments, 保留 cache_result 的句级真值。
                 if task.engine == "funasr":
                     from src.core.config import config as _cfg
                     from src.core.result_projection import merge_segments_view
@@ -858,13 +853,12 @@ class TaskManager:
                     from src.core.result_projection import project_result_nospk
                     transcription_result = project_result_nospk(transcription_result)
                     fresh_projected = True
-                task.result = transcription_result
 
-            # E2: effective options 回显 (serve 层组装, 缓存写入已在前完成不被污染).
+            # E2: effective options 回显 (serve 层组装，持久化时不含请求级元数据).
             # JSON 出口传 has_words + word_align_error → metadata.word_align 反映实际交付 (codex #12);
             # SRT 出口 word_align 恒 False (output_format 透传, 决策 2A).
             from src.core.result_projection import build_result_metadata
-            task.result.metadata = build_result_metadata(
+            transcription_result.metadata = build_result_metadata(
                 engine=task.engine, options=task.options, output_format=task.output_format,
                 projected=fresh_projected,
                 has_words=(has_words if task.output_format != "srt" else None),
@@ -875,8 +869,10 @@ class TaskManager:
                 ),
             )
 
-            if self._keep_terminal_task(task, "转写成功"):
-                return False
+            # Commit success without yielding. Cancel/watchdog either won before the
+            # engine returned, or now see COMPLETED and cannot race the cache write.
+            task.result = transcription_result
+            task.srt_content = srt_content
             task.status = TaskStatus.COMPLETED
             task.error = None
             task.completed_at = datetime.now()
@@ -889,12 +885,10 @@ class TaskManager:
                     (task.completed_at - task.started_at).total_seconds()
                 )
 
-            # 通知完成
+            if cache_result is not None:
+                await db_manager.save_result(cache_result, raw_result, engine=save_tag)
             await self._notify_task_complete(task)
-            
-            # 删除文件（F1: 统一走 _maybe_delete_task_file）
-            await self._maybe_delete_task_file(task)
-            
+
             # 可观测性: per-task diarize 生效值 + 投影标记 (stats 三维度之一)
             logger.info(
                 f"任务完成: {task_id} (engine={task.engine}, "
@@ -938,17 +932,13 @@ class TaskManager:
                     logger.warning(f"任务 {task_id} 遇到不可重试的错误({kind.value}): {error_msg}")
                 # 通知失败
                 await self._notify_task_failed(task, kind=kind.value)
-                
-                # 删除文件（F1: 统一走 _maybe_delete_task_file）
-                await self._maybe_delete_task_file(task, reason="任务失败，")
-
                 # 发送企微通知
                 await self._send_wework_notification(task, "failed")
                 return False
         finally:
-            # 减少处理任务计数
-            async with self._queue_lock:
-                self.processing_tasks = max(0, self.processing_tasks - 1)
+            del self._active_tasks[task_id]
+            if task.status in _TERMINAL_STATUSES:
+                await self._maybe_delete_task_file(task)
     
     async def _notify_task_progress(self, task: TranscriptionTask, progress: float, message: str):
         """通知任务进度"""
@@ -1060,7 +1050,7 @@ class TaskManager:
             "queue_size": self.task_queue.qsize(),
             "max_queue_size": config.transcription.max_queue_size,
             "pending": sum(1 for t in self.tasks.values() if t.status == TaskStatus.PENDING),
-            "processing": self.processing_tasks,
+            "processing": self.processing_tasks,  # Occupied slots, not a count of PROCESSING statuses.
             "tasks_in_memory": len(self.tasks),
             # ---- 单调 counter（累计，活过 TTL 淘汰）----
             "terminal_total": dict(self._terminal_counter),
@@ -1085,27 +1075,6 @@ class TaskManager:
             "max_concurrent_tasks": config.transcription.max_concurrent_tasks
         }
         return stats
-    
-    async def adjust_concurrency(self, new_max_tasks: int):
-        """动态调整并发任务数"""
-        if new_max_tasks <= 0 or new_max_tasks > 32:  # 限制最大并发数
-            raise ValueError("并发任务数必须在1-32之间")
-        
-        logger.info(f"调整并发任务数: {config.transcription.max_concurrent_tasks} -> {new_max_tasks}")
-        
-        # 更新配置
-        config.transcription.max_concurrent_tasks = new_max_tasks
-        
-        # 如果需要增加worker
-        current_workers = len(self.workers)
-        if new_max_tasks > current_workers:
-            for i in range(current_workers, new_max_tasks):
-                worker = asyncio.create_task(self._worker(i))
-                self.workers.append(worker)
-        # 如果需要减少worker，让多余的worker自然结束
-        # 这里不主动取消worker，而是通过减少配置让它们自然减少工作负载
-        
-        logger.info(f"并发调整完成，当前worker数: {len(self.workers)}")
 
 
 # 全局任务管理器实例

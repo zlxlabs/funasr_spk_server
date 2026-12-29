@@ -534,12 +534,13 @@ class WebSocketHandler:
                     await self._send_error(websocket, "task_not_found", "任务不存在")
                 return
             
+            completed = task.status == TaskStatus.COMPLETED
             response = TaskStatusResponse(
                 task_id=task.task_id,
                 status=task.status,
                 progress=task.progress,
-                result=task.result if task.output_format != "srt" else None,
-                srt_content=task.srt_content if task.output_format == "srt" else None,
+                result=task.result if completed and task.output_format != "srt" else None,
+                srt_content=task.srt_content if completed and task.output_format == "srt" else None,
                 error=task.error
             )
             
@@ -555,8 +556,7 @@ class WebSocketHandler:
         客户端批量场景必须用此单条消息（禁 per-task 各自轮询），完成项 result 随响应内联。
         - task_ids 上限 TASK_STATUS_BATCH_MAX（50）：超出截断 + warn，控帧大小。
         - 逐 id 复用 _build_task_status_batch_item 组装（DRY：result/SRT/expired 形态收拢一处）。
-        - **逐 id 组装是同步循环、中间不 await**：避免撞 task_manager.py:499-500 注释的
-          "COMPLETED 翻转在 result 组装后"窗口，否则会返回 status=completed 但 result=null。
+        - **逐 id 组装是同步循环、中间不 await**：每一项按读到的状态同步发布结果。
         """
         if not isinstance(task_ids, list) or not task_ids:
             await self._send_error(websocket, "missing_task_ids", "缺少task_ids参数（应为非空列表）")
@@ -577,7 +577,7 @@ class WebSocketHandler:
         await self._send_message(websocket, "task_status_batch", response.model_dump())
 
     def _build_task_status_batch_item(self, task_manager, task_id: str) -> TaskStatusBatchItem:
-        """组装单个 batch 项（**同步**，绝不能 await：钉 task_manager.py:499-500 原子性不变量）。
+        """组装单个 batch 项（同步读取状态及其关联字段）。
 
         - 不存在：was_evicted → task_expired（曾存在被清），否则 task_not_found（从未存在），
           status=None（不整批失败，client 据 error 凭 file_hash 重投）。
@@ -1181,16 +1181,6 @@ class WebSocketHandler:
                 hash_md5.update(chunk)
         return hash_md5.hexdigest()
     
-    def _has_live_task_with_hash(self, file_hash: str) -> bool:
-        """确认是否仍有 PENDING/PROCESSING 任务需要该内容寻址上传文件。"""
-        from src.core.task_manager import task_manager
-
-        return any(
-            task.file_hash == file_hash
-            and task.status in [TaskStatus.PENDING, TaskStatus.PROCESSING]
-            for task in task_manager.tasks.values()
-        )
-
     def _remove_session_files(
         self,
         session: dict,
@@ -1199,6 +1189,8 @@ class WebSocketHandler:
         delete_temp: bool = True,
     ):
         """删除 session 文件；无 task 对象时，最终文件仅在无同 hash live task 时删除。"""
+        from src.core.task_manager import task_manager
+
         keys = []
         if delete_temp:
             keys.append("temp_file_path")
@@ -1208,7 +1200,7 @@ class WebSocketHandler:
             path = session.get(key)
             if not path or not os.path.exists(path):
                 continue
-            if key == "finalized_file_path" and self._has_live_task_with_hash(session["file_hash"]):
+            if key == "finalized_file_path" and task_manager.has_live_task_with_hash(session["file_hash"]):
                 logger.debug("保留分片最终文件，还有同 hash live 任务使用: {}", path)
                 continue
             try:

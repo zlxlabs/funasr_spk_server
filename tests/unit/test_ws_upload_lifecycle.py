@@ -24,8 +24,7 @@ def real_task_manager(monkeypatch):
 
     manager = TaskManager()
     monkeypatch.setattr(task_manager_module, "task_manager", manager)
-    yield manager
-    manager.executor.shutdown(wait=True)
+    return manager
 
 
 @pytest.fixture

@@ -54,10 +54,7 @@ async def test_create_task_final_guard_uses_shared_engine_check(monkeypatch):
         file_name="audio.wav", file_size=1, file_hash="abc", engine=" funasr "
     )
     manager = task_manager_module.TaskManager()
-    try:
-        with pytest.raises(ValueError, match="shared rejection"):
-            await manager.create_task(request, task_id="engine-check")
-    finally:
-        manager.executor.shutdown(wait=True)
+    with pytest.raises(ValueError, match="shared rejection"):
+        await manager.create_task(request, task_id="engine-check")
 
     assert calls == [(" funasr ", "qwen3")]
