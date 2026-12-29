@@ -15,8 +15,8 @@ python_has_test_runtime() {
 }
 
 bootstrap_cached_python() {
-  local requirements_hash cache_base cache_dir lock_file temporary
-  requirements_hash="$(sha256sum "$ROOT/requirements.txt" | awk '{print substr($1, 1, 12)}')"
+  local requirements_hash cache_base cache_dir lock_file
+  requirements_hash="$(sha256sum requirements*.txt | sha256sum | cut -c1-12)"
   cache_base="${XDG_CACHE_HOME:-${HOME:?HOME is required}/.cache}/funasr-spk-server"
   cache_dir="$cache_base/gate-venv-py312-$requirements_hash"
   lock_file="$cache_base/.gate-venv.lock"
@@ -35,9 +35,8 @@ bootstrap_cached_python() {
   fi
 
   temporary_venv="$(mktemp -d "$cache_base/.gate-venv.XXXXXX")"
-  temporary_requirements="$(mktemp "$cache_base/.requirements.XXXXXX")"
   temporary_overrides="$(mktemp "$cache_base/.overrides.XXXXXX")"
-  trap 'rm -rf "${temporary_venv:-}"; rm -f "${temporary_requirements:-}" "${temporary_overrides:-}"' EXIT
+  trap 'rm -rf "${temporary_venv:-}"; rm -f "${temporary_overrides:-}"' EXIT
   printf '%s\n' "gate-quality bootstrap: creating venv" >&2
   uv venv "$temporary_venv" --python 3.12
   # Install CPU-only torch first; the explicit +cpu versions prevent CUDA wheels.
@@ -47,21 +46,18 @@ bootstrap_cached_python() {
     --extra-index-url https://pypi.org/simple \
     --index-strategy unsafe-best-match \
     torch==2.8.0+cpu torchaudio==2.8.0+cpu
-  grep -Ev '^(torch|torchaudio)([=<>!~]|$)' "$ROOT/requirements.txt" > "$temporary_requirements"
   printf '%s\n' 'torch==2.8.0+cpu' 'torchaudio==2.8.0+cpu' > "$temporary_overrides"
+  # Keep the original manifest path so uv can resolve relative includes.
   printf '%s\n' "gate-quality bootstrap: installing requirements" >&2
   uv pip install --python "$temporary_venv/bin/python" \
     --index-url https://pypi.org/simple \
     --extra-index-url https://download.pytorch.org/whl/cpu \
     --index-strategy unsafe-best-match \
     --override "$temporary_overrides" \
-    -r "$temporary_requirements"
+    -r "$ROOT/requirements.txt"
   rm -rf "$cache_dir"
   mv "$temporary_venv" "$cache_dir"
-  temporary_venv=""
-  rm -f "$temporary_requirements" "$temporary_overrides"
-  temporary_requirements=""
-  temporary_overrides=""
+  rm -f "$temporary_overrides"
   trap - EXIT
   PYTHON="$cache_dir/bin/python"
   printf '%s\n' "gate-quality bootstrap: ready $cache_dir" >&2

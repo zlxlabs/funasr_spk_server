@@ -1,0 +1,8 @@
+# Linux / Windows NVIDIA CUDA. Do not combine with the CPU or default manifest.
+# For optional word timestamps: pip install --no-deps ctc-forced-aligner==1.0.2
+# The aligner's CPU ONNX Runtime dependency would overwrite GPU runtime files.
+-r requirements-base.txt
+onnxruntime-gpu>=1.18.0
+# Runtime dependencies for the optional aligner installed without dependencies.
+requests
+unidecode==1.4.0
