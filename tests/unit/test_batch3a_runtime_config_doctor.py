@@ -98,12 +98,13 @@ def test_diarize_backend_env_is_single_source_for_runtime_and_cache(monkeypatch,
     assert cfg.runtime == "cpu"
     assert cfg.qwen3.diarize_backend == "auto"
     assert runtime_module.detect_runtime().recommend_diarize_backend() == "sherpa"
-    assert _qwen3_effective_run_recipe(TranscribeOptions()) is None
+    sherpa_recipe = build_qwen3_run_recipe(diarize_backend="sherpa")
+    assert _qwen3_effective_run_recipe(TranscribeOptions()) == sherpa_recipe
 
     monkeypatch.delenv("FUNASR_RUNTIME")
     monkeypatch.delenv("FUNASR_QWEN3_DIARIZE_BACKEND")
     assert runtime_module.detect_runtime().name == "cpu"
-    assert _qwen3_effective_run_recipe(TranscribeOptions()) is None
+    assert _qwen3_effective_run_recipe(TranscribeOptions()) == sherpa_recipe
 
     cfg = Config.load_from_file(path)
     monkeypatch.setattr(config_module, "config", cfg)
@@ -112,6 +113,47 @@ def test_diarize_backend_env_is_single_source_for_runtime_and_cache(monkeypatch,
     assert _qwen3_effective_run_recipe(TranscribeOptions()) == build_qwen3_run_recipe(
         asr_backend="gguf", diarize=True, diarize_backend="ort_cpu", step_sec=1.0,
     )
+
+
+@pytest.mark.asyncio
+async def test_configured_diarize_backend_switch_rejects_old_sqlite_cache_row(monkeypatch, tmp_path):
+    from src.core.database import DatabaseManager, cache_params
+    from src.models.schemas import TranscribeOptions, TranscriptionResult, TranscriptionSegment
+
+    monkeypatch.setattr(
+        runtime_module, "_available_ort_providers",
+        lambda: ["CPUExecutionProvider", "CUDAExecutionProvider"],
+    )
+    monkeypatch.setitem(config_module.PROFILES, "test_runtime", {"runtime": "cuda"})
+    path = _config(tmp_path, {"runtime": "cpu", "transcription": {"default_engine": "qwen3"}})
+    db = DatabaseManager(db_path=str(tmp_path / "cache.db"))
+    await db.init_db()
+    options = TranscribeOptions()
+    result = TranscriptionResult(
+        task_id="t", file_name="audio.wav", file_hash="same-file", duration=1.0,
+        processing_time=0.1, speakers=["Speaker1"],
+        segments=[TranscriptionSegment(start_time=0, end_time=1, text="test", speaker="Speaker1")],
+    )
+
+    monkeypatch.setattr(config_module, "config", Config.load_from_file(path))
+    assert runtime_module.detect_runtime().recommend_diarize_backend() == "sherpa"
+    sherpa_tag = cache_params("qwen3", options)
+    await db.save_result(result, engine=sherpa_tag)
+    assert await db.get_cached_result(result.file_hash, engine=sherpa_tag, options=options) is not None
+
+    monkeypatch.setenv("FUNASR_PROFILE", "test_runtime")
+    monkeypatch.setattr(config_module, "config", Config.load_from_file(path))
+    assert runtime_module.detect_runtime().recommend_diarize_backend() == "ort_cuda"
+    cuda_tag = cache_params("qwen3", options)
+    assert cuda_tag != sherpa_tag
+    assert await db.get_cached_result(result.file_hash, engine=cuda_tag, options=options) is None
+    nospk = options.model_copy(update={"diarize": False})
+    assert cache_params("qwen3", nospk) == "qwen3+nospk"
+
+    monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "sherpa")
+    monkeypatch.setattr(config_module, "config", Config.load_from_file(path))
+    assert runtime_module.detect_runtime().recommend_diarize_backend() == "sherpa"
+    assert cache_params("qwen3", options) == sherpa_tag
 
 
 def test_doctor_backend_matrix_skips_gguf_asr_artifact_for_mlx():
