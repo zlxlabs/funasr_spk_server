@@ -165,13 +165,9 @@ async def client_chunked_upload_and_wait(
     output_format: str = "json",
     extra_request: dict | None = None,
 ) -> dict:
-    """完整分片 client 流程: connect → chunked_upload_request → 逐帧 upload_chunk →
-    (收齐自动 finalize) → 等 task_complete。
+    """Run the real chunked client and report how many chunks were sent.
 
-    走真 server 的**分片重组 + offset 写盘 + finalize → task_manager → _process_task**
-    全链路 (单文件 upload_data 路径覆盖不到分片重组那段)。
-
-    Returns dict: {ok, task_id, wall_time, cached, num_chunks, result, error?}。
+    Returns dict: {ok, task_id, wall_time, cached, num_chunks, result, error?}.
     """
     t0 = time.time()
     data = audio.read_bytes()
@@ -179,8 +175,6 @@ async def client_chunked_upload_and_wait(
     chunks = _split_chunks(data, chunk_size)
     total_chunks = len(chunks)
 
-    # 分片上传走 upload_request + upload_mode=chunked (非独立消息类型),
-    # server 据此路由到 _handle_chunked_upload_request, 回 upload_ready
     request_data = {
         "file_name": audio.name,
         "file_size": len(data),
@@ -204,6 +198,10 @@ async def client_chunked_upload_and_wait(
         if resp["type"] == "error":
             return {"ok": False, "error": resp["data"]["message"],
                     "wall_time": time.time() - t0}
+        if resp["type"] == "task_complete":
+            return {"ok": True, "cached": True, "task_id": resp["data"]["task_id"],
+                    "num_chunks": 0, "wall_time": time.time() - t0,
+                    "result": resp["data"]["result"]}
         assert resp["type"] == "upload_ready", f"期待 upload_ready, 实得: {resp}"
         task_id = resp["data"]["task_id"]
 

@@ -158,142 +158,10 @@ class MediaTranscriber:
         
         logger.info(f"文件信息: {file_name}, 大小: {file_size/1024/1024:.2f}MB, 哈希: {file_hash[:8]}...")
         
-        # 判断是否使用分片上传（大于5MB的文件）
-        chunk_threshold = 5 * 1024 * 1024  # 5MB
-        use_chunked_upload = file_size > chunk_threshold
-        
-        if use_chunked_upload:
-            logger.info(f"文件较大（{file_size/1024/1024:.2f}MB），使用分片上传")
-            return await self._transcribe_file_chunked(audio_path, file_name, file_size, file_hash, output_format, force_refresh, start_time)
-        else:
-            logger.info(f"文件较小（{file_size/1024/1024:.2f}MB），使用单文件上传")
-            return await self._transcribe_file_single(audio_path, file_name, file_size, file_hash, output_format, force_refresh, start_time)
-    
-    async def _transcribe_file_single(self, audio_path, file_name, file_size, file_hash, output_format, force_refresh, start_time):
-        """
-        单文件上传转录
-        """
-        # 读取音频文件
-        with open(audio_path, 'rb') as f:
-            file_data = f.read()
-        
-        file_data_b64 = base64.b64encode(file_data).decode('utf-8')
-        
-        # 1. 发送上传请求
-        upload_request = {
-            "type": "upload_request",
-            "data": {
-                "file_name": file_name,
-                "file_size": file_size,
-                "file_hash": file_hash,
-                "force_refresh": force_refresh,
-                "output_format": output_format
-            }
-        }
-        
-        await self.send_message(upload_request)
-        response = await self.receive_message()
-        
-        if response["type"] == "error":
-            raise Exception(f"上传请求失败: {response['data']['message']}")
-        
-        # 处理不同的响应类型
-        task_id = None
-        
-        if response["type"] == "upload_ready":
-            task_id = response["data"]["task_id"]
-            logger.info(f"获得任务ID: {task_id}")
-            
-            # 2. 上传文件数据
-            upload_data = {
-                "type": "upload_data",
-                "data": {
-                    "task_id": task_id,
-                    "file_data": file_data_b64
-                }
-            }
-            
-            await self.send_message(upload_data)
-            response = await self.receive_message()
-            
-            if response["type"] == "error":
-                raise Exception(f"文件上传失败: {response['data']['message']}")
-            elif response["type"] == "upload_complete":
-                logger.info("文件上传成功，开始转录...")
-            
-        elif response["type"] == "task_complete":
-            # 直接返回缓存结果
-            logger.info("使用缓存结果，转录完成")
-            transcription_result = response["data"]["result"]
-            processing_time = time.time() - start_time
-            
-            return {
-                "file_name": file_name,
-                "file_size": file_size,
-                "file_hash": file_hash,
-                "task_id": response["data"].get("task_id", "cached"),
-                "processing_time": processing_time,
-                "transcription_result": transcription_result,
-                "cached_result": True
-            }
-        
-        # 3. 等待转录结果
-        transcription_result = None
-        
-        while True:
-            try:
-                response = await self.receive_message(timeout=300)  # 5分钟超时
-                
-                if response["type"] == "task_progress":
-                    progress = response["data"]["progress"]
-                    logger.info(f"转录进度: {progress}%")
-                
-                elif response["type"] == "transcription_progress":
-                    progress = response["data"]["progress"]
-                    logger.info(f"转录进度: {progress}%")
-                
-                elif response["type"] == "task_complete":
-                    transcription_result = response["data"]["result"]
-                    logger.info("转录完成")
-                    break
-                
-                elif response["type"] == "transcription_complete":
-                    transcription_result = response["data"]
-                    logger.info("转录完成")
-                    break
-                
-                elif response["type"] == "error":
-                    raise Exception(f"转录失败: {response['data']['message']}")
-                
-            except Exception as e:
-                logger.error(f"等待转录结果时出错: {e}")
-                raise
-        
-        processing_time = time.time() - start_time
-        
-        # 验证结果
-        if not transcription_result:
-            raise Exception("未收到转录结果")
-        
-        logger.info(f"转录完成: {len(transcription_result.get('segments', []))} 个片段, "
-                   f"{len(transcription_result.get('speakers', []))} 个说话人, "
-                   f"总耗时 {processing_time:.2f}秒")
-        
-        return {
-            "file_name": file_name,
-            "file_size": file_size,
-            "file_hash": file_hash,
-            "task_id": task_id,
-            "processing_time": processing_time,
-            "transcription_result": transcription_result,
-            "cached_result": False
-        }
-    
-    async def _transcribe_file_chunked(self, audio_path, file_name, file_size, file_hash, output_format, force_refresh, start_time):
-        """
-        分片上传转录大文件
-        """
-        chunk_size = 1024 * 1024  # 1MB分片大小
+        if not file_size:
+            raise ValueError("文件为空")
+        # Keep small uploads in one frame; bound the frame size for larger files.
+        chunk_size = file_size if file_size <= 5 * 1024 * 1024 else 1024 * 1024
         total_chunks = (file_size + chunk_size - 1) // chunk_size
         
         logger.info(f"分片信息: 分片大小={chunk_size/1024/1024:.2f}MB, 总分片数={total_chunks}")
@@ -318,9 +186,6 @@ class MediaTranscriber:
         
         if response["type"] == "error":
             raise Exception(f"上传请求失败: {response['data']['message']}")
-        
-        # 处理不同的响应类型
-        task_id = None
         
         if response["type"] == "task_complete":
             # 直接返回缓存结果

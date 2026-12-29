@@ -196,10 +196,10 @@ async def test_expired_chunk_sweep_preserves_final_file_used_by_live_task(
     handler = WebSocketHandler()
     stale_id = "stale-upload"
     handler.upload_sessions[stale_id] = {
-        "file_hash": file_hash,
         "temp_file_path": str(stale_temp),
         "finalized_file_path": shared_path,
-        "created_at": time.time() - config.transcription.upload_session_ttl_seconds - 1,
+        "state": "ready",
+        "last_activity_at": time.time() - config.transcription.upload_session_ttl_seconds - 1,
     }
     await handler._handle_message(websocket, "conn-sweep", {
         "type": "upload_request",
@@ -207,6 +207,7 @@ async def test_expired_chunk_sweep_preserves_final_file_used_by_live_task(
             "file_name": "new.wav",
             "file_size": 1,
             "file_hash": "new-session-hash",
+            "force_refresh": True,
             "upload_mode": "chunked",
             "total_chunks": 1,
         },

@@ -8,8 +8,9 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 import src.utils.file_utils as file_utils
-from src.api.websocket_handler import WebSocketHandler
+from src.api.websocket_handler import UploadSession, WebSocketHandler
 from src.core.config import config
+from src.models.schemas import FileUploadRequest, TranscribeOptions
 
 
 @pytest.mark.asyncio
@@ -100,33 +101,25 @@ async def test_chunked_finalize_atomically_replaces_shared_file(tmp_path, monkey
 
     handler = WebSocketHandler()
     task_id = "chunked-atomic-finalize"
+    request = FileUploadRequest(
+        file_name="audio.wav", file_size=len(content), file_hash=file_hash, force_refresh=True,
+    )
     handler.upload_sessions[task_id] = {
-        "task_id": task_id,
-        "file_name": "audio.wav",
-        "file_size": len(content),
-        "file_hash": file_hash,
+        "upload": UploadSession(task_id, request, config.transcription.default_engine, TranscribeOptions()),
         "chunk_size": len(content),
         "total_chunks": 1,
         "received_chunks": 1,
         "temp_file_path": str(temp_path),
         "chunks_received": {0},
-        "output_format": "json",
-        "force_refresh": True,
-        "connection_id": "conn-upload",
-        "engine": None,
-        "language": None,
-        "diarize": True,
-        "word_align": None,
-        "terms": [],
         "state": "ready",
-        "created_at": 0,
+        "last_activity_at": 0,
         "finalized_file_path": None,
     }
 
     with patch("src.core.task_manager.task_manager") as task_manager, patch.object(
         handler, "_send_message", new=AsyncMock()
     ), patch.object(handler, "_send_error", new=AsyncMock()):
-        task_manager.create_task = AsyncMock(return_value=SimpleNamespace(task_id=task_id))
+        task_manager.create_task = AsyncMock(return_value=SimpleNamespace(task_id=task_id, completed_at=None))
         task_manager.submit_task = AsyncMock(return_value=None)
         await handler._handle_finalize_upload(SimpleNamespace(), task_id)
 

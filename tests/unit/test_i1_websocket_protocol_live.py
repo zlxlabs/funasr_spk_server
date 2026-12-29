@@ -169,6 +169,63 @@ async def test_live_invalid_terms_returns_protocol_error(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("overrides", "expected_type", "lookup"), [
+    ({}, "task_complete", True),
+    ({"output_format": "srt"}, "task_complete", True),
+    ({"force_refresh": True}, "upload_ready", False),
+    ({"terms": ["Alpha"]}, "upload_ready", False),
+    ({"engine": "qwen3"}, "error", False),
+])
+async def test_live_chunked_request_checks_cache_before_receiving_chunks(
+    monkeypatch, tmp_path, overrides, expected_type, lookup,
+):
+    async with _running_server(monkeypatch) as (handler, port, config):
+        monkeypatch.setattr(config.transcription, "upload_session_max_count", 0 if lookup else 1)
+        cached = TranscriptionResult(
+            task_id="cached-task", file_name="old.wav", file_hash="known-hash",
+            duration=1.0, segments=[], speakers=[], processing_time=0.1,
+        )
+        get_cached = AsyncMock(return_value=cached)
+        tm = TaskManager()
+        with patch("src.core.database.db_manager.get_cached_result", get_cached), \
+             patch("src.core.task_manager.task_manager", tm), \
+             patch("src.api.websocket_handler.tempfile.tempdir", str(tmp_path)):
+            async with websockets.connect(f"ws://127.0.0.1:{port}/") as ws:
+                await _receive_type(ws, "connected")
+                await ws.send(json.dumps({"type": "upload_request", "data": {
+                    "file_name": "requested.wav", "file_size": 10, "file_hash": "known-hash",
+                    "upload_mode": "chunked", "total_chunks": 1, "chunk_size": 10,
+                    **overrides,
+                }}))
+                # The very first reply must be terminal on a hit; this client never sends chunks.
+                reply = json.loads(await asyncio.wait_for(ws.recv(), 2))
+                assert reply["type"] == expected_type
+                if lookup:
+                    result = reply["data"]["result"]
+                    assert result["file_name"] == "requested.wav"
+                    assert result["file_hash"] == "known-hash"
+                    assert result["metadata"]["engine"] == "funasr"
+                    assert reply["data"]["task_id"] != cached.task_id
+                    if overrides.get("output_format") == "srt":
+                        assert result["format"] == "srt"
+                    assert handler.upload_sessions == {}
+                    assert handler.task_connections == {}
+                    assert list(tmp_path.iterdir()) == []
+                elif expected_type == "upload_ready":
+                    task_id = reply["data"]["task_id"]
+                    assert task_id in handler.upload_sessions
+                    await handler._cleanup_upload_session(task_id)
+                else:
+                    assert reply["data"]["error"] == "upload_error"
+        assert tm.tasks == {}
+        assert tm.task_queue.empty()
+        if lookup:
+            get_cached.assert_awaited_once_with("known-hash", engine="funasr", options=TranscribeOptions())
+        else:
+            get_cached.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_live_chunked_upload_terms_reach_finalize(monkeypatch, tmp_path):
     async with _running_server(monkeypatch) as (handler, port, _config):
         tm = TaskManager()

@@ -1,12 +1,12 @@
 """I1 terms 协议：规范化、authority 和 invalid_terms 映射。"""
 import asyncio
 import json
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from loguru import logger
 from pydantic import ValidationError
-from src.api.websocket_handler import WebSocketHandler
-from src.models.schemas import FileUploadRequest
+from src.api.websocket_handler import UploadSession, WebSocketHandler
+from src.models.schemas import FileUploadRequest, TranscribeOptions
 def _request(**values):
     return FileUploadRequest(file_name="terms.wav", file_size=1, file_hash="h-terms", **values)
 def test_terms_normalize_nfkc_trim_whitespace_dedup_and_order():
@@ -32,10 +32,14 @@ async def test_chunked_session_keeps_validated_terms_without_raw_data_reparse():
     handler, websocket = WebSocketHandler(), MagicMock()
     websocket.send = AsyncMock()
     request = _request(terms=["  Alpha  ", "Alpha"])
-    data = {**request.model_dump(), "total_chunks": 1, "upload_mode": "chunked"}
-    await handler._handle_chunked_upload_request(websocket, "conn-terms", data, request=request)
-    session = next(iter(handler.upload_sessions.values()))
-    assert session["terms"] == ["Alpha"] and session["request"] is request
+    data = {"file_name": "terms.wav", "file_size": 1, "file_hash": "h-terms",
+            "terms": ["  Alpha  ", "Alpha"], "total_chunks": 1, "upload_mode": "chunked"}
+    with patch("src.api.websocket_handler.FileUploadRequest", return_value=request) as parse:
+        await handler._handle_upload_request(websocket, "conn-terms", data)
+    parse.assert_called_once_with(**data)
+    session = next(iter(handler.upload_sessions.values()))["upload"]
+    assert session.options.terms == ["Alpha"] and session.request is request
+    await handler._cleanup_upload_session(session.task_id)
 
 
 @pytest.mark.asyncio
@@ -69,9 +73,11 @@ async def test_malformed_terms_error_redacts_input_from_payload_and_log():
 async def test_finalize_terms_field_is_rejected_without_changing_session():
     handler, websocket = WebSocketHandler(), MagicMock()
     websocket.send = AsyncMock()
-    handler.upload_sessions["task-terms"] = {"state": "ready", "terms": ["Alpha"]}
+    request = _request(terms=["Alpha"])
+    upload = UploadSession("task-terms", request, "funasr", TranscribeOptions(terms=request.terms))
+    handler.upload_sessions["task-terms"] = {"state": "ready", "upload": upload}
     await handler._handle_message(websocket, "conn-terms", {
         "type": "finalize_upload", "data": {"task_id": "task-terms", "terms": ["Other"]},
     })
-    assert handler.upload_sessions["task-terms"]["terms"] == ["Alpha"]
+    assert handler.upload_sessions["task-terms"]["upload"].options.terms == ["Alpha"]
     assert '"error":"protocol_error"' in websocket.send.await_args.args[0]
