@@ -2,6 +2,7 @@
 任务队列管理模块
 """
 import asyncio
+import os
 import re
 import uuid
 from collections import Counter, OrderedDict
@@ -130,6 +131,7 @@ class TaskManager:
         self.is_running = False
         # Worker ownership outlives status changes and eviction from self.tasks.
         self._active_tasks: dict[str, TranscriptionTask] = {}
+        self._committing_task_ids: set[str] = set()
         self._queue_lock = asyncio.Lock()  # 队列操作锁
         # 处理时长 EMA（None=冷启动，用 _COLD_START_TASK_SECONDS）。驱动 retry_after / estimated_wait。
         self._processing_seconds_ema: Optional[float] = None
@@ -152,6 +154,9 @@ class TaskManager:
         """启动任务管理器"""
         if self.is_running:
             return
+        if any(not worker.done() for worker in self.workers):
+            raise RuntimeError("Cannot start while previous task workers are still draining")
+        self.workers.clear()
 
         self.is_running = True
         effective_concurrency = self._effective_concurrency()
@@ -172,18 +177,23 @@ class TaskManager:
 
         logger.info(f"任务管理器已启动，{effective_concurrency}个工作线程，队列最大容量: {config.transcription.max_queue_size}")
 
-    async def stop(self):
-        """停止任务管理器"""
+    async def stop(self, *, drain_timeout: float = 10.0):
+        """Stop queue consumers and allow a bounded grace period before engine cleanup."""
         self.is_running = False
 
-        # Drain in-flight workers: cancelling an executor await does not stop its thread.
-        # Idle workers leave after the queue poll times out.
         if self._maintenance_task is not None:
             self._maintenance_task.cancel()
             await asyncio.gather(self._maintenance_task, return_exceptions=True)
             self._maintenance_task = None
-        await asyncio.gather(*self.workers, return_exceptions=True)
-        self.workers.clear()
+        if self.workers:
+            # Unlike wait_for(gather(...)), wait leaves native inference awaits intact.
+            _, pending = await asyncio.wait(self.workers, timeout=drain_timeout)
+            self.workers = [worker for worker in self.workers if worker in pending]
+            if pending:
+                logger.warning(
+                    "TASK-WORKER-DRAIN-TIMEOUT timeout_s={} pending_workers={} occupied_slots={}",
+                    drain_timeout, len(pending), self.processing_tasks,
+                )
 
         logger.info("任务管理器已停止")
     
@@ -498,15 +508,15 @@ class TaskManager:
         永远看到 processing。终态化后该任务能被 _evict_terminal_tasks 正常回收，
         客户端轮询也能拿到明确的 timed_out 状态。
 
-        The watchdog never cancels a native inference await. Its slot remains visible
-        in tasks_inflight until the worker exits the attempt; never oversubscribe it.
+        The watchdog never cancels a native inference await or interrupts a result commit.
+        A timed-out inference still occupies its slot in tasks_inflight until it exits.
         返回本轮被终态化的任务列表，供锁外发送终态通知。
         """
         limit = config.transcription.task_max_processing_seconds
         now = datetime.now()
         timed_out_tasks = []
         for task in self.tasks.values():
-            if task.status != TaskStatus.PROCESSING:
+            if task.status != TaskStatus.PROCESSING or task.task_id in self._committing_task_ids:
                 continue
             started = task.started_at or task.created_at
             if (now - started).total_seconds() > limit:
@@ -540,9 +550,9 @@ class TaskManager:
         """Remove old uploads not referenced by a task, active worker, or upload session."""
         if not config.transcription.delete_after_transcription:
             return 0
-        import os
         import time
         from pathlib import Path
+        from src.api.websocket_handler import ws_handler
 
         upload_dir = Path(config.server.upload_dir)
         if not upload_dir.is_dir():
@@ -553,14 +563,7 @@ class TaskManager:
             os.path.abspath(task.file_path)
             for task in self._tasks_using_upload_files() if task.file_path
         }
-        try:
-            from src.api.websocket_handler import ws_handler
-            for sess in ws_handler.upload_sessions.values():
-                fp = sess.get("finalized_file_path")
-                if fp:
-                    referenced.add(os.path.abspath(fp))
-        except Exception as e:  # ws_handler 不可用不阻断清理
-            logger.debug(f"sweeper 读 upload_sessions 失败(忽略): {e}")
+        referenced.update(ws_handler.finalized_upload_paths())
 
         # ② 遍历 upload_dir, 删超宽限期且无引用的文件(文件 I/O, 有 await)
         grace = config.transcription.orphan_file_grace_seconds
@@ -627,10 +630,14 @@ class TaskManager:
         """Delete an upload only after its last owner is done with it."""
         if not (config.transcription.delete_after_transcription and task.file_path):
             return False
-        if task.task_id in self._active_tasks or self.has_live_task_with_hash(
-            task.file_hash, excluding=task.task_id,
+        from src.api.websocket_handler import ws_handler
+
+        if (
+            task.task_id in self._active_tasks
+            or self.has_live_task_with_hash(task.file_hash, excluding=task.task_id)
+            or os.path.abspath(task.file_path) in ws_handler.finalized_upload_paths()
         ):
-            logger.debug(f"保留文件，还有其他任务使用: {task.file_path}")
+            logger.debug(f"保留文件，还有任务或上传会话使用: {task.file_path}")
             return False
         from src.utils.file_utils import delete_file
         await delete_file(task.file_path)
@@ -643,9 +650,9 @@ class TaskManager:
         if not task:
             return False
         
-        if task.status in _TERMINAL_STATUSES:
+        if task.status in _TERMINAL_STATUSES or task_id in self._committing_task_ids:
             return False
-        
+
         task.status = TaskStatus.CANCELLED
         task.error = "用户取消"
         task.completed_at = datetime.now()
@@ -705,6 +712,7 @@ class TaskManager:
         if task_id in self._active_tasks:
             return False
         self._active_tasks[task_id] = task
+        worker_cancelled = False
 
         try:
             # #22 in-flight 去重(只堵错开传): 同 hash 前序任务在本任务排队期间已转完写缓存,
@@ -869,8 +877,14 @@ class TaskManager:
                 ),
             )
 
-            # Commit success without yielding. Cancel/watchdog either won before the
-            # engine returned, or now see COMPLETED and cannot race the cache write.
+            # Own the commit across cache I/O without exposing a completed refresh too early.
+            if cache_result is not None:
+                self._committing_task_ids.add(task_id)
+                try:
+                    await db_manager.save_result(cache_result, raw_result, engine=save_tag)
+                finally:
+                    self._committing_task_ids.remove(task_id)
+
             task.result = transcription_result
             task.srt_content = srt_content
             task.status = TaskStatus.COMPLETED
@@ -885,8 +899,6 @@ class TaskManager:
                     (task.completed_at - task.started_at).total_seconds()
                 )
 
-            if cache_result is not None:
-                await db_manager.save_result(cache_result, raw_result, engine=save_tag)
             await self._notify_task_complete(task)
 
             # 可观测性: per-task diarize 生效值 + 投影标记 (stats 三维度之一)
@@ -896,6 +908,10 @@ class TaskManager:
             )
             return False
             
+        except asyncio.CancelledError:
+            # Loop teardown can cancel the await while a native reader is still running.
+            worker_cancelled = True
+            raise
         except Exception as e:
             error_msg = str(e)
             logger.error(f"任务处理失败 {task_id}: {error_msg}")
@@ -937,7 +953,7 @@ class TaskManager:
                 return False
         finally:
             del self._active_tasks[task_id]
-            if task.status in _TERMINAL_STATUSES:
+            if not worker_cancelled and task.status in _TERMINAL_STATUSES:
                 await self._maybe_delete_task_file(task)
     
     async def _notify_task_progress(self, task: TranscriptionTask, progress: float, message: str):

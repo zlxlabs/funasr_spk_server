@@ -1155,6 +1155,14 @@ class WebSocketHandler:
         else:
             await self._send_error(websocket, "session_not_found", "上传会话不存在或已过期")
 
+    def finalized_upload_paths(self) -> set[str]:
+        """Return the normalized paths still owned by registered upload sessions."""
+        return {
+            os.path.abspath(path)
+            for session in self.upload_sessions.values()
+            if (path := session.get("finalized_file_path"))
+        }
+
     def _sweep_upload_sessions(self):
         """清理超 TTL 的遗弃上传 session（含 temp + 已落地文件），防磁盘泄漏。
 
@@ -1168,8 +1176,8 @@ class WebSocketHandler:
                 continue
             last_activity_at = sess.get("last_activity_at", sess.get("created_at", now))
             if now - last_activity_at > ttl:
-                self._remove_session_files(sess, delete_finalized=True)
                 del self.upload_sessions[task_id]
+                self._remove_session_files(sess, delete_finalized=True)
                 logger.info(f"清理遗弃上传会话(TTL): {task_id}")
     
     def _calculate_file_hash(self, file_path: str, chunk_size: int = 8192) -> str:
@@ -1188,7 +1196,7 @@ class WebSocketHandler:
         *,
         delete_temp: bool = True,
     ):
-        """删除 session 文件；无 task 对象时，最终文件仅在无同 hash live task 时删除。"""
+        """Delete a detached session's files without unlinking shared audio."""
         from src.core.task_manager import task_manager
 
         keys = []
@@ -1200,8 +1208,11 @@ class WebSocketHandler:
             path = session.get(key)
             if not path or not os.path.exists(path):
                 continue
-            if key == "finalized_file_path" and task_manager.has_live_task_with_hash(session["file_hash"]):
-                logger.debug("保留分片最终文件，还有同 hash live 任务使用: {}", path)
+            if key == "finalized_file_path" and (
+                os.path.abspath(path) in self.finalized_upload_paths()
+                or task_manager.has_live_task_with_hash(session["file_hash"])
+            ):
+                logger.debug("保留分片最终文件，还有其他任务或会话使用: {}", path)
                 continue
             try:
                 os.remove(path)
@@ -1211,21 +1222,19 @@ class WebSocketHandler:
 
     async def _cleanup_upload_session(self, task_id: str, delete_finalized: bool = True):
         """清理上传会话；最终文件存在 task 时统一通过 TaskManager 的共享文件守卫删除。"""
-        if task_id in self.upload_sessions:
-            session = self.upload_sessions[task_id]
-            self._remove_session_files(session, delete_finalized=False)
-            if delete_finalized and session.get("finalized_file_path"):
-                from src.core.task_manager import task_manager
+        session = self.upload_sessions.pop(task_id, None)
+        if session is None:
+            return
+        self._remove_session_files(session, delete_finalized=False)
+        if delete_finalized and session.get("finalized_file_path"):
+            from src.core.task_manager import task_manager
 
-                task = task_manager.get_task(task_id)
-                if isinstance(task, TranscriptionTask) and task.file_path:
-                    await task_manager._maybe_delete_task_file(task, reason="分片会话清理，")
-                else:
-                    self._remove_session_files(
-                        session, delete_finalized=True, delete_temp=False
-                    )
-            del self.upload_sessions[task_id]
-            logger.debug(f"清理上传会话: {task_id}")
+            task = task_manager.get_task(task_id)
+            if isinstance(task, TranscriptionTask) and task.file_path:
+                await task_manager._maybe_delete_task_file(task, reason="分片会话清理，")
+            else:
+                self._remove_session_files(session, delete_finalized=True, delete_temp=False)
+        logger.debug(f"清理上传会话: {task_id}")
 
 
 # 全局WebSocket处理器实例

@@ -267,32 +267,60 @@ async def test_terminal_task_drops_late_success_and_polling_agrees(
 
 
 @pytest.mark.asyncio
-async def test_success_is_committed_before_async_cache_write(config_guard, tmp_path, monkeypatch):
+async def test_force_refresh_completes_only_after_cache_persist(config_guard, tmp_path, monkeypatch):
+    from src.api.websocket_handler import WebSocketHandler
+    from src.core.database import DatabaseManager, cache_params_for
+
     monkeypatch.setattr(config_guard, "default_engine", "funasr")
+    monkeypatch.setattr(config_guard, "cache_enabled", True)
     mgr = TaskManager()
+    monkeypatch.setattr("src.core.task_manager.task_manager", mgr)
     await _submit(mgr, "success", tmp_path)
+    task = mgr.get_task("success")
+    assert task.force_refresh
+    tag = cache_params_for(task)
+    db = DatabaseManager(db_path=str(tmp_path / "cache.db"))
+    await db.init_db()
+    old_result = _success_result("old").model_copy(update={"file_hash": task.file_hash})
+    await db.save_result(old_result, engine=tag)
+
     fake = _BlockedTranscriber()
     fake.release.set()
     monkeypatch.setattr("src.core.transcriber_dispatch.resolve_transcriber", lambda engine: fake)
     saving, finish_save = asyncio.Event(), asyncio.Event()
+    persist = db.save_result
 
     async def save_result(*args, **kwargs):
         saving.set()
         await finish_save.wait()
+        await persist(*args, **kwargs)
 
-    monkeypatch.setattr("src.core.task_manager.db_manager.save_result", save_result)
+    monkeypatch.setattr(db, "save_result", save_result)
+    monkeypatch.setattr("src.core.task_manager.db_manager", db)
+    handler = WebSocketHandler()
+    websocket = SimpleNamespace(send=AsyncMock())
     worker = asyncio.create_task(mgr._process_task("success"))
     try:
         await asyncio.wait_for(saving.wait(), timeout=2)
-        task = mgr.get_task("success")
-        assert task.status is TaskStatus.COMPLETED
-        assert task.result.task_id == "success"
+        cached = await db.get_cached_result(task.file_hash, engine=tag, options=task.options)
+        assert cached.task_id == "old"
+        await handler._send_task_status(websocket, "success")
+        pending = json.loads(websocket.send.await_args.args[0])["data"]
+        assert pending["status"] == TaskStatus.PROCESSING.value
+        assert pending["result"] is None and task.result is None
         assert await mgr.cancel_task("success") is False
         task.started_at = datetime.now() - timedelta(hours=2)
         assert mgr._terminalize_stale_processing() == []
     finally:
         finish_save.set()
         await asyncio.wait_for(worker, timeout=2)
+
+    await handler._send_task_status(websocket, "success")
+    completed = json.loads(websocket.send.await_args.args[0])["data"]
+    assert completed["status"] == TaskStatus.COMPLETED.value
+    assert completed["result"]["task_id"] == "success"
+    cached = await db.get_cached_result(task.file_hash, engine=tag, options=task.options)
+    assert cached.task_id == "success"
 
 
 @pytest.mark.asyncio
@@ -375,19 +403,26 @@ async def test_terminal_task_keeps_file_and_slot_until_engine_finally_exits(
 
 
 @pytest.mark.asyncio
-async def test_shutdown_waits_for_cancelled_tasks_native_reader(config_guard, tmp_path, monkeypatch):
+@pytest.mark.parametrize("loop_teardown", [False, True])
+async def test_shutdown_waits_for_cancelled_tasks_native_reader(config_guard, tmp_path, monkeypatch, loop_teardown):
     monkeypatch.setattr(config_guard, "default_engine", "funasr")
     config_guard.delete_after_transcription = True
     mgr = TaskManager()
     loop = asyncio.get_running_loop()
     reading = asyncio.Event()
+    read_finished = asyncio.Event()
+    read_contents = []
     release = threading.Event()
     audio = tmp_path / "shutdown.wav"
 
     def read_audio():
         loop.call_soon_threadsafe(reading.set)
-        assert release.wait(timeout=5)
-        return audio.read_bytes()
+        try:
+            assert release.wait(timeout=5)
+            read_contents.append(audio.read_bytes())
+            return read_contents[0]
+        finally:
+            loop.call_soon_threadsafe(read_finished.set)
 
     async def transcribe(**kwargs):
         assert await loop.run_in_executor(None, read_audio) == b"\x00" * 10
@@ -396,21 +431,63 @@ async def test_shutdown_waits_for_cancelled_tasks_native_reader(config_guard, tm
     patches = _patch_runtime(mgr, SimpleNamespace(transcribe=transcribe))
     await mgr.start()
     maintenance = mgr._maintenance_task
+    worker, = mgr.workers
     stop = None
     try:
         await _submit(mgr, "shutdown", tmp_path)
         await asyncio.wait_for(reading.wait(), timeout=2)
         assert await mgr.cancel_task("shutdown")
-        stop = asyncio.create_task(mgr.stop())
-        await asyncio.gather(maintenance, return_exceptions=True)
-        assert not stop.done()
-        assert mgr.processing_tasks == 1
+        if loop_teardown:
+            await asyncio.wait_for(mgr.stop(drain_timeout=0.01), timeout=1)
+            worker.cancel()
+            await asyncio.wait_for(worker, timeout=1)
+        else:
+            stop = asyncio.create_task(mgr.stop())
+            await asyncio.gather(maintenance, return_exceptions=True)
+            assert not stop.done()
+            assert mgr.processing_tasks == 1
         assert audio.exists()
     finally:
         release.set()
+        if reading.is_set():
+            await asyncio.wait_for(read_finished.wait(), timeout=2)
         await asyncio.wait_for(stop if stop is not None else mgr.stop(), timeout=2)
         _stop_patches(patches)
-    assert not audio.exists()
+    assert read_contents == [b"\x00" * 10]
+    assert audio.exists() is loop_teardown
+    assert mgr.processing_tasks == 0
+
+
+@pytest.mark.asyncio
+async def test_shutdown_drain_timeout_leaves_inference_and_audio_owned(config_guard, tmp_path, monkeypatch):
+    monkeypatch.setattr(config_guard, "default_engine", "funasr")
+    config_guard.delete_after_transcription = True
+    mgr = TaskManager()
+    fake = _BlockedTranscriber()
+    patches = _patch_runtime(mgr, fake)
+    records = []
+    sink = logger.add(records.append, level="WARNING", format="{message}")
+    await mgr.start()
+    worker, = mgr.workers
+    try:
+        await _submit(mgr, "hung", tmp_path)
+        await asyncio.wait_for(fake.entered.wait(), timeout=2)
+        assert await mgr.cancel_task("hung")
+        await asyncio.wait_for(mgr.stop(drain_timeout=0.01), timeout=1)
+        assert not worker.done()
+        assert not mgr.is_running
+        with pytest.raises(RuntimeError, match="still draining"):
+            await mgr.start()
+        assert mgr.processing_tasks == 1
+        assert (tmp_path / "hung.wav").exists()
+        assert any("TASK-WORKER-DRAIN-TIMEOUT" in record for record in records)
+    finally:
+        fake.release.set()
+        await asyncio.wait_for(worker, timeout=2)
+        await mgr.stop()
+        logger.remove(sink)
+        _stop_patches(patches)
+    assert not (tmp_path / "hung.wav").exists()
     assert mgr.processing_tasks == 0
 
 
