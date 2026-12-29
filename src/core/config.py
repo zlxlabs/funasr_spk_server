@@ -3,15 +3,19 @@
 """
 import json
 import os
-import sys
+from functools import cache
 from pathlib import Path
-from typing import Dict, Any, Optional, List, Tuple, Literal
-from pydantic import BaseModel, Field, validator, model_validator
+from typing import Dict, Any, Optional, List, Tuple, Literal, TYPE_CHECKING
+from pydantic import BaseModel, Field, PrivateAttr, ValidationInfo, field_validator, validator, model_validator
 from loguru import logger
 from dotenv import load_dotenv
 from src.core.config_profiles import PROFILES
 from src.core.funasr_perf_config import FunASRPerfConfigMixin, apply_funasr_perf_env_overrides
 from src.core.qwen3.mlx_config import Qwen3MlxConfigMixin, apply_qwen3_mlx_env_overrides, validate_qwen3_mlx_runtime
+from src.core.runtime import RuntimeEnvironment, normalize_diarize_backend, normalize_runtime_override
+
+if TYPE_CHECKING:
+    config: "Config"
 
 
 class ConfigFileUnavailableError(RuntimeError):
@@ -71,6 +75,7 @@ class Qwen3Config(Qwen3MlxConfigMixin):
     # Diarize preset (PoC 报告 preset=auto 普适最优)
     num_speakers: Optional[int] = None    # None = 自适应聚类
     cluster_threshold: float = 0.9
+    diarize_backend: str = "auto"
     # A2 治理 (D1): num_threads / provider 默认 "auto" → Pydantic model_validator 在 load 时
     # 一次性解析为具体 int / "cpu", 下游 (transcriber:58/237/399/575, inproc_pool:117) 永远拿到 int.
     # auto 解析规则:
@@ -198,8 +203,14 @@ class Qwen3Config(Qwen3MlxConfigMixin):
 
     model_config = {"protected_namespaces": ()}
 
+    @field_validator("diarize_backend")
+    @classmethod
+    def _canonical_diarize_backend(cls, value: str) -> str:
+        """Keep auto unresolved until the selected runtime recommends a backend."""
+        return value.strip().lower() or "auto"
+
     @model_validator(mode="after")
-    def _resolve_auto_sentinels(self):
+    def _resolve_auto_sentinels(self, info: ValidationInfo):
         """A2 治理 (D1): num_threads/provider "auto" 在 model load 时一次性解析.
 
         解析后字段类型保证是 int / 具体字符串, 下游消费点 (5 处) 零改动.
@@ -209,7 +220,7 @@ class Qwen3Config(Qwen3MlxConfigMixin):
             v = self.num_threads.strip().lower()
             if v == "auto":
                 from src.core.runtime import detect_runtime
-                self.num_threads = detect_runtime().recommend_num_threads()
+                self.num_threads = detect_runtime((info.context or {}).get("runtime", "")).recommend_num_threads()
             else:
                 self.num_threads = int(v)
         if isinstance(self.provider, str) and self.provider.strip().lower() == "auto":
@@ -354,54 +365,56 @@ class ObservabilityConfig(BaseModel):
 
 class Config(BaseModel):
     """总配置 - 支持环境变量覆盖"""
+    runtime: str = ""
     server: ServerConfig = ServerConfig()
     funasr: FunASRConfig = FunASRConfig()
-    qwen3: Qwen3Config = Qwen3Config()
+    qwen3: Qwen3Config = Field(default_factory=dict, validate_default=True)
     transcription: TranscriptionConfig = TranscriptionConfig()
     database: DatabaseConfig = DatabaseConfig()
     notification: NotificationConfig = NotificationConfig()
     auth: AuthConfig = AuthConfig()
     logging: LoggingConfig = LoggingConfig()
     observability: ObservabilityConfig = ObservabilityConfig()
+    _profile: str = PrivateAttr(default="")
+
+    @field_validator("runtime")
+    @classmethod
+    def _canonical_runtime(cls, value: str) -> str:
+        """Canonicalize the runtime override before parsing nested Qwen3 settings."""
+        return normalize_runtime_override(value)
+
+    @field_validator("qwen3", mode="before")
+    @classmethod
+    def _parse_qwen3(cls, value: Any, info: ValidationInfo) -> Qwen3Config:
+        """Resolve Qwen3 auto threads with this Config's own runtime override."""
+        return Qwen3Config.model_validate(value, context={"runtime": info.data.get("runtime", "")})
 
     @classmethod
-    def load_from_file(cls, config_path: str | Path | None = None, *, strict: bool = False, skip_runtime_validation: bool = False) -> "Config":
-        """
-        从文件加载配置；默认使用仓根 config.json，显式路径必须存在。
-        优先级: 环境变量 > profile > config.json > 默认值
+    def load_from_file(cls, config_path: str | Path | None = None, *, strict: bool = False) -> "Config":
+        """Load effective configuration and raise if it cannot be used at startup."""
+        config = cls.read_from_file(config_path, strict=strict)
+        config.require_valid()
+        return config
 
-        strict=True 供只读配置探针使用：文件缺失、不可读或非法 JSON 直接失败，
-        不打印包含路径或原始输入的异常；正常服务路径保持历史兼容。
+    @classmethod
+    def read_from_file(cls, config_path: str | Path | None = None, *, strict: bool = False) -> "Config":
+        """Resolve defaults < config.json < profile < env without startup validation.
+
+        The doctor uses strict file handling to distinguish unreadable JSON from defaults.
         """
-        # 加载 .env 文件
         load_dotenv()
-        # 从 config.json 加载基础配置
+        profile = os.getenv("FUNASR_PROFILE", "").strip().lower()
         config_data = cls._load_json_config(config_path, strict=strict)
-
-        # 应用 FUNASR_PROFILE 套餐 (覆盖 config.json, env 仍可覆盖 profile)
-        config_data = cls._apply_profile_defaults(config_data)
-
-        # 应用环境变量覆盖
+        config_data = cls._apply_profile_defaults(config_data, profile)
         config_data = cls._apply_env_overrides(config_data)
-
-        # 创建配置实例
         config = cls(**config_data)
-
-        # 验证配置
-        cls._validate_config(config, skip_runtime_validation=skip_runtime_validation)
-
-        # profile 日志明确区分候选套餐和 env 覆盖后的最终值。
-        profile_name = os.getenv("FUNASR_PROFILE", "").strip().lower()
-        if profile_name:
+        config._profile = profile
+        if profile:
             logger.info(
-                f"FUNASR_PROFILE={profile_name} final values: "
+                f"FUNASR_PROFILE={profile} final values: "
                 f"server.port={config.server.port}, logging.level={config.logging.level}, "
                 f"engine={config.transcription.default_engine}"
             )
-
-        # 注意: 配置打印延迟到 setup_logger() 之后进行，以保证日志格式统一
-        # 不在这里调用 cls._print_config(config)
-
         return config
 
     @classmethod
@@ -442,45 +455,42 @@ class Config(BaseModel):
                     filtered[key] = value
         return filtered
 
-    @classmethod
-    def _validate_engine_runtime(cls, config: "Config", errors: List[str]) -> None:
-        """启动时校验 engine、ASR backend 与硬件前提，禁止 CUDA 静默降级为 CPU。"""
-        engine = config.transcription.default_engine
-        if engine != "qwen3":
+    def resolve_runtime(self) -> RuntimeEnvironment:
+        """Select the runtime from this effective config without consulting env again."""
+        from src.core.runtime import detect_runtime
+
+        return detect_runtime(self.runtime, diarize_backend=self.qwen3.diarize_backend)
+
+    def _validate_engine_runtime(self, errors: list[str]) -> None:
+        """Check Qwen3 backend prerequisites without starting an engine."""
+        if self.transcription.default_engine != "qwen3":
             return
+        from src.core.runtime import CudaRuntime
+
         try:
-            from src.core.runtime import CudaRuntime, detect_runtime, normalize_diarize_backend
-        except Exception as exc:
-            errors.append(f"无法导入 runtime 模块校验 engine={engine}: {exc}")
-            return
-        try:
-            normalize_diarize_backend(os.getenv("FUNASR_QWEN3_DIARIZE_BACKEND"))
+            normalize_diarize_backend(self.qwen3.diarize_backend)
         except ValueError as exc:
             errors.append(str(exc))
-        runtime = detect_runtime()
-        asr_backend = config.qwen3.asr_backend
-        profile = os.getenv("FUNASR_PROFILE", "").strip().lower()
-        provider_env = os.getenv("FUNASR_QWEN3_ASR_ENCODER_PROVIDER", "").strip().lower()
-        explicit_cuda_provider = provider_env in {"cuda", "tensorrt", "trt"} or (
-            not profile and config.qwen3.asr_encoder_provider.strip().lower() in {"cuda", "tensorrt", "trt"}
-        )
-        acceleration_required = asr_backend == "gguf" and (
-            profile in {"cuda_prod", "cuda_dev"} or explicit_cuda_provider
+        runtime = self.resolve_runtime()
+        provider = self.qwen3.asr_encoder_provider
+        acceleration_required = self.qwen3.asr_backend == "gguf" and (
+            self._profile in {"cuda_prod", "cuda_dev"}
+            or provider.strip().lower() in {"cuda", "tensorrt", "trt"}
         )
         try:
             if acceleration_required:
-                CudaRuntime().validate(config.qwen3.asr_encoder_provider)
+                CudaRuntime().validate(provider)
             else:
                 runtime.validate()
         except RuntimeError as exc:
             errors.append(
-                f"RUNTIME-CUDA-REQUIRED: default_engine={engine} + runtime={runtime.name} "
+                f"RUNTIME-CUDA-REQUIRED: default_engine=qwen3 + runtime={runtime.name} "
                 f"启动校验失败: {exc}. 显式切换 FUNASR_QWEN3_ASR_BACKEND=mlx/vllm 或修复 CUDA 依赖."
             )
-        validate_qwen3_mlx_runtime(config, runtime, errors)
+        validate_qwen3_mlx_runtime(self, runtime, errors)
 
     @classmethod
-    def _apply_profile_defaults(cls, config_data: Dict[str, Any]) -> Dict[str, Any]:
+    def _apply_profile_defaults(cls, config_data: Dict[str, Any], profile_name: str) -> Dict[str, Any]:
         """应用 FUNASR_PROFILE 套餐 — 在 env override 之前 apply, profile 覆盖 config.json.
 
         优先级链: defaults < config.json < profile < env
@@ -490,7 +500,6 @@ class Config(BaseModel):
 
         启动日志列出被覆盖的字段, 防止"我明明 config.json 写了 X profile 怎么变 Y"的惊讶感.
         """
-        profile_name = os.getenv("FUNASR_PROFILE", "").strip().lower()
         if not profile_name:
             return config_data
 
@@ -547,6 +556,8 @@ class Config(BaseModel):
         ):
             config_data.setdefault(section, {})
 
+        cls._override_if_set(config_data, "runtime", "FUNASR_RUNTIME")
+
         # ==================== 服务器配置 ====================
         cls._override_if_set(config_data["server"], "host", "FUNASR_SERVER_HOST")
         cls._override_if_set(config_data["server"], "port", "FUNASR_SERVER_PORT", int)
@@ -596,6 +607,7 @@ class Config(BaseModel):
         cls._override_if_set(config_data["qwen3"], "segmentation_model", "FUNASR_QWEN3_SEGMENTATION_MODEL")
         cls._override_if_set(config_data["qwen3"], "embedding_model", "FUNASR_QWEN3_EMBEDDING_MODEL")
         cls._override_if_set(config_data["qwen3"], "cluster_threshold", "FUNASR_QWEN3_CLUSTER_THRESHOLD", float)
+        cls._override_if_set(config_data["qwen3"], "diarize_backend", "FUNASR_QWEN3_DIARIZE_BACKEND")
         cls._override_if_set(config_data["qwen3"], "num_threads", "FUNASR_QWEN3_NUM_THREADS")
         cls._override_if_set(config_data["qwen3"], "provider", "FUNASR_QWEN3_PROVIDER")
         cls._override_if_set(config_data["qwen3"], "asr_encoder_provider", "FUNASR_QWEN3_ASR_ENCODER_PROVIDER")
@@ -696,69 +708,41 @@ class Config(BaseModel):
         """解析布尔值环境变量"""
         return value.lower() in ("true", "1", "yes", "on")
 
-    @classmethod
-    def _validate_config(cls, config: "Config", *, skip_runtime_validation: bool = False):
-        """验证配置的完整性和正确性"""
-        # 注意: 此方法在 setup_logger() 之前调用，所以不输出 info 级别日志
-        # 只输出错误和警告（如果有的话）
-        is_worker = os.getenv('FUNASR_WORKER_MODE') == '1'
-
+    def validation_issues(self) -> tuple[list[str], list[str]]:
+        """Return startup errors and warnings without logging or modifying configuration."""
         errors = []
         warnings = []
 
-        # 验证通知配置
-        if config.notification.enabled:
-            if not config.notification.webhook_url:
-                errors.append("通知功能已启用 (FUNASR_NOTIFICATION_ENABLED=true)，但未设置 FUNASR_WEBHOOK_URL")
+        if self.notification.enabled and not self.notification.webhook_url:
+            errors.append("通知功能已启用 (FUNASR_NOTIFICATION_ENABLED=true)，但未设置 FUNASR_WEBHOOK_URL")
+        if self.auth.enabled and self.auth.secret_key == "your-secret-key-change-this-in-production":
+            warnings.append("认证功能已启用，但仍在使用默认密钥，生产环境请务必修改 FUNASR_AUTH_SECRET_KEY！")
 
-        # 验证认证配置
-        if config.auth.enabled:
-            if config.auth.secret_key == "your-secret-key-change-this-in-production":
-                warnings.append("认证功能已启用，但仍在使用默认密钥，生产环境请务必修改 FUNASR_AUTH_SECRET_KEY！")
-
-        # 验证目录配置
         directories = {
-            "模型目录": config.funasr.model_dir,
-            "上传目录": config.server.upload_dir,
-            "临时目录": config.server.temp_dir,
-            "日志目录": config.logging.log_dir,
-            "数据目录": str(Path(config.database.path).parent),
+            "模型目录": self.funasr.model_dir,
+            "上传目录": self.server.upload_dir,
+            "临时目录": self.server.temp_dir,
+            "日志目录": self.logging.log_dir,
         }
-
         for name, path in directories.items():
             if not path:
                 errors.append(f"{name} 未配置")
+        if not (1 <= self.server.port <= 65535):
+            errors.append(f"服务器端口 {self.server.port} 超出有效范围 (1-65535)")
+        if self.transcription.max_concurrent_tasks < 1:
+            errors.append(f"最大并发任务数必须 >= 1，当前值: {self.transcription.max_concurrent_tasks}")
 
-        # 验证端口范围
-        if not (1 <= config.server.port <= 65535):
-            errors.append(f"服务器端口 {config.server.port} 超出有效范围 (1-65535)")
+        self._validate_engine_runtime(errors)
+        return errors, warnings
 
-        # 验证并发任务数
-        if config.transcription.max_concurrent_tasks < 1:
-            errors.append(f"最大并发任务数必须 >= 1，当前值: {config.transcription.max_concurrent_tasks}")
-
-        # A3 治理 (D3): startup engine ↔ runtime 兼容性 fail-fast
-        # default_engine=qwen3 + cuda runtime + ORT CUDA EP 缺 → 直接挂, 不留到第一个 task 才挂.
-        # per-request engine ≠ default 已被 transcriber_dispatch.py:57 拒, startup 仅查 default 充分.
-        if not skip_runtime_validation:
-            cls._validate_engine_runtime(config, errors)
-
-        # 打印警告
-        for warning in warnings:
-            if not is_worker:
-                logger.warning(f"⚠️  {warning}")
-
-        # 打印错误并退出
+    def require_valid(self) -> None:
+        """Log configuration warnings and raise a normal exception on invalid startup settings."""
+        errors, warnings = self.validation_issues()
+        if os.getenv("FUNASR_WORKER_MODE") != "1":
+            for warning in warnings:
+                logger.warning(warning)
         if errors:
-            if not is_worker:
-                logger.error("配置验证失败，发现以下错误:")
-                for error in errors:
-                    logger.error(f"❌ {error}")
-                logger.error("=" * 60)
-                logger.error("请检查 .env 文件和 config.json 配置，修正后重新启动")
-            sys.exit(1)
-
-        # 验证通过的日志延迟到 print_config() 中输出，以保证格式统一
+            raise ValueError("配置验证失败：" + "；".join(errors))
 
     def print_config(self):
         """打印配置信息（敏感信息脱敏）- 应在 setup_logger() 之后调用"""
@@ -832,21 +816,14 @@ class Config(BaseModel):
         )
 
     def setup_directories(self):
-        """创建必要的目录"""
+        """Create startup directories; leave I/O failures to the caller."""
         for _, directory in self.config_directory_targets():
-            try:
-                Path(directory).mkdir(parents=True, exist_ok=True)
-                # 目录创建成功时不输出日志,避免影响日志系统初始化
-            except Exception as e:
-                logger.error(f"创建目录失败 {directory}: {e}")
-                sys.exit(1)
+            directory.mkdir(parents=True, exist_ok=True)
 
 
-# 全局配置实例。仅 `python -m src.core.doctor_config_probe` 上下文跳过目录创建。
-_main_spec = getattr(sys.modules.get("__main__"), "__spec__", None)
-_is_doctor_config_probe = getattr(_main_spec, "name", None) == "src.core.doctor_config_probe"
-if _is_doctor_config_probe:
-    config = None
-else:
-    config = Config.load_from_file()
-    config.setup_directories()
+@cache
+def __getattr__(name: str) -> Config:
+    """Keep the legacy config singleton while making schema imports read-only."""
+    if name != "config":
+        raise AttributeError(name)
+    return Config.read_from_file()

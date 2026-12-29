@@ -30,14 +30,14 @@ def _clean_env(monkeypatch):
 def test_cuda_prod_cpu_ort_fails_fast(monkeypatch, tmp_path):
     monkeypatch.setenv("FUNASR_PROFILE", "cuda_prod")
     monkeypatch.setattr(runtime_module, "_available_ort_providers", lambda: ["CPUExecutionProvider"])
-    with pytest.raises(SystemExit):
+    with pytest.raises(ValueError, match="RUNTIME-CUDA-REQUIRED"):
         Config.load_from_file(_config(tmp_path))
 
 
 def test_cuda_dev_cpu_ort_also_fails_fast(monkeypatch, tmp_path):
     monkeypatch.setenv("FUNASR_PROFILE", "cuda_dev")
     monkeypatch.setattr(runtime_module, "_available_ort_providers", lambda: ["CPUExecutionProvider"])
-    with pytest.raises(SystemExit):
+    with pytest.raises(ValueError, match="RUNTIME-CUDA-REQUIRED"):
         Config.load_from_file(_config(tmp_path))
 
 
@@ -75,28 +75,43 @@ def test_diarize_backend_auto_is_none_and_unknown_is_fail_fast(monkeypatch, tmp_
     monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "mystery")
     with pytest.raises(ValueError, match="QWEN3-UNKNOWN-DIARIZE-BACKEND"):
         runtime_module.normalize_diarize_backend("mystery")
-    with pytest.raises(SystemExit):
+    with pytest.raises(ValueError, match="QWEN3-UNKNOWN-DIARIZE-BACKEND"):
         Config.load_from_file(_config(tmp_path))
 
 
 def test_threads_auto_resolves_to_runtime_recommendation(monkeypatch, tmp_path):
     monkeypatch.setenv("FUNASR_QWEN3_NUM_THREADS", "auto")
-    monkeypatch.setattr(runtime_module, "detect_runtime", lambda: runtime_module.CpuRuntime())
+    monkeypatch.setattr(runtime_module, "detect_runtime", lambda *_: runtime_module.CpuRuntime())
     cfg = Config.load_from_file(_config(tmp_path))
     assert cfg.qwen3.num_threads == runtime_module.CpuRuntime().recommend_num_threads()
 
 
-def test_diarize_backend_env_is_single_source_for_runtime_and_cache(monkeypatch):
-    from src.core.database import _qwen3_effective_run_recipe
+def test_diarize_backend_env_is_single_source_for_runtime_and_cache(monkeypatch, tmp_path):
+    from src.core.database import _qwen3_effective_run_recipe, build_qwen3_run_recipe
     from src.models.schemas import TranscribeOptions
 
-    monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "auto")
-    monkeypatch.setattr(runtime_module, "detect_runtime", lambda: runtime_module.CpuRuntime())
+    path = _config(tmp_path, {"runtime": "mac_ane", "qwen3": {"diarize_backend": "ort_cpu"}})
+    monkeypatch.setenv("FUNASR_RUNTIME", " CPU ")
+    monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", " AUTO ")
+    cfg = Config.load_from_file(path)
+    monkeypatch.setattr(config_module, "config", cfg)
+    assert cfg.runtime == "cpu"
+    assert cfg.qwen3.diarize_backend == "auto"
     assert runtime_module.detect_runtime().recommend_diarize_backend() == "sherpa"
-    recipe_auto = _qwen3_effective_run_recipe(TranscribeOptions())
+    assert _qwen3_effective_run_recipe(TranscribeOptions()) is None
 
-    monkeypatch.delenv("FUNASR_QWEN3_DIARIZE_BACKEND", raising=False)
-    assert _qwen3_effective_run_recipe(TranscribeOptions()) == recipe_auto
+    monkeypatch.delenv("FUNASR_RUNTIME")
+    monkeypatch.delenv("FUNASR_QWEN3_DIARIZE_BACKEND")
+    assert runtime_module.detect_runtime().name == "cpu"
+    assert _qwen3_effective_run_recipe(TranscribeOptions()) is None
+
+    cfg = Config.load_from_file(path)
+    monkeypatch.setattr(config_module, "config", cfg)
+    assert runtime_module.detect_runtime().name == "mac_ane"
+    assert runtime_module.detect_runtime().recommend_diarize_backend() == "ort_cpu"
+    assert _qwen3_effective_run_recipe(TranscribeOptions()) == build_qwen3_run_recipe(
+        asr_backend="gguf", diarize=True, diarize_backend="ort_cpu", step_sec=1.0,
+    )
 
 
 def test_doctor_backend_matrix_skips_gguf_asr_artifact_for_mlx():

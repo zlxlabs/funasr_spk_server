@@ -35,7 +35,7 @@ def _clean_env(monkeypatch):
 
 def _mock_runtime(monkeypatch, runtime_obj):
     """patch detect_runtime() 返回指定 runtime 实例"""
-    monkeypatch.setattr(runtime_module, "detect_runtime", lambda: runtime_obj)
+    monkeypatch.setattr(runtime_module, "detect_runtime", lambda *_: runtime_obj)
 
 
 class TestNumThreadsAuto:

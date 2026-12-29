@@ -12,10 +12,21 @@ from loguru import logger
 
 @pytest.fixture
 def server_main(monkeypatch):
-    """按需导入 src.main，消除收集期 env 修改与导入副作用。"""
+    """按需导入 src.main 和实际消费方。"""
     monkeypatch.setenv("FUNASR_NOTIFICATION_ENABLED", "false")
     import src.main as mod
-    return mod
+    from src.api.websocket_handler import ws_handler
+    from src.core.config import config
+    from src.core.database import db_manager
+    from src.core.task_manager import task_manager
+    from src.core import transcriber_dispatch
+    from src.utils import notification
+
+    return SimpleNamespace(
+        FunASRServer=mod.FunASRServer, config=config, db_manager=db_manager,
+        task_manager=task_manager, ws_handler=ws_handler,
+        transcriber_dispatch=transcriber_dispatch, notification=notification,
+    )
 
 
 @pytest.mark.asyncio
@@ -27,10 +38,10 @@ async def test_live_server_passes_websocket_path_to_real_handler(monkeypatch, se
     monkeypatch.setattr(server_main.db_manager, "init_db", _async_noop)
     monkeypatch.setattr(server_main.task_manager, "start", _async_noop)
     monkeypatch.setattr(server_main.task_manager, "stop", _async_noop)
-    monkeypatch.setattr(server_main, "send_custom_notification", _async_noop)
+    monkeypatch.setattr(server_main.notification, "send_custom_notification", _async_noop)
 
     transcriber = SimpleNamespace(initialize=_async_noop, cleanup=_async_noop)
-    monkeypatch.setattr(server_main, "resolve_transcriber", lambda _engine: transcriber)
+    monkeypatch.setattr(server_main.transcriber_dispatch, "resolve_transcriber", lambda _engine: transcriber)
 
     server = server_main.FunASRServer()
     server._periodic_cleanup = _async_noop
@@ -60,10 +71,10 @@ async def test_live_server_rejects_over_limit_and_releases_slot(monkeypatch, ser
     monkeypatch.setattr(server_main.db_manager, "init_db", _async_noop)
     monkeypatch.setattr(server_main.task_manager, "start", _async_noop)
     monkeypatch.setattr(server_main.task_manager, "stop", _async_noop)
-    monkeypatch.setattr(server_main, "send_custom_notification", _async_noop)
+    monkeypatch.setattr(server_main.notification, "send_custom_notification", _async_noop)
 
     transcriber = SimpleNamespace(initialize=_async_noop, cleanup=_async_noop)
-    monkeypatch.setattr(server_main, "resolve_transcriber", lambda _engine: transcriber)
+    monkeypatch.setattr(server_main.transcriber_dispatch, "resolve_transcriber", lambda _engine: transcriber)
 
     accepted = 0
     third_acceptance = asyncio.Event()

@@ -597,6 +597,47 @@ def test_doctor_real_config_rejects_qwen_enum_error(tmp_path, doctor_source_temp
     assert "not-a-valid-unit" not in result.stdout + result.stderr
 
 
+@pytest.mark.parametrize(
+    ("backend", "runtime", "extra", "error_marker"),
+    [
+        ("mlx", "cpu", {}, "QWEN3-MLX-UNSUPPORTED-RUNTIME"),
+        ("vllm", "cpu", {"vllm_base_url": "not-an-http-url"}, "QWEN3-VLLM-CONFIG-INVALID"),
+    ],
+)
+def test_doctor_and_config_load_reject_same_backend_errors(
+    tmp_path, doctor_source_template, monkeypatch, backend, runtime, extra, error_marker,
+):
+    from src.core.config import Config
+
+    root = _prepare_doctor_fixture(
+        tmp_path,
+        doctor_source_template,
+        {
+            "transcription": {"default_engine": "qwen3"},
+            "qwen3": {
+                "asr_backend": backend,
+                "segmentation_model": str(tmp_path / "segmentation.onnx"),
+                "embedding_model": str(tmp_path / "embedding.onnx"),
+                "word_align_model_path": str(tmp_path / "alignment.onnx"),
+                **extra,
+            },
+        },
+    )
+    for name in ("segmentation", "embedding", "alignment"):
+        (tmp_path / f"{name}.onnx").write_bytes(b"model fixture")
+    result = _run_fixture_doctor(root, {"FUNASR_RUNTIME": runtime})
+    report = json.loads(result.stdout)
+    assert result.returncode == 2, report
+    assert report["status"] == "error"
+    assert report["runtime"] == runtime
+    assert report["errors"] == ["configuration_invalid"]
+    assert "not-an-http-url" not in result.stdout + result.stderr
+
+    monkeypatch.setenv("FUNASR_RUNTIME", runtime)
+    with pytest.raises(ValueError, match=error_marker):
+        Config.load_from_file(root / "config.json", strict=True)
+
+
 def test_doctor_real_config_rejects_qwen_type_error(tmp_path, doctor_source_template):
     _, result = _doctor_fixture(
         tmp_path,
@@ -667,7 +708,7 @@ def test_probe_env_name_cannot_disable_normal_service_config(tmp_path, probe_sou
     if probe_source == "process":
         env["FUNASR_DOCTOR_CONFIG_PROBE"] = "1"
     result = subprocess.run(
-        [sys.executable, "-c", "import src.main"],
+        [sys.executable, "-c", "import src.main; from src.core.config import config; print(config.transcription.default_engine)"],
         cwd=tmp_path,
         env=env,
         text=True,
@@ -677,6 +718,7 @@ def test_probe_env_name_cannot_disable_normal_service_config(tmp_path, probe_sou
     )
     assert result.returncode == 0, result.stderr
     assert "NoneType" not in result.stderr
+    assert result.stdout == "funasr\n"
 
 
 def test_doctor_directory_file_target_is_fatal_without_writing(tmp_path, doctor_source_template):

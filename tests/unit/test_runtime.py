@@ -26,7 +26,7 @@ def test_detect_runtime_returns_mac_on_darwin():
     with patch.object(sys, "platform", "darwin"):
         from src.core.runtime import detect_runtime
 
-        runtime = detect_runtime()
+        runtime = detect_runtime("")
         assert runtime.name == "mac_ane"
 
 
@@ -35,7 +35,7 @@ def test_detect_runtime_returns_cuda_when_libs_present_on_linux():
         from src.core import runtime as runtime_mod
 
         with patch.object(runtime_mod, "_has_cuda_runtime_available", return_value=True):
-            r = runtime_mod.detect_runtime()
+            r = runtime_mod.detect_runtime("")
             assert r.name == "cuda"
 
 
@@ -44,7 +44,7 @@ def test_detect_runtime_returns_cpu_on_linux_without_cuda_libs():
         from src.core import runtime as runtime_mod
 
         with patch.object(runtime_mod, "_has_cuda_runtime_available", return_value=False):
-            r = runtime_mod.detect_runtime()
+            r = runtime_mod.detect_runtime("")
             assert r.name == "cpu"
 
 
@@ -53,16 +53,20 @@ def test_detect_runtime_returns_cpu_on_windows():
     with patch.object(sys, "platform", "win32"):
         from src.core.runtime import detect_runtime
 
-        r = detect_runtime()
+        r = detect_runtime("")
         assert r.name == "cpu"
 
 
-def test_detect_runtime_force_override_via_env(monkeypatch):
+def test_detect_runtime_force_override_via_env(monkeypatch, tmp_path):
     """FUNASR_RUNTIME=cpu 强制覆盖, 给 dev/CI 留 escape hatch."""
-    monkeypatch.setenv("FUNASR_RUNTIME", "cpu")
-    with patch.object(sys, "platform", "darwin"):
-        from src.core.runtime import detect_runtime
+    import src.core.config as config_module
+    from src.core.runtime import detect_runtime
 
+    path = tmp_path / "config.json"
+    path.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("FUNASR_RUNTIME", "cpu")
+    monkeypatch.setattr(config_module, "config", config_module.Config.load_from_file(path))
+    with patch.object(sys, "platform", "darwin"):
         r = detect_runtime()
         assert r.name == "cpu"
 
@@ -151,7 +155,7 @@ def test_cpu_recommend_num_threads_big_vcpu_returns_4():
         assert CpuRuntime().recommend_num_threads() == 4
 
 
-# ==================== recommend_diarize_backend() — env override ====================
+# ==================== recommend_diarize_backend() — config override ====================
 
 
 def test_mac_recommend_diarize_backend_returns_sherpa():
@@ -172,20 +176,18 @@ def test_cpu_recommend_diarize_backend_returns_sherpa():
     assert CpuRuntime().recommend_diarize_backend() == "sherpa"
 
 
-def test_recommend_diarize_backend_env_override_forces_sherpa_on_cuda(monkeypatch):
-    """FUNASR_QWEN3_DIARIZE_BACKEND=sherpa 防回归 escape hatch, CUDA runtime 也能切回 sherpa."""
-    monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "sherpa")
-    from src.core.runtime import CudaRuntime
+def test_recommend_diarize_backend_config_override_forces_sherpa_on_cuda():
+    from src.core.config import Config
 
-    assert CudaRuntime().recommend_diarize_backend() == "sherpa"
+    runtime = Config(runtime="cuda", qwen3={"diarize_backend": "sherpa"}).resolve_runtime()
+    assert runtime.recommend_diarize_backend() == "sherpa"
 
 
-def test_recommend_diarize_backend_env_override_forces_ort_cuda_on_mac(monkeypatch):
-    """env 强制 ort_cuda — 给 CUDA dev 在 Mac 上做 schema 验证留口子."""
-    monkeypatch.setenv("FUNASR_QWEN3_DIARIZE_BACKEND", "ort_cuda")
-    from src.core.runtime import MacRuntime
+def test_recommend_diarize_backend_config_override_forces_ort_cuda_on_mac():
+    from src.core.config import Config
 
-    assert MacRuntime().recommend_diarize_backend() == "ort_cuda"
+    runtime = Config(runtime="mac_ane", qwen3={"diarize_backend": "ort_cuda"}).resolve_runtime()
+    assert runtime.recommend_diarize_backend() == "ort_cuda"
 
 
 # ==================== recommend_word_align_provider() — MMS ONNX EP ====================

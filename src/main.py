@@ -8,23 +8,12 @@ import time
 from pathlib import Path
 import websockets
 from loguru import logger
+from pydantic import ValidationError
 
 # 添加项目根目录到系统路径
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.core.config import config
-# 初始化日志系统(必须在 config 加载之后)
 from src.utils.logger import setup_logger
-setup_logger()
-
-from src.core.database import db_manager
-from src.core.task_manager import task_manager
-# PR3: 引擎选择通过 dispatch 完成, 主进程不再硬编码 FunASR
-from src.core.transcriber_dispatch import resolve_transcriber
-logger.info(f"使用 ASR 引擎: {config.transcription.default_engine}")
-from src.api.websocket_handler import ws_handler
-from src.api.http_endpoints import HttpEndpoints
-from src.utils.notification import send_custom_notification
 from src.utils.platform_utils import log_platform_info, check_system_requirements
 
 
@@ -39,6 +28,13 @@ class FunASRServer:
     
     async def start(self):
         """启动服务器"""
+        from src.api.http_endpoints import HttpEndpoints
+        from src.core.config import config
+        from src.core.database import db_manager
+        from src.core.task_manager import task_manager
+        from src.core.transcriber_dispatch import resolve_transcriber
+        from src.utils.notification import send_custom_notification
+
         try:
             logger.info("正在启动FunASR转录服务器...")
             
@@ -105,6 +101,9 @@ class FunASRServer:
     
     async def _handle_connection(self, websocket):
         """按配置限制活跃 WebSocket 数，并在处理结束后归还连接名额。"""
+        from src.api.websocket_handler import ws_handler
+        from src.core.config import config
+
         max_connections = config.server.max_connections
         if self.active_connections >= max_connections:
             logger.warning(
@@ -121,6 +120,9 @@ class FunASRServer:
 
     async def stop(self, *, normal_shutdown=True):
         """停止服务器；仅在服务正常运行后关闭时发送正常关闭通知。"""
+        from src.core.task_manager import task_manager
+        from src.utils.notification import send_custom_notification
+
         logger.info("正在停止服务器...")
         
         self.is_running = False
@@ -152,6 +154,9 @@ class FunASRServer:
     
     async def _periodic_cleanup(self):
         """定期清理任务"""
+        from src.core.database import db_manager
+        from src.core.task_manager import task_manager
+
         while self.is_running:
             try:
                 # 清理过期缓存
@@ -175,7 +180,21 @@ class FunASRServer:
 
 
 async def main():
-    """主函数"""
+    """Validate configuration and prepare the filesystem before starting services."""
+    try:
+        from src.core.config import config
+
+        config.require_valid()
+        config.setup_directories()
+    except ValidationError as exc:
+        logger.error("启动配置验证失败: {}", exc.errors(include_input=False, include_context=False, include_url=False))
+        raise SystemExit(1) from None
+    except (ValueError, OSError) as exc:
+        logger.error("启动配置初始化失败: {}", exc)
+        raise SystemExit(1) from None
+
+    setup_logger()
+    logger.info(f"使用 ASR 引擎: {config.transcription.default_engine}")
     # 记录平台信息和检查系统要求
     log_platform_info()
     check_system_requirements()

@@ -12,7 +12,6 @@ sys.dont_write_bytecode = True
 def run_config_probe(config_path: str) -> int:
     """加载并校验真实 Config，只返回不含原始输入的安全 JSON。"""
     try:
-        from pydantic import ValidationError
         from src.core.config import Config, ConfigFileUnavailableError
         from src.core.doctor_diagnostics import doctor_config_snapshot
     except (ImportError, OSError):
@@ -20,19 +19,11 @@ def run_config_probe(config_path: str) -> int:
         return 2
 
     try:
-        config = Config.load_from_file(config_path, strict=True, skip_runtime_validation=True)
+        config = Config.read_from_file(config_path, strict=True)
+        errors, _ = config.validation_issues()
         snapshot = doctor_config_snapshot(config)
-    except ConfigFileUnavailableError:
+    except (ConfigFileUnavailableError, OSError, UnicodeDecodeError):
         print(json.dumps({"status": "error", "error": "configuration_unavailable"}))
-        return 2
-    except (OSError, UnicodeDecodeError):
-        print(json.dumps({"status": "error", "error": "configuration_unavailable"}))
-        return 2
-    except SystemExit:
-        print(json.dumps({"status": "error", "error": "configuration_invalid"}))
-        return 2
-    except ValidationError:
-        print(json.dumps({"status": "error", "error": "configuration_invalid"}))
         return 2
     except (TypeError, ValueError):
         print(json.dumps({"status": "error", "error": "configuration_invalid"}))
@@ -41,8 +32,8 @@ def run_config_probe(config_path: str) -> int:
     directory_metadata = snapshot["directories"]
     assert isinstance(directory_metadata, dict)
     has_directory_error = any(not metadata["usable"] for metadata in directory_metadata.values())
-    status = "error" if has_directory_error else "ok"
-    error = "directory_unavailable" if has_directory_error else None
+    error = "configuration_invalid" if errors else "directory_unavailable" if has_directory_error else None
+    status = "error" if error else "ok"
     print(
         json.dumps(
             {"status": status, "error": error, **snapshot},
@@ -50,9 +41,7 @@ def run_config_probe(config_path: str) -> int:
             sort_keys=True,
         )
     )
-    if has_directory_error:
-        return 2
-    return 0
+    return 2 if error else 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -1,7 +1,7 @@
 """Runtime environment detection — 集中表达"环境感知配置".
 
 提供:
-- detect_runtime() → 按 platform + CUDA lib 探测 + env override 返回 RuntimeEnvironment
+- detect_runtime() → 按已解析配置和硬件能力返回 RuntimeEnvironment
 - RuntimeEnvironment 三个实现: MacRuntime / CudaRuntime / CpuRuntime
 - validate() — 启动 sanity check, 缺关键 lib 时 fail-fast
 - recommend_diarize_backend() — 给 dispatch 一个推荐 backend (sherpa / ort_cuda)
@@ -34,7 +34,7 @@ class RuntimeEnvironment(Protocol):
         ...
 
     def recommend_diarize_backend(self) -> str:
-        """返回 'sherpa' / 'ort_cuda' / ... 推荐值, 由 config 字段 + env override 兜底."""
+        """返回显式 diarize backend 或当前硬件的推荐值。"""
         ...
 
     def recommend_num_threads(self) -> int:
@@ -96,8 +96,10 @@ def normalize_diarize_backend(value: str | None) -> str | None:
 
 
 def _env_diarize_backend_override() -> str | None:
-    """读 FUNASR_QWEN3_DIARIZE_BACKEND，校验白名单并归一化 auto/空串。"""
-    return normalize_diarize_backend(os.environ.get("FUNASR_QWEN3_DIARIZE_BACKEND"))
+    """Compatibility entry point for the cache recipe's explicit backend override."""
+    from src.core.config import config
+
+    return normalize_diarize_backend(config.qwen3.diarize_backend)
 
 
 def _recommend_num_threads_for_vcpu(vcpu: int) -> int:
@@ -116,12 +118,13 @@ def _recommend_num_threads_for_vcpu(vcpu: int) -> int:
 @dataclass
 class MacRuntime:
     name: str = "mac_ane"
+    diarize_backend: str = "auto"
 
     def validate(self) -> None:
         return None
 
     def recommend_diarize_backend(self) -> str:
-        return _env_diarize_backend_override() or "sherpa"
+        return normalize_diarize_backend(self.diarize_backend) or "sherpa"
 
     def recommend_num_threads(self) -> int:
         # Mac 上 PoC 验证 4 最优 (10 cores M1/M2), 不依赖 cpu_count, 防 production 回归.
@@ -134,6 +137,7 @@ class MacRuntime:
 @dataclass
 class CudaRuntime:
     name: str = "cuda"
+    diarize_backend: str = "auto"
 
     def validate(self, required_provider: str | None = None) -> None:
         """fail-fast: 校验 CUDA，若配置要求 TensorRT 则同时校验 TensorRT EP。"""
@@ -154,7 +158,7 @@ class CudaRuntime:
                 )
 
     def recommend_diarize_backend(self) -> str:
-        return _env_diarize_backend_override() or "ort_cuda"
+        return normalize_diarize_backend(self.diarize_backend) or "ort_cuda"
 
     def recommend_num_threads(self) -> int:
         return _recommend_num_threads_for_vcpu(_cpu_count())
@@ -166,12 +170,13 @@ class CudaRuntime:
 @dataclass
 class CpuRuntime:
     name: str = "cpu"
+    diarize_backend: str = "auto"
 
     def validate(self) -> None:
         return None
 
     def recommend_diarize_backend(self) -> str:
-        return _env_diarize_backend_override() or "sherpa"
+        return normalize_diarize_backend(self.diarize_backend) or "sherpa"
 
     def recommend_num_threads(self) -> int:
         return _recommend_num_threads_for_vcpu(_cpu_count())
@@ -192,22 +197,25 @@ def describe_runtime(runtime: RuntimeEnvironment) -> str:
     )
 
 
-def detect_runtime() -> RuntimeEnvironment:
-    """根据 sys.platform + CUDA 探测 + env override 选 runtime.
+_RUNTIMES = {"cpu": CpuRuntime, "mac_ane": MacRuntime, "cuda": CudaRuntime}
 
-    env override 优先级最高 — 任何平台都可通过 FUNASR_RUNTIME=cpu / mac_ane / cuda
-    强制走指定 runtime, 给 dev/CI 留 escape hatch.
-    """
-    forced = os.environ.get("FUNASR_RUNTIME", "").strip().lower()
-    if forced == "cpu":
-        return CpuRuntime()
-    if forced == "mac_ane":
-        return MacRuntime()
-    if forced == "cuda":
-        return CudaRuntime()
 
+def normalize_runtime_override(value: str) -> str:
+    """Keep legacy auto-detection for unrecognized overrides without retaining raw input."""
+    forced = value.strip().lower()
+    return forced if not forced or forced in _RUNTIMES else "unknown"
+
+
+def detect_runtime(forced: str | None = None, *, diarize_backend: str = "auto") -> RuntimeEnvironment:
+    """Use explicit parsed settings, or the process config for existing callers."""
+    if forced is None:
+        from src.core.config import config
+
+        return config.resolve_runtime()
+    if forced in _RUNTIMES:
+        return _RUNTIMES[forced](diarize_backend=diarize_backend)
     if sys.platform == "darwin":
-        return MacRuntime()
+        return MacRuntime(diarize_backend=diarize_backend)
     if sys.platform.startswith("linux") and _has_cuda_runtime_available():
-        return CudaRuntime()
-    return CpuRuntime()
+        return CudaRuntime(diarize_backend=diarize_backend)
+    return CpuRuntime(diarize_backend=diarize_backend)
