@@ -56,7 +56,7 @@ def _invalid_terms_reason(validation_error: ValidationError) -> Optional[str]:
 
 @dataclass(frozen=True)
 class UploadSession:
-    """Admitted request shared by the single-file ticket and the chunk receiver."""
+    """Admitted request and options reused at chunk finalization."""
 
     task_id: str
     request: FileUploadRequest
@@ -85,8 +85,6 @@ class WebSocketHandler:
         self.connections: Dict[str, WebSocketServerProtocol] = {}
         self.task_connections: Dict[str, Set[str]] = {}  # task_id -> connection_ids
         self.upload_sessions: Dict[str, ChunkState] = {}
-        # Single-file tickets are connection-scoped until upload_data claims them.
-        self.pending_uploads: Dict[str, Dict[str, UploadSession]] = {}
         
     async def handle_connection(self, websocket: WebSocketServerProtocol, path: str):
         """处理WebSocket连接"""
@@ -125,7 +123,7 @@ class WebSocketHandler:
                 except Exception as e:
                     message_type = data.get("type") if isinstance(data, dict) else None
                     if not isinstance(message_type, str) or message_type not in {
-                        "ping", "upload_request", "upload_data", "upload_chunk",
+                        "ping", "upload_request", "upload_chunk",
                         "finalize_upload", "task_status", "task_status_batch", "cancel_task",
                     }:
                         message_type = "unknown"
@@ -260,10 +258,6 @@ class WebSocketHandler:
             # 文件上传请求
             await self._handle_upload_request(websocket, connection_id, msg_data)
             
-        elif msg_type == "upload_data":
-            # 文件数据上传（单文件模式）
-            await self._handle_upload_data(websocket, connection_id, msg_data)
-            
         elif msg_type == "upload_chunk":
             # 分片文件上传
             await self._handle_chunk_upload(websocket, connection_id, msg_data)
@@ -305,12 +299,25 @@ class WebSocketHandler:
             else:
                 await self._send_error(websocket, "missing_task_id", "缺少task_id参数")
                 
+        elif msg_type == "upload_data":
+            await self._send_error(
+                websocket, "unknown_message_type",
+                '旧单文件上传协议 upload_data 已退役；请用 upload_mode="chunked" 发起上传，再发送 upload_chunk',
+            )
         else:
             await self._send_error(websocket, "unknown_message_type", f"未知的消息类型: {msg_type}")
     
     async def _handle_upload_request(self, websocket: WebSocketServerProtocol, connection_id: str, data: dict):
-        """处理文件上传请求"""
+        """Validate chunked admission before looking up results or allocating storage."""
         try:
+            if data.get("upload_mode") != "chunked":
+                await self._send_error(websocket, "upload_error", '仅支持分片上传，请设置 upload_mode="chunked"')
+                return
+            total_chunks = data.get("total_chunks")
+            if type(total_chunks) is not int or total_chunks < 1:
+                await self._send_error(websocket, "upload_error", "total_chunks 必须是大于等于 1 的整数")
+                return
+
             # 提取输出格式（默认为json）
             output_format = data.get("output_format", "json")
             if output_format not in ["json", "srt"]:
@@ -340,12 +347,6 @@ class WebSocketHandler:
                 await self._send_error(websocket, "upload_error", engine_error)
                 return
 
-            chunked = data.get("upload_mode") == "chunked"
-            total_chunks = data.get("total_chunks")
-            if chunked and (type(total_chunks) is not int or total_chunks <= 0):
-                await self._send_error(websocket, "missing_total_chunks", "缺少或无效的total_chunks参数")
-                return
-
             upload = UploadSession(
                 task_id=str(uuid.uuid4()),
                 request=request,
@@ -362,19 +363,11 @@ class WebSocketHandler:
                 await self._send_cached_completion(websocket, cached_result, upload)
                 return
 
-            if chunked:
-                await self._handle_chunked_upload_request(
-                    websocket, connection_id, upload, total_chunks,
-                    data.get("chunk_size", 1024 * 1024),
-                )
-                return
+            await self._handle_chunked_upload_request(
+                websocket, connection_id, upload, total_chunks,
+                data.get("chunk_size", 1024 * 1024),
+            )
 
-            self.pending_uploads.setdefault(connection_id, {})[upload.task_id] = upload
-            await self._send_message(websocket, "upload_ready", {
-                "task_id": upload.task_id,
-                "message": "准备接收文件数据"
-            })
-            
         except ValidationError as e:
             reason = _invalid_terms_reason(e)
             if reason:
@@ -435,61 +428,7 @@ class WebSocketHandler:
             )
         return error
 
-    async def _handle_upload_data(self, websocket: WebSocketServerProtocol, connection_id: str, data: dict):
-        """处理文件数据上传"""
-        try:
-            task_id = data.get("task_id")
-            if not task_id:
-                await self._send_error(websocket, "missing_task_id", "缺少task_id参数")
-                return
-            
-            # 已创建任务的重发必须在任何文件解码/落盘前幂等返回既有状态。
-            from src.core.task_manager import task_manager
-            task = task_manager.get_task(task_id)
-            if task:
-                connection_ids = self.task_connections.setdefault(task_id, set())
-                connection_ids.add(connection_id)
-                await self._send_task_status(websocket, task_id)
-                return
-
-            # 单文件票据只允许一个 upload_data 认领者；pop 在首个 await 前完成，保证并发重发不重入。
-            upload = self.pending_uploads.get(connection_id, {}).pop(task_id, None)
-            if upload is None:
-                await self._send_error(websocket, "task_not_found", "任务不存在")
-                return
-            if not self.pending_uploads.get(connection_id):
-                self.pending_uploads.pop(connection_id, None)
-
-            # 所有输入校验和落盘必须先完成，失败时 TaskManager.tasks 仍无该 task_id。
-            request = upload.request
-            file_data_base64 = data.get("file_data")
-            if not file_data_base64:
-                await self._send_error(websocket, "missing_file_data", "缺少文件数据")
-                return
-
-            file_data = base64.b64decode(file_data_base64, validate=True)
-            if len(file_data) != request.file_size:
-                await self._send_error(websocket, "size_mismatch",
-                                       f"文件大小不匹配: 期望{request.file_size}, 实际{len(file_data)}")
-                return
-
-            actual_hash = hashlib.md5(file_data).hexdigest()
-            if actual_hash != request.file_hash:
-                await self._send_error(websocket, "hash_mismatch", "文件哈希不匹配")
-                return
-
-            from src.utils.file_utils import save_uploaded_file
-            file_path, _ = await save_uploaded_file(file_data, request.file_name)
-
-            await self._submit_upload(websocket, upload, file_path, connection_id=connection_id)
-        except Exception as e:
-            logger.error(f"处理文件数据失败: {e}")
-            await self._send_error(websocket, "upload_data_error", str(e))
-
-    async def _submit_upload(
-        self, websocket, upload: UploadSession, file_path: str, *,
-        connection_id: str | None = None, chunk: ChunkState | None = None,
-    ):
+    async def _submit_upload(self, websocket, upload: UploadSession, file_path: str, chunk: ChunkState):
         """Admit a published file and settle its ownership before sending any reply."""
         from src.core.task_manager import QueueFullError, task_manager
 
@@ -497,24 +436,18 @@ class WebSocketHandler:
         queue_error = None
         try:
             task = await task_manager.create_task(upload.request, task_id=task_id)
-            if connection_id is not None:
-                self.task_connections.setdefault(task_id, set()).add(connection_id)
             try:
                 queue_info = await task_manager.submit_task(task_id, file_path)
             except QueueFullError as error:
                 queue_error = error
         except Exception:
-            if chunk is not None:
-                await self._cleanup_upload_session(task_id)
+            await self._cleanup_upload_session(task_id)
             raise
 
         if queue_error is not None:
-            if chunk is not None:
-                # Release the claim before replying; a new connection may retry during the send.
-                chunk["state"] = "ready"
-                chunk["last_activity_at"] = time.time()
-            else:
-                await task_manager._maybe_delete_task_file(task, reason="队列已满拒绝上传，")
+            # Release the claim before replying; a new connection may retry during the send.
+            chunk["state"] = "ready"
+            chunk["last_activity_at"] = time.time()
             logger.warning(f"任务入队被拒(queue_full): {task_id}, retry_after={queue_error.retry_after}s")
             await self._send_message(websocket, "queue_full", {
                 "task_id": task_id,
@@ -526,23 +459,21 @@ class WebSocketHandler:
             })
             return
 
-        label = "分片文件" if chunk is not None else "文件"
-        if chunk is not None:
-            chunk["state"] = "submitted"
-            await self._cleanup_upload_session(task_id, delete_finalized=False)
-            if task.completed_at is not None:
-                await task_manager._maybe_delete_task_file(task)
+        chunk["state"] = "submitted"
+        await self._cleanup_upload_session(task_id, delete_finalized=False)
+        if task.completed_at is not None:
+            await task_manager._maybe_delete_task_file(task)
 
         if config.transcription.queue_status_enabled and queue_info and queue_info.get("queued", False):
             await self._send_message(websocket, "task_queued", {
                 "task_id": task_id,
                 "queue_position": queue_info["position"],
                 "estimated_wait_seconds": queue_info["estimated_wait"],
-                "message": f"{label}上传成功，排队位置: {queue_info['position']}",
+                "message": f"分片文件上传成功，排队位置: {queue_info['position']}",
             })
         else:
             await self._send_message(websocket, "upload_complete", {
-                "task_id": task_id, "message": f"{label}上传成功，开始处理",
+                "task_id": task_id, "message": "分片文件上传成功，开始处理",
             })
     
     async def _send_task_status(self, websocket: WebSocketServerProtocol, task_id: str):
@@ -780,7 +711,6 @@ class WebSocketHandler:
         if connection_id in self.connections:
             del self.connections[connection_id]
 
-        self.pending_uploads.pop(connection_id, None)
         # 从任务连接中移除
         for task_id, conn_ids in list(self.task_connections.items()):
             if connection_id in conn_ids:
@@ -798,7 +728,7 @@ class WebSocketHandler:
         total_chunks: int,
         chunk_size: int,
     ):
-        """Allocate chunk storage only after shared admission and a cache miss."""
+        """Allocate chunk storage after admission and a cache miss."""
         try:
             # 先清遗弃 session（机会式 sweep），再做硬数量上限准入控制，
             # 防恶意/坏客户端把 temp 文件堆满磁盘（codex: 保留 session 的磁盘压力面）

@@ -65,20 +65,17 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     Client->>Client: 计算文件哈希
-    Client->>Server: upload_request（文件信息）
-    Server->>Server: 创建任务，生成 task_id
-    Server->>Server: 检查缓存
+    Client->>Server: upload_request（文件信息与分片参数）
+    Server->>Server: 校验准入，检查缓存
     alt 有缓存且不强制刷新
         Server->>Client: task_complete（缓存结果）
     else 无缓存或强制刷新
+        Server->>Server: 创建分片会话，不创建转写任务
         Server->>Client: upload_ready（task_id）
     end
 ```
 
-**关键代码位置**：
-- Client 发送请求: `test_server_transcription.py:152-164`
-- Server 处理请求: `websocket_handler.py:142-213` (_handle_upload_request)
-- Server 创建任务: `task_manager.py:55-76` (create_task)
+准入与缓存入口：`src/api/websocket_handler.py:_handle_upload_request`。字段与拒绝条件见[客户端交互指南](../使用/客户端交互指南.md#分片上传)。
 
 #### 2.1 ASR 引擎选择 (`engine` 字段)
 
@@ -89,8 +86,10 @@ sequenceDiagram
   "type": "upload_request",
   "data": {
     "file_name": "x.wav",
-    "file_hash": "sha256:...",
-    "file_size": 1234567
+    "file_hash": "文件MD5哈希",
+    "file_size": 1234567,
+    "upload_mode": "chunked",
+    "total_chunks": 2
   }
 }
 ```
@@ -101,7 +100,7 @@ sequenceDiagram
 - `funasr`: 生产稳定路径, MPS GPU 加速, 支持说话人识别
 - `qwen3`: Linux CUDA 支持路径（也可在 Mac 按需切换），通过 runtime-aware pool 接入；详见 `CLAUDE.md` ASR 引擎章节
 
-#### 2.2 术语 `terms`（单文件与分片共用）
+#### 2.2 术语 `terms`
 
 `upload_request.data.terms` 为可选字符串数组。它是唯一客户端可传的术语输入；不接受任意 prompt 或 `context` 字段。服务端按 NFKC → trim → 折叠连续空白 → 稳定去重（保首次顺序）规范化；空数组/省略字段等价于无术语。
 
@@ -109,34 +108,28 @@ sequenceDiagram
 
 FunASR 将生效术语作为 hotword 传给模型；Qwen3 将它们作为服务端控制的 context 输入。两者都在响应 metadata 中以 `terms_count` 回显生效数量，并在实际应用时回显 `context_applied: true`。空 terms 零影响，且可正常使用普通缓存；有一个或多个有效 terms 时绕过普通缓存读取并重新转录。
 
-单文件 authority：术语只在 `upload_request` 校验并绑定任务；`upload_data` 不重复携带。分片 authority：术语只在创建 session 时校验并保存；`upload_chunk` 不得携带或覆盖，`finalize_upload` 只接受原 `task_id`，不得改术语。`queue_full` 后重试 finalize 不重传分片。
+术语只在 `upload_request` 校验并保存在会话；`upload_chunk` 与 `finalize_upload` 不得覆盖。
 
 ### 3. 文件上传阶段
 
 ```mermaid
 sequenceDiagram
-    Client->>Server: upload_data（文件内容 base64）
-    Server->>Server: 验证文件大小和哈希
-    Server->>Server: 保存文件到临时目录
-    Server->>Server: 检查队列容量
-    alt 队列已满
-        Server->>Client: queue_full（队列已满）
-    else 队列未满
-        Server->>Server: 任务加入队列
-        alt 需要排队
-            Server->>Client: task_queued（排队信息）
-        else 立即处理
-            Server->>Client: upload_complete
-        end
+    loop 每个分片（小文件可仅一片）
+        Client->>Server: upload_chunk
+        Server->>Client: chunk_received
+    end
+    Server->>Server: 收齐后自动校验并尝试提交
+    alt 缓存命中
+        Server->>Client: task_complete
+    else 队列已满
+        Server->>Client: queue_full（保留上传文件）
+        Client->>Server: 按 retry_after 退避后重发 finalize_upload
+    else 提交成功
+        Server->>Client: task_queued 或 upload_complete
     end
 ```
 
-`queue_full` 是独立消息类型（`type: "queue_full"`），不是 `type: "error"`。`data.error` 仍为 `"queue_full"`，客户端按 `data.retry_after` 退避后重试；分片上传只重发 `finalize_upload`。
-
-**关键代码位置**：
-- Client 上传数据: `test_server_transcription.py:189-198`
-- Server 处理上传: `websocket_handler.py:215-266` (_handle_upload_data)
-- Server 提交任务: `task_manager.py:82-126` (submit_task)
+入口：`src/api/websocket_handler.py:_handle_chunk_upload` / `_finalize_chunked_upload` / `_handle_finalize_upload`；队列提交：`src/core/task_manager.py:TaskManager.submit_task`。消息细节与重试规则见[客户端交互指南](../使用/客户端交互指南.md#分片上传)。
 
 ### 4. 任务处理阶段
 

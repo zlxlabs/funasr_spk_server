@@ -222,12 +222,12 @@ class TestRouting:
             assert bh.call_args.args[-1] == ["a", "b"]
 
 
-class TestUploadProtocolUnchanged:
-    def test_upload_message_types_unchanged(self):
-        """钉死：新增 batch 不改任何上传/单查消息分支（部署安全命脉）"""
+class TestChunkedUploadAndStatusRouting:
+    def test_supported_message_routes_and_no_wait_flag(self):
+        """Batch status does not replace the chunked upload or single-status routes."""
         import src.api.websocket_handler as wh
         src = inspect.getsource(wh.WebSocketHandler._handle_message)
-        for mt in ["ping", "upload_request", "upload_data", "upload_chunk",
+        for mt in ["ping", "upload_request", "upload_chunk",
                    "finalize_upload", "task_status", "cancel_task"]:
             assert f'"{mt}"' in src
         # 无 wait 开关泄漏到上传请求

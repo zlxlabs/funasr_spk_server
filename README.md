@@ -48,7 +48,7 @@ WebSocket Handler ──▶ Task Manager ──▶ ASR Engine (dispatch)
    Auth & 校验         Database(缓存)      File Manager
 ```
 
-- **引擎准入**：实例引擎由 `transcription.default_engine` 锁定；`upload_request.engine` 省略时使用该默认值，显式指定其他引擎会在单文件/分片上传的数据传输前以 `upload_error` 拒绝。请求字段不是引擎路由；完整规则见[客户端交互指南](docs/使用/客户端交互指南.md)「引擎选择与缓存行为」。
+- **引擎准入**：实例引擎由 `transcription.default_engine` 锁定；`upload_request.engine` 省略时使用该默认值，显式指定其他引擎会在传输分片前以 `upload_error` 拒绝。请求字段不是引擎路由；完整规则见[客户端交互指南](docs/使用/客户端交互指南.md)「引擎选择与缓存行为」。
 - **引擎实现**：FunASR（`funasr_transcriber.py`，Paraformer-zh + cam++，支持热池与批化加速补丁）/ Qwen3（`qwen3_pool_transcriber.py`，支持 `gguf` / `mlx` / `vllm` 三种 ASR 后端；各平台共用 ONNX Runtime 说话人区分）。有旧 `sherpa` 配置的实例请参阅[部署迁移说明](docs/部署.md#qwen3-说话人分离迁移)。
 - 架构、配置体系、池 dispatch、后处理 pipeline 等权威细节见 [CLAUDE.md](CLAUDE.md)。
 
@@ -77,7 +77,7 @@ WebSocket Handler ──▶ Task Manager ──▶ ASR Engine (dispatch)
 
 ### 接入客户端
 
-最小流程：`connect → upload_request → upload_data → 等 task_complete`；批量场景用 `task_status_batch` 异步轮询。协议入口、字段表、Python 基础上传示例、输出格式、错误处理见 **[客户端交互指南](docs/使用/客户端交互指南.md)**；使用 `terms` 时还必须按指南先完成 capabilities/connected 预检。
+上传统一使用分片协议：`connect → upload_request (upload_mode="chunked", total_chunks >= 1) → upload_chunk`。小文件可以只发一片；缓存命中直接返回 `task_complete`，队满则退避后重发 `finalize_upload`，不用重传。字段、示例与 `task_status_batch` 批量轮询见 **[客户端交互指南](docs/使用/客户端交互指南.md)**；使用 `terms` 前请按指南完成 capabilities/connected 预检。
 
 `upload_request.data.terms` 是可选的结构化术语列表。服务端会规范化并校验；空列表不改变识别行为。有效术语不会读取普通缓存，以免把带术语结果误当成普通结果；响应 metadata 会回显 `terms_count` 与引擎相关的 `context_applied`。FunASR hotword、Qwen3 context、缓存与错误契约见[客户端指南](docs/使用/客户端交互指南.md)和[服务端协议][server-protocol]。
 

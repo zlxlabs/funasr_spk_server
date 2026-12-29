@@ -6,7 +6,7 @@
 
 | 文档 | 主题 |
 |---|---|
-| [客户端交互指南](使用/客户端交互指南.md) | **消费方协议正本**（Protocol reference）：WebSocket 协议、`capabilities` / `terms` / `capability_id`、单文件/分片上传、**异步轮询契约（批量 `task_status_batch`，根治 300s 超时）**、Python 客户端完整示例 |
+| [客户端交互指南](使用/客户端交互指南.md) | **消费方协议正本**（Protocol reference）：WebSocket 协议、`capabilities` / `terms` / `capability_id`、分片上传、**异步轮询契约（批量 `task_status_batch`，根治 300s 超时）**、Python 客户端完整示例 |
 | [部署指南](部署.md) | Mac `mac_prod`/FunASR 生产 (PM2)、Linux CUDA 支持路径、`doctor --json` 验收 |
 
 ## 🛠 开发（给改源码的人看）

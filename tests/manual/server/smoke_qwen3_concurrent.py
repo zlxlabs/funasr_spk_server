@@ -65,6 +65,9 @@ async def transcribe_one(client_id: int, audio: Path):
                 "file_name": audio.name,
                 "file_size": size,
                 "file_hash": digest,
+                "upload_mode": "chunked",
+                "total_chunks": 1,
+                "chunk_size": size,
                 "force_refresh": True,  # 强制不命中缓存, 走真转录
                 "output_format": "json",
             }
@@ -85,10 +88,9 @@ async def transcribe_one(client_id: int, audio: Path):
         if not task_id:
             return {"client_id": client_id, "ok": False, "error": f"无 task_id in resp: {resp}"}
 
-        # upload_data
         await ws.send(json.dumps({
-            "type": "upload_data",
-            "data": {"task_id": task_id, "file_data": b64}
+            "type": "upload_chunk",
+            "data": {"task_id": task_id, "chunk_index": 0, "chunk_data": b64},
         }))
 
         # 接收进度直到 task_complete
@@ -108,7 +110,7 @@ async def transcribe_one(client_id: int, audio: Path):
                     "result": result,
                     "first_text": first_text,
                 }
-            if msg["type"] == "error":
+            if msg["type"] in ("error", "queue_full"):
                 return {
                     "client_id": client_id, "ok": False,
                     "task_id": task_id,

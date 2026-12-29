@@ -46,7 +46,8 @@ async def test_chunked_session_keeps_validated_terms_without_raw_data_reparse():
 async def test_upload_validation_maps_only_invalid_terms_to_protocol_error():
     handler, websocket = WebSocketHandler(), MagicMock()
     websocket.send = AsyncMock()
-    data = {"file_name": "terms.wav", "file_size": 1, "file_hash": "h", "terms": ["x"] * 101}
+    data = {"file_name": "terms.wav", "file_size": 1, "file_hash": "h", "terms": ["x"] * 101,
+            "upload_mode": "chunked", "total_chunks": 1}
     await handler._handle_upload_request(websocket, "conn-terms", data)
     sent = websocket.send.await_args.args[0]
     assert all(token in sent for token in ('"type":"error"', '"error":"invalid_terms"', '"reason":"too_many_raw_items"'))
@@ -60,7 +61,7 @@ async def test_malformed_terms_error_redacts_input_from_payload_and_log():
     try:
         await handler._handle_upload_request(websocket, "conn-terms", {
             "file_name": "terms.wav", "file_size": 1, "file_hash": "h",
-            "terms": {"secret": secret},
+            "terms": {"secret": secret}, "upload_mode": "chunked", "total_chunks": 1,
         })
     finally:
         logger.remove(sink)

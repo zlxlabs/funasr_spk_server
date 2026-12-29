@@ -65,6 +65,9 @@ async def transcribe_one(client_id: int, audio: Path):
                 "file_name": audio.name,
                 "file_size": size,
                 "file_hash": digest,
+                "upload_mode": "chunked",
+                "total_chunks": 1,
+                "chunk_size": size,
                 "force_refresh": True,
                 "output_format": "json",
             }
@@ -86,8 +89,8 @@ async def transcribe_one(client_id: int, audio: Path):
         print(f"[client {client_id}] uploading {size / 1024 / 1024:.1f}MB (task_id={task_id[:8]}...)")
         upload_start = time.time()
         await ws.send(json.dumps({
-            "type": "upload_data",
-            "data": {"task_id": task_id, "file_data": b64}
+            "type": "upload_chunk",
+            "data": {"task_id": task_id, "chunk_index": 0, "chunk_data": b64},
         }))
         print(f"[client {client_id}] upload sent in {time.time() - upload_start:.1f}s, waiting transcribe...")
 
@@ -113,7 +116,7 @@ async def transcribe_one(client_id: int, audio: Path):
                     "wall_time": time.time() - t0,
                     "result": result,
                 }
-            if msg["type"] == "error":
+            if msg["type"] in ("error", "queue_full"):
                 return {"client_id": client_id, "ok": False, "task_id": task_id, "error": msg["data"]["message"]}
 
 

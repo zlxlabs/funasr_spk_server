@@ -17,14 +17,12 @@ Cases:
 2. test_cache_hit_on_second_request_same_hash:
    client 1 上传 hash=H -> 完成; client 2 (新连接) 上传同 hash -> 应秒回 task_complete (cached)
 3. test_single_client_full_chunked_upload:
-   单 client 走完 upload_request -> upload_data -> task_complete 完整流程, 文本非空
+   单 client 走完 upload_request -> upload_chunk -> task_complete 完整流程, 文本非空
 """
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
-import json
 import os
 import shutil
 import socket
@@ -34,6 +32,8 @@ import time
 from pathlib import Path
 
 import pytest
+
+from tests.integration._ws_e2e_common import client_upload_and_wait as _client_upload_and_wait
 
 try:
     import websockets
@@ -152,64 +152,6 @@ def server_subprocess(tmp_path_factory):
     log_fh.close()
 
 
-async def _client_upload_and_wait(ws_url: str, audio: Path, force_refresh: bool = True) -> dict:
-    """跑一个完整 client 流程: connect → upload_request → upload_data → wait task_complete.
-
-    Returns dict: {ok, task_id, wall_time, cached, result, error?}.
-    """
-    t0 = time.time()
-    data = audio.read_bytes()
-    digest = _file_hash_md5(audio)
-    b64 = base64.b64encode(data).decode("utf-8")
-
-    async with websockets.connect(ws_url, max_size=200 * 1024 * 1024) as ws:
-        connected = json.loads(await ws.recv())
-        assert connected.get("type") == "connected", f"unexpected: {connected}"
-
-        await ws.send(json.dumps({
-            "type": "upload_request",
-            "data": {
-                "file_name": audio.name,
-                "file_size": len(data),
-                "file_hash": digest,
-                "force_refresh": force_refresh,
-                "output_format": "json",
-            }
-        }))
-        resp = json.loads(await ws.recv())
-        if resp["type"] == "error":
-            return {"ok": False, "error": resp["data"]["message"], "wall_time": time.time() - t0}
-        if resp["type"] == "task_complete":
-            return {
-                "ok": True, "cached": True,
-                "task_id": resp["data"].get("task_id", "cached"),
-                "wall_time": time.time() - t0,
-                "result": resp["data"]["result"],
-            }
-        task_id = resp["data"].get("task_id")
-        assert task_id, f"无 task_id: {resp}"
-
-        await ws.send(json.dumps({
-            "type": "upload_data",
-            "data": {"task_id": task_id, "file_data": b64}
-        }))
-
-        while True:
-            msg = json.loads(await ws.recv())
-            if msg["type"] == "task_progress":
-                continue
-            if msg["type"] == "task_complete":
-                return {
-                    "ok": True, "cached": False,
-                    "task_id": task_id,
-                    "wall_time": time.time() - t0,
-                    "result": msg["data"]["result"],
-                }
-            if msg["type"] == "error":
-                return {"ok": False, "task_id": task_id, "error": msg["data"]["message"],
-                        "wall_time": time.time() - t0}
-
-
 @pytest.fixture
 def two_unique_audio(tmp_path):
     """复制 podcast 成两份, append 不同字节让 hash 不同."""
@@ -228,7 +170,7 @@ def two_unique_audio(tmp_path):
 class TestRealServerWebSocketE2E:
     @pytest.mark.asyncio
     async def test_single_client_full_chunked_upload(self, server_subprocess, tmp_path):
-        """单 client 走完 upload_request → upload_data → task_complete 全流程, 文本非空."""
+        """Single client uploads one chunk and receives nonempty transcription text."""
         ws_url, _log = server_subprocess
         audio = tmp_path / "single_client.wav"
         shutil.copy2(PODCAST, audio)
@@ -238,6 +180,7 @@ class TestRealServerWebSocketE2E:
         r = await _client_upload_and_wait(ws_url, audio, force_refresh=True)
         assert r["ok"], f"任务失败: {r.get('error')}"
         assert not r["cached"], "首次请求不该命中 cache"
+        assert r["num_chunks"] == 1
         segs = r["result"].get("segments", [])
         assert len(segs) > 0, "应有 segments 输出"
         full_text = "".join(s.get("text", "") for s in segs)

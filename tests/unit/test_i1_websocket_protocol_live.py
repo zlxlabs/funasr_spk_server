@@ -76,21 +76,22 @@ def _fake_task_manager():
     return tm, tasks, requests
 
 
-async def _single_upload(ws, terms):
-    audio = b"fake-audio"
+async def _one_chunk_upload(ws, audio, *, file_name, **options):
     request = {
-        "file_name": "single.wav", "file_size": len(audio),
+        "file_name": file_name, "file_size": len(audio),
         "file_hash": hashlib.md5(audio).hexdigest(), "force_refresh": True,
+        "upload_mode": "chunked", "total_chunks": 1, "chunk_size": len(audio),
+        **options,
     }
-    if terms is not None:
-        request["terms"] = terms
     await ws.send(json.dumps({"type": "upload_request", "data": request}))
     ready = await _receive_type(ws, "upload_ready")
     task_id = ready["data"]["task_id"]
     await ws.send(json.dumps({
-        "type": "upload_data",
-        "data": {"task_id": task_id, "file_data": base64.b64encode(audio).decode()},
+        "type": "upload_chunk",
+        "data": {"task_id": task_id, "chunk_index": 0,
+                 "chunk_data": base64.b64encode(audio).decode()},
     }))
+    await _receive_type(ws, "chunk_received")
     await _receive_type(ws, "upload_complete")
     return task_id
 
@@ -118,18 +119,13 @@ async def _complete_uploaded_task(ws, tm, task_id):
     (None, []), ([], []), (["Alpha"], ["Alpha"]),
     (["  Ａlpha  ", "Alpha", "Beta"], ["Alpha", "Beta"]),
 ])
-async def test_live_single_upload_terms_and_http_ws_capabilities(monkeypatch, tmp_path, terms, expected):
-    async with _running_server(monkeypatch) as (_handler, port, _config):
+async def test_live_one_chunk_upload_terms_and_http_ws_capabilities(monkeypatch, tmp_path, terms, expected):
+    async with _running_server(monkeypatch) as (_handler, port, config):
         tm = TaskManager()
-
-        async def save_file(data, file_name):
-            path = tmp_path / file_name
-            path.write_bytes(data)
-            return str(path), None
+        monkeypatch.setattr(config.server, "upload_dir", str(tmp_path))
 
         with patch("src.core.task_manager.task_manager", tm), \
-             patch.object(tm, "create_task", wraps=tm.create_task) as create_task, \
-             patch("src.utils.file_utils.save_uploaded_file", new=AsyncMock(side_effect=save_file)):
+             patch.object(tm, "create_task", wraps=tm.create_task) as create_task:
             async with httpx.AsyncClient() as client:
                 response = await client.get(f"http://127.0.0.1:{port}/capabilities?probe=ws")
             assert response.status_code == 200
@@ -137,7 +133,9 @@ async def test_live_single_upload_terms_and_http_ws_capabilities(monkeypatch, tm
             async with websockets.connect(f"ws://127.0.0.1:{port}/") as ws:
                 connected = await _receive_type(ws, "connected")
                 assert connected["data"]["capabilities"] == http_capabilities
-                task_id = await _single_upload(ws, terms)
+                options = {} if terms is None else {"terms": terms}
+                task_id = await _one_chunk_upload(ws, b"fake-audio", file_name="single.wav", **options)
+                assert next(tmp_path.glob("*.wav")).read_bytes() == b"fake-audio"
                 metadata = await _complete_uploaded_task(ws, tm, task_id)
                 if expected:
                     assert metadata["terms_count"] == len(expected)
@@ -151,6 +149,53 @@ async def test_live_single_upload_terms_and_http_ws_capabilities(monkeypatch, tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("message_type", "overrides", "error_code", "hint"), [
+    ("upload_data", {}, "unknown_message_type", "upload_chunk"),
+    ("upload_request", {"total_chunks": 1}, "upload_error", 'upload_mode="chunked"'),
+    ("upload_request", {"upload_mode": "single", "total_chunks": 1},
+     "upload_error", 'upload_mode="chunked"'),
+    ("upload_request", {"upload_mode": "chunked"}, "upload_error", "total_chunks"),
+])
+async def test_live_rejects_retired_upload_protocol(
+    monkeypatch, tmp_path, message_type, overrides, error_code, hint,
+):
+    async with _running_server(monkeypatch) as (handler, port, _config):
+        request = {"file_name": "audio.wav", "file_size": 5,
+                   "file_hash": hashlib.md5(b"audio").hexdigest()}
+        tm = TaskManager()
+        with patch("src.core.task_manager.task_manager", tm), \
+             patch("src.api.websocket_handler.tempfile.tempdir", str(tmp_path)), \
+             patch("src.core.database.db_manager.get_cached_result", new=AsyncMock(return_value=None)) as cache:
+            async with websockets.connect(f"ws://127.0.0.1:{port}/") as ws:
+                await _receive_type(ws, "connected")
+                data = {**request, **overrides} if message_type == "upload_request" else {
+                    "task_id": "legacy-ticket", "file_data": base64.b64encode(b"audio").decode(),
+                }
+                await ws.send(json.dumps({"type": message_type, "data": data}))
+                reply = json.loads(await asyncio.wait_for(ws.recv(), 2))
+                assert reply["type"] == "error"
+                assert reply["data"]["error"] == error_code
+                assert hint in reply["data"]["message"]
+                if message_type == "upload_data":
+                    assert 'upload_mode="chunked"' in reply["data"]["message"]
+                cache.assert_not_awaited()
+                assert handler.upload_sessions == {}
+                assert handler.task_connections == {}
+                assert tm.tasks == {}
+                assert tm.task_queue.empty()
+                assert list(tmp_path.iterdir()) == []
+
+                await ws.send(json.dumps({"type": "upload_request", "data": {
+                    **request, "upload_mode": "chunked", "total_chunks": 1,
+                    "chunk_size": 5, "force_refresh": True,
+                }}))
+                reply = json.loads(await asyncio.wait_for(ws.recv(), 2))
+                assert reply["type"] == "upload_ready"
+                assert reply["data"]["total_chunks"] == 1
+                await handler._cleanup_upload_session(reply["data"]["task_id"])
+
+
+@pytest.mark.asyncio
 async def test_live_invalid_terms_returns_protocol_error(monkeypatch):
     async with _running_server(monkeypatch) as (handler, port, _config):
         tm, _tasks, requests = _fake_task_manager()
@@ -160,7 +205,8 @@ async def test_live_invalid_terms_returns_protocol_error(monkeypatch):
                 await ws.send(json.dumps({
                     "type": "upload_request",
                     "data": {"file_name": "bad.wav", "file_size": 1,
-                             "file_hash": "bad", "terms": ["x"] * 101},
+                             "file_hash": "bad", "terms": ["x"] * 101,
+                             "upload_mode": "chunked", "total_chunks": 1},
                 }))
                 error = await _receive_type(ws, "error")
                 assert error["data"]["error"] == "invalid_terms"
@@ -227,19 +273,14 @@ async def test_live_chunked_request_checks_cache_before_receiving_chunks(
 
 @pytest.mark.asyncio
 async def test_live_chunked_upload_terms_reach_finalize(monkeypatch, tmp_path):
-    async with _running_server(monkeypatch) as (handler, port, _config):
+    async with _running_server(monkeypatch) as (handler, port, config):
         tm = TaskManager()
         audio = b"chunk-audio"
-
-        async def save_file(data, file_name):
-            path = tmp_path / "chunk-final.wav"
-            path.write_bytes(data)
-            return str(path), None
+        monkeypatch.setattr(config.server, "upload_dir", str(tmp_path))
 
         with patch("src.core.task_manager.task_manager", tm), \
              patch.object(tm, "create_task", wraps=tm.create_task) as create_task, \
-             patch.object(tm, "submit_task", wraps=tm.submit_task) as submit_task, \
-             patch("src.utils.file_utils.save_uploaded_file", new=AsyncMock(side_effect=save_file)):
+             patch.object(tm, "submit_task", wraps=tm.submit_task) as submit_task:
             async with websockets.connect(f"ws://127.0.0.1:{port}/") as ws:
                 await _receive_type(ws, "connected")
                 await ws.send(json.dumps({"type": "upload_request", "data": {
@@ -274,31 +315,17 @@ async def test_live_reconnect_reads_original_task_result_after_disconnect(
     """真实 socket 断开不取消任务，重连后 batch 查询取回对应格式的终态。"""
     from src.models.schemas import TaskStatus, TranscriptionSegment
 
-    async with _running_server(monkeypatch) as (handler, port, _config):
+    async with _running_server(monkeypatch) as (handler, port, config):
         tm, tasks, _requests = _fake_task_manager()
         audio = b"reconnect-audio"
+        monkeypatch.setattr(config.server, "upload_dir", str(tmp_path))
 
-        async def save_file(data, file_name):
-            path = tmp_path / file_name
-            path.write_bytes(data)
-            return str(path), None
-
-        with patch("src.core.task_manager.task_manager", tm), \
-             patch("src.utils.file_utils.save_uploaded_file", new=AsyncMock(side_effect=save_file)):
+        with patch("src.core.task_manager.task_manager", tm):
             async with websockets.connect(f"ws://127.0.0.1:{port}/") as first_ws:
                 await _receive_type(first_ws, "connected")
-                await first_ws.send(json.dumps({"type": "upload_request", "data": {
-                    "file_name": "reconnect.wav", "file_size": len(audio),
-                    "file_hash": hashlib.md5(audio).hexdigest(),
-                    "force_refresh": True, "output_format": output_format,
-                }}))
-                ready = await _receive_type(first_ws, "upload_ready")
-                task_id = ready["data"]["task_id"]
-                await first_ws.send(json.dumps({"type": "upload_data", "data": {
-                    "task_id": task_id,
-                    "file_data": base64.b64encode(audio).decode(),
-                }}))
-                await _receive_type(first_ws, "upload_complete")
+                task_id = await _one_chunk_upload(
+                    first_ws, audio, file_name="reconnect.wav", output_format=output_format,
+                )
 
                 # 模拟 worker 已接手任务后客户端掉线，任务对象仍处于 PROCESSING。
                 tasks[task_id].status = TaskStatus.PROCESSING
