@@ -89,7 +89,7 @@ if args[0] == "venv":
     python.parent.mkdir()
     python.write_text("#!/bin/bash\\nexit 0\\n")
     python.chmod(0o755)
-record = {"args": args}
+record = {"args": args, "cwd": os.getcwd()}
 if "--override" in args:
     record["overrides"] = Path(args[args.index("--override") + 1]).read_text().splitlines()
 with open(os.environ["UV_CAPTURE"], "a") as log:
@@ -127,5 +127,7 @@ with open(os.environ["UV_CAPTURE"], "a") as log:
     pins = ["torch==2.8.0+cpu", "torchaudio==2.8.0+cpu"]
     assert cold[1]["args"][-2:] == pins
     assert cold[2]["overrides"] == pins
-    args = cold[2]["args"]
-    assert Path(args[args.index("-r") + 1]).resolve() == repo / "requirements.txt"
+    install = cold[2]
+    args = install["args"]
+    requirements = Path(install["cwd"]) / args[args.index("-r") + 1]
+    assert requirements.resolve() == repo / "requirements.txt"
