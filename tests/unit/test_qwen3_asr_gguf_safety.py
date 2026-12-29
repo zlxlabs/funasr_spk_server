@@ -1,22 +1,18 @@
 """GGUF 后端安全出口契约单测。"""
 from __future__ import annotations
 
-import sys
-import types
-
 import numpy as np
 import pytest
 
-# vendor encoder 在真实部署依赖 onnxruntime；本文件只测包装层，避免加载原生推理库。
-sys.modules.setdefault("onnxruntime", types.ModuleType("onnxruntime"))
-sys.modules.setdefault(
-    "src.core.vendor.qwen_asr_gguf.inference.llama",
-    types.ModuleType("src.core.vendor.qwen_asr_gguf.inference.llama"),
-)
-
 from src.core.qwen3.asr import _run_asr_loaded_audio
-from src.core.vendor.qwen_asr_gguf.inference.asr import QwenASREngine
-from src.core.vendor.qwen_asr_gguf.inference.schema import DecodeResult, TranscribeResult
+
+
+@pytest.fixture
+def gguf_asr_module(mock_vendor_llama_native_module):
+    """Import the wrapper after isolating only the llama native binding for this test."""
+    from src.core.vendor.qwen_asr_gguf.inference import asr
+
+    return asr
 
 
 class _EngineConfig:
@@ -27,16 +23,17 @@ class _EngineConfig:
 class _FakeEngine:
     config = _EngineConfig()
 
-    def __init__(self):
+    def __init__(self, result):
         self.calls = []
+        self.result = result
 
     def asr(self, **kwargs):
         self.calls.append(kwargs)
-        return TranscribeResult(text="正常正文", alignment=None, chunks=[])
+        return self.result
 
 
-def test_gguf_service_wrapper_disables_streaming_and_normalizes_auto():
-    engine = _FakeEngine()
+def test_gguf_service_wrapper_disables_streaming_and_normalizes_auto(gguf_asr_module):
+    engine = _FakeEngine(gguf_asr_module.TranscribeResult(text="正常正文", alignment=None, chunks=[]))
     result = _run_asr_loaded_audio(
         np.zeros(16000, dtype=np.float32), engine, language="auto", context=None
     )
@@ -46,14 +43,14 @@ def test_gguf_service_wrapper_disables_streaming_and_normalizes_auto():
     assert engine.calls[0]["language"] is None
 
 
-def test_gguf_safe_decode_raises_after_four_aborts_without_print(capsys):
-    engine = object.__new__(QwenASREngine)
+def test_gguf_safe_decode_raises_after_four_aborts_without_print(capsys, gguf_asr_module):
+    engine = object.__new__(gguf_asr_module.QwenASREngine)
     calls = 0
 
     def aborted_decode(*args, **kwargs):
         nonlocal calls
         calls += 1
-        return DecodeResult(text="脏正文", is_aborted=True)
+        return gguf_asr_module.DecodeResult(text="脏正文", is_aborted=True)
 
     engine._decode = aborted_decode
     with pytest.raises(RuntimeError, match=r"QWEN3-GGUF-DECODE-ABORTED:.*4"):
@@ -67,9 +64,7 @@ def test_gguf_safe_decode_raises_after_four_aborts_without_print(capsys):
     assert "脏正文" not in captured.err
 
 
-def test_gguf_prefill_nonzero_decode_code_fails_loud(monkeypatch):
-    import src.core.vendor.qwen_asr_gguf.inference.asr as asr_module
-
+def test_gguf_prefill_nonzero_decode_code_fails_loud(monkeypatch, gguf_asr_module):
     class _Batch:
         def __init__(self, *args):
             pass
@@ -86,10 +81,10 @@ def test_gguf_prefill_nonzero_decode_code_fails_loud(monkeypatch):
         def decode(self, _batch):
             return 7
 
-    engine = object.__new__(QwenASREngine)
+    engine = object.__new__(gguf_asr_module.QwenASREngine)
     engine.ctx = _Context()
     engine.model = type("Model", (), {"n_embd": 2})()
-    monkeypatch.setattr(asr_module.llama, "LlamaBatch", _Batch, raising=False)
+    monkeypatch.setattr(gguf_asr_module.llama, "LlamaBatch", _Batch, raising=False)
 
     with pytest.raises(RuntimeError, match="QWEN3-GGUF-DECODE-FAILED"):
         engine._decode(
@@ -97,9 +92,9 @@ def test_gguf_prefill_nonzero_decode_code_fails_loud(monkeypatch):
         )
 
 
-def test_gguf_abort_result_is_not_a_successful_transcribe_result():
-    engine = object.__new__(QwenASREngine)
-    engine._safe_decode = lambda *args, **kwargs: DecodeResult(
+def test_gguf_abort_result_is_not_a_successful_transcribe_result(gguf_asr_module):
+    engine = object.__new__(gguf_asr_module.QwenASREngine)
+    engine._safe_decode = lambda *args, **kwargs: gguf_asr_module.DecodeResult(
         text="====解码有误，强制熔断====", is_aborted=True
     )
     engine.encoder = type("Encoder", (), {"encode": lambda self, chunk: (np.zeros((1, 2)), 0.0)})()
