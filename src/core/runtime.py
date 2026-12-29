@@ -96,15 +96,19 @@ def normalize_diarize_backend(value: str | None) -> str | None:
 
 
 def _env_diarize_backend_override() -> str | None:
-    """Include the resolved diarizer in cache recipes when configuration overrides runtime or backend.
+    """Include the resolved diarizer in cache recipes whenever it can diverge from legacy sherpa.
 
-    Only a fully automatic selection keeps the legacy recipe. A forced runtime with
-    an automatic backend must not share the old key with a different diarizer.
+    Only an automatic sherpa selection keeps the legacy bare recipe. Any ort_*
+    diarizer (whether forced or auto-detected, e.g. CUDA auto-selecting ort_cuda)
+    and any explicit runtime override must carry a distinct recipe tag.
     """
     from src.core.config import config
 
+    resolved = config.resolve_runtime().recommend_diarize_backend()
+    if resolved != "sherpa":
+        return resolved
     if config.runtime in _RUNTIMES:
-        return config.resolve_runtime().recommend_diarize_backend()
+        return resolved
     return normalize_diarize_backend(config.qwen3.diarize_backend)
 
 

@@ -156,6 +156,43 @@ async def test_configured_diarize_backend_switch_rejects_old_sqlite_cache_row(mo
     assert cache_params("qwen3", options) == sherpa_tag
 
 
+@pytest.mark.asyncio
+async def test_auto_detected_cuda_does_not_hit_legacy_bare_sherpa_cache(monkeypatch, tmp_path):
+    from src.core.database import DatabaseManager, cache_params
+    from src.models.schemas import TranscribeOptions, TranscriptionResult, TranscriptionSegment
+
+    monkeypatch.setattr(runtime_module.sys, "platform", "linux")
+    monkeypatch.setattr(runtime_module, "_has_cuda_runtime_available", lambda: True)
+    monkeypatch.setattr(
+        runtime_module, "_available_ort_providers",
+        lambda: ["CPUExecutionProvider", "CUDAExecutionProvider"],
+    )
+    path = _config(tmp_path, {"transcription": {"default_engine": "qwen3"}})
+    db = DatabaseManager(db_path=str(tmp_path / "auto_cuda_cache.db"))
+    await db.init_db()
+    options = TranscribeOptions()
+    result = TranscriptionResult(
+        task_id="t", file_name="audio.wav", file_hash="auto-cuda-file", duration=1.0,
+        processing_time=0.1, speakers=["Speaker1"],
+        segments=[TranscriptionSegment(start_time=0, end_time=1, text="legacy", speaker="Speaker1")],
+    )
+    await db.save_result(result, engine="qwen3")
+    assert await db.get_cached_result(result.file_hash, engine="qwen3", options=options) is not None
+
+    cfg = Config.load_from_file(path)
+    monkeypatch.setattr(config_module, "config", cfg)
+    assert cfg.runtime == ""
+    assert cfg.qwen3.diarize_backend == "auto"
+    assert runtime_module.detect_runtime().recommend_diarize_backend() == "ort_cuda"
+    cuda_tag = cache_params("qwen3", options)
+    assert cuda_tag.startswith("qwen3+run:")
+    assert await db.get_cached_result(result.file_hash, engine=cuda_tag, options=options) is None
+
+    monkeypatch.setattr(runtime_module, "_has_cuda_runtime_available", lambda: False)
+    assert runtime_module.detect_runtime().recommend_diarize_backend() == "sherpa"
+    assert cache_params("qwen3", options) == "qwen3"
+
+
 def test_doctor_backend_matrix_skips_gguf_asr_artifact_for_mlx():
     artifact = {"exists": True, "type": "file", "size": 1}
     report = build_doctor_report(
