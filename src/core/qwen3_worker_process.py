@@ -2,7 +2,7 @@
 Qwen3-Diarize 工作进程入口
 
 PR3: Qwen3 引擎走 multi-process worker pool, 跟 FunASR 同一套架构.
-- 每个 worker subprocess 独立加载 Qwen3DiarizeTranscriber (libllama + Metal + sherpa 全部 per-worker)
+- 每个 worker subprocess 独立加载 Qwen3DiarizeTranscriber (libllama + Metal + ORT diarize 全部 per-worker)
 - 主进程不再 import Qwen3DiarizeTranscriber, libllama context 自然 per-worker 隔离
 - worker 内单线程跑任务, 不需要 asyncio.Lock
 
@@ -161,7 +161,7 @@ def worker_loop(worker_id: int, task_dir: str) -> None:
     print(f"[Qwen3-Worker-{worker_id}] ========== 启动 (PID: {os.getpid()}) ==========")
     print(f"[Qwen3-Worker-{worker_id}] 任务目录: {task_dir}")
 
-    # 加载 Qwen3 转录器 (首次会触发 libllama + Metal + sherpa 模型加载)
+    # 加载 Qwen3 转录器 (首次会触发 libllama + Metal + ORT diarize 模型加载)
     print(f"[Qwen3-Worker-{worker_id}] 加载 Qwen3 转录器...")
     transcriber = load_qwen3_transcriber()
     # 提前触发引擎构建(避免第一个任务的 latency 异常)

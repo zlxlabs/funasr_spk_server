@@ -28,14 +28,14 @@ verify-remote-main: unit-main.yml
 
 两个引擎并行接入生产，dispatch 走轻量函数路由（**不是 ABC 抽象**）：
 - **Dispatch**: `src/core/transcriber_dispatch.py` 的 `resolve_transcriber()` 按 engine 名分支
-- **引擎选择与准入**: `upload_request.engine` 省略时使用 `config.transcription.default_engine`（env `FUNASR_DEFAULT_ENGINE`）；显式提供时必须与实例引擎一致，否则单文件和分片请求均在 `upload_request` 阶段以 `type=error`、`data.error=upload_error` 拒绝，不接受后续文件数据/分片。该字段不是请求级路由；检查位于 `src/api/websocket_handler.py` 的上传准入及 `src/core/task_manager.py:create_task`。
-- **缓存隔离**: 缓存 key 按 `(file_hash, engine)` 精确查询（跨引擎回退已于 #79 移除；`+nospk` 精确未命中时仅回退到同引擎同 wa-tag 的 diarized 行做出口投影且不回写）；engine 维折 word_align / diarize 状态（`qwen3+wa:<lang>+nospk` 形态，见「diarize 开关」节），折维参数统一走 `database.cache_params_for(task)`（word_align 维读 `options.word_align` 非 config，且 `output_format=srt` 强制降 +wa；写入用 `cache_save_engine_for` 对齐失败时降 +wa 防毒化，见 pipeline 5.5 词级时间戳节）
+- **引擎选择与准入**: `upload_request.engine` 省略时使用 `config.transcription.default_engine`（env `FUNASR_DEFAULT_ENGINE`）；显式提供时必须与实例引擎一致，否则在 `upload_request` 阶段以 `type=error`、`data.error=upload_error` 拒绝，不接受后续分片。WebSocket 上传仅接受 `upload_mode="chunked"` 与正整数 `total_chunks`（单文件用 `total_chunks=1`），旧 `upload_data` 已退役并返回 `unknown_message_type`；传前缓存命中允许零分片传输。该字段不是请求级路由；检查位于 `src/api/websocket_handler.py` 的上传准入及 `src/core/task_manager.py:create_task`。
+- **缓存隔离**: 缓存 key 按 `(file_hash, engine)` 精确查询（跨引擎回退已于 #79 移除；`+nospk` 精确未命中时仅回退到同配方即同 `run` 与 `wa` 的 diarized 行做出口投影且不回写）；`engine` 维按固定顺序 `run → wa → nospk` 折运行配方 / word_align / diarize 状态（`qwen3+run:<recipe>+wa:<lang>+nospk` 形态，见 `src/core/database.py`），折维参数统一走 `database.cache_params_for(task)`（word_align 维读 `options.word_align` 非 config，且 `output_format=srt` 强制降 +wa；写入用 `cache_save_engine_for` 对齐失败时降 +wa 防毒化，见 pipeline 5.5 词级时间戳节）。
 
 现状全貌、Runtime、池 dispatch、后处理 pipeline、diarize 开关：`docs/开发/ASR引擎架构.md`。定案 `docs/开发/2026-06-10-diarize开关API-设计定案.md`；ORT-CUDA `docs/开发/gpu加速/2026-05-22-ORT-CUDA-diarize-backend.md`；池 `docs/开发/gpu加速/2026-05-23-CUDA并发突破.md`；word_align `docs/开发/gpu加速/2026-06-16-Qwen3-word-align显存PoC与落地计划.md`、`docs/开发/gpu加速/2026-06-16-word-align显存安全-评审定案与落地计划.md`。
 
 ### ⚠️ Qwen3 worker audio 转换的边界
 
-`tests/unit/test_qwen3_worker_skip_ffmpeg_for_sherpa.py::TestSherpaSupportedFormatsSkipFfmpeg.test_sherpa_supported_extension_skips_convert_to_wav` 锁定 sherpa-supported 格式跳过 ffmpeg；勿为统一而全量转码，原因见该测试 docstring 与 `docs/开发/archive/spk-over-detect-归因调研结果.md`。
+`tests/unit/test_qwen3_worker_skip_ffmpeg_for_sherpa.py::TestSherpaSupportedFormatsSkipFfmpeg.test_sherpa_supported_extension_skips_convert_to_wav` 锁定 `audio_io` / `librosa` 可直读格式（WAV/FLAC/OGG/MP3/Opus，常量名保留 `SHERPA_SUPPORTED_EXTENSIONS`）跳过 ffmpeg；勿为统一而全量转码，原因见该测试 docstring 与 `docs/开发/archive/spk-over-detect-归因调研结果.md`。
 
 ## 关键架构决策
 
@@ -50,9 +50,9 @@ PR1 设计阶段曾计划 ABC 抽象 + factory + contract test 体系（PR2 触�
 4. 跑 parity 确认 FunASR + Qwen3 既有路径无回归
 
 ## 加新 diarize backend 的步骤
-1. 在 `src/core/qwen3/diarize_*.py` 加新文件，暴露 `run_diarization_<backend>(audio_path, ..., num_speakers, cluster_threshold, ...) -> list[dict]`，输出 schema 跟 sherpa `run_diarization` 一致（`[{"start", "end", "speaker"}, ...]`）
-2. 在 `src/core/qwen3/diarize.py:run_diarization_dispatched` 加 `if backend == "<name>": from ... import run_diarization_<backend>; return run_diarization_<backend>(...)` 分支
-3. 在 `src/core/runtime.py` 的 `RuntimeEnvironment.recommend_diarize_backend()` 实现里返回新 backend 名（如果新 backend 是某 runtime 默认）
+1. 在 `src/core/qwen3/diarize_*.py` 加新文件，暴露 `run_diarization_<backend>(audio_path, ..., num_speakers, cluster_threshold, ...) -> list[dict]`，输出 schema 与 `src/core/qwen3/diarize.py:run_diarization` 一致（`[{"start", "end", "speaker"}, ...]`；现役实现为 `diarize_ort.py` 的 `ort_cpu` / `ort_cuda`）
+2. 在 `src/core/qwen3/diarize.py:run_diarization()` 加 backend 分支（`run_diarization_dispatched()` 为兼容转发入口）
+3. 在 `src/core/runtime.py` 的 `_DIARIZE_BACKENDS` 白名单登记新 backend 名，并在对应 `RuntimeEnvironment.recommend_diarize_backend()` 实现里返回（如果新 backend 是某 runtime 默认）
 4. 单测 mock ORT session 验证 backend 行为（参考 `tests/unit/test_diarize_ort_backend.py`），integration 加 parity 测试（`tests/integration/test_diarize_ort_parity.py`）
 
 # Config 体系（2026-05-22 治理后）
@@ -94,5 +94,5 @@ ws 握手必须穿透 HTTP 端点处理；根路径升级由 `tests/unit/test_ht
 
 # 部署约定
 
-生产目标是 Mac Studio（FunASR）；Linux + NVIDIA CUDA 是受支持路径（Qwen3，`cuda_prod`/`cuda_dev`），见 `docs/部署.md`。**不要调用全局 `docker-deploy` skill**。
+生产目标是 Mac Studio（`mac_prod`：`qwen3` + `mlx` + `ort_cpu`，`pool_size=1`；FunASR 保留为回滚与 CPU 路径）；Linux + NVIDIA CUDA 是受支持路径（Qwen3，`cuda_prod`/`cuda_dev`），见 `docs/部署.md`。**不要调用全局 `docker-deploy` skill**。
 prod/dev 隔离与启停见 `docs/部署.md`。

@@ -2,11 +2,15 @@
 import shutil
 import subprocess
 import threading
+import warnings
+import wave
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 from loguru import logger
 
+from src.core.file_based_process_pool import FileBasedProcessPool
 from src.utils import file_utils
 
 
@@ -141,3 +145,49 @@ async def test_transcriber_probe_failure_is_not_reported_as_short_audio(monkeypa
     assert "时长探测失败" in str(exc_info.value)
     assert "音频时长过短" not in str(exc_info.value)
     tx.model.generate.assert_not_called()
+
+
+def _write_short_wav(path: Path, frames: int = 160, sample_rate: int = 16000) -> Path:
+    """Create a minimal valid mono 16-bit PCM WAV file."""
+    with wave.open(str(path), "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(b"\x00\x00" * frames)
+    return path
+
+
+def test_pool_calculate_timeout_uses_path_without_future_warning(tmp_path):
+    """Valid short WAV must probe cleanly via path= and return the 600s floor."""
+    wav_path = _write_short_wav(tmp_path / "short.wav")
+    pool = FileBasedProcessPool(pool_size=1, task_dir=str(tmp_path / "tasks"))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        timeout = pool._calculate_timeout(str(wav_path))
+
+    assert timeout == 600
+
+
+def test_pool_calculate_timeout_failure_falls_back_to_default(tmp_path, monkeypatch):
+    """Duration probe errors must log a warning and fall back to the 1200s default."""
+    import librosa
+
+    records = []
+    sink_id = logger.add(records.append, level="WARNING")
+    pool = FileBasedProcessPool(pool_size=1, task_dir=str(tmp_path / "tasks"))
+    monkeypatch.setattr(
+        librosa,
+        "get_duration",
+        MagicMock(side_effect=RuntimeError("probe boom")),
+    )
+
+    try:
+        timeout = pool._calculate_timeout(str(tmp_path / "missing.wav"))
+    finally:
+        logger.remove(sink_id)
+
+    assert timeout == 1200
+    log_text = "".join(map(str, records))
+    assert "无法获取音频时长，使用默认超时" in log_text
+    assert "probe boom" in log_text

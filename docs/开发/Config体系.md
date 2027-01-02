@@ -1,6 +1,6 @@
 # Config 体系与切引擎 / 部署操作（CLAUDE.md 规则摘录）
 
-> 下文自仓根 `CLAUDE.md`（基线 `f0c9e13`）按原标题、原正文搬出，本卡不改写。部署操作的现行手册以 `docs/部署.md` 为准；本文件保留规则文件原文字以便抽样对账。
+> 下文自仓根 `CLAUDE.md`（基线 `f0c9e13`）按原标题、原正文搬出；现役 `mac_prod` 与 Mac 部署描述已对齐 PR #151/#156（以 `src/core/config_profiles.py` 与 `docs/部署.md` 为单源）。
 >
 > 核销表：`docs/开发/2026-08-28-CLAUDE规则瘦身核销表.md`
 
@@ -20,14 +20,14 @@ defaults < config.json < FUNASR_PROFILE < FUNASR_* env
 
 一行 env 切平台 / 切环境, 不再手工拼 5+ `FUNASR_*` env:
 
-| profile | port | engine | qwen3_pool | encoder | log |
+| profile | port | engine | qwen3_pool | asr_backend / encoder | log |
 |---|---|---|---|---|---|
-| `mac_prod` | 8767 | **funasr** | 1 | coreml_ane_full | INFO |
-| `mac_dev` | 8867 | **funasr** | 1 | coreml_ane_full | DEBUG |
-| `cuda_prod` | (默认 8767) | qwen3 | 1 | cuda | INFO |
-| `cuda_dev` | 8867 | qwen3 | 1 | cuda | DEBUG |
+| `mac_prod` | 8767 | **qwen3** | 1 | `asr_backend=mlx`（diarize 默认 `ort_cpu`） | INFO |
+| `mac_dev` | 8867 | **funasr** | 1 | `coreml_ane_full` | DEBUG |
+| `cuda_prod` | (默认 8767) | qwen3 | 1 | `cuda` | INFO |
+| `cuda_dev` | 8867 | qwen3 | 1 | `cuda` | DEBUG |
 
-**引擎按硬件分**（2026-06-16 拍板）：**Mac → funasr**（速度快，大内存如 64G 并发拉得开，用 `FUNASR_MAX_CONCURRENT_TASKS` 调，实测可 3 进程）；**CUDA → qwen3**（准确度更高，GPU 算力补速度；3060 12G 显存只够 1 进程）。Mac 想用 qwen3（追准确度）走 `FUNASR_DEFAULT_ENGINE=qwen3` 临时切——mac profile 已保留 qwen3 的 encoder/pool 配置即用。
+**引擎按硬件分**（2026-12-29 PR #151 更新）：**Mac 生产（`mac_prod`）→ `qwen3` + `mlx` + `ort_cpu`**（`pool_size=1`；FunASR 保留为回滚与 CPU 路径，`mac_dev` 默认仍为 `funasr`）；**CUDA → `qwen3`**（`cuda_prod`/`cuda_dev`，3060 12G 显存默认 `pool_size=1`）。Mac 切回 FunASR 回滚路径见 `docs/部署.md`。
 
 pool 全 profile 默认 1（2026-06-10 拍板）：3060 12GB 实测 pool=2 + word_align 双 MMS CUDA session 撞显存 OOM（fallback 不挂但词级时间戳静默丢失）。并发需求用 `FUNASR_QWEN3_POOL_SIZE` env 按机器显存/内存显式开。
 
@@ -56,19 +56,19 @@ per-request `engine ≠ default_engine` 已被 `transcriber_dispatch.py:57` 拒,
 
 不同部署目标 × 不同引擎的常见组合, 推荐姿势:
 
-### A. Mac + FunASR (主路径, 速度快 / 并发好)
+### A. Mac 生产：`mac_prod`（Qwen3 MLX + ORT CPU）
 
-mac_prod/mac_dev profile 默认就是 funasr, 直接起:
+`mac_prod` 默认 `qwen3`（`asr_backend=mlx`，diarize 默认 `ort_cpu`，`pool_size=1`）；PM2 守护与热更新门禁见 `docs/部署.md`：
 
 ```bash
 # prod (PM2 守护)
 FUNASR_PROFILE=mac_prod pm2 start ecosystem.config.cjs
 
-# dev (前台直跑, 看日志)
+# dev (默认 funasr，前台直跑，看日志)
 FUNASR_PROFILE=mac_dev venv/bin/python run_server.py
 ```
 
-大内存(如 64G)拉并发: 加 `FUNASR_MAX_CONCURRENT_TASKS=3`(实测可 3 进程).
+FunASR 保留为回滚与 CPU 路径；回滚时在 `.env` 设 `FUNASR_DEFAULT_ENGINE=funasr` 并准备含 FunASR 的 venv（详见 `docs/部署.md`）。大内存(如 64G)跑 FunASR 并发可调 `FUNASR_MAX_CONCURRENT_TASKS`。
 
 ### B. Linux CUDA + Qwen3 (远端 dev box / 未来 prod)
 
@@ -82,9 +82,9 @@ venv/bin/python run_server.py
 
 注: 3060 12G 显存只够 `qwen3_pool_size=1`.
 
-### C. Mac + Qwen3 (追准确度, 按需切)
+### C. Mac dev 调试 Qwen3
 
-Mac 默认 funasr, 想用 qwen3 高准确度走 env 覆盖(mac profile 已留 qwen3 encoder/pool 配置即用, 需先 `scripts/download_qwen3_models.sh` 拉模型):
+`mac_prod` 已默认 `qwen3` + `mlx` + `ort_cpu`；`mac_dev` 默认 `funasr`，本地调试 Qwen3 时用 env 覆盖：
 
 ```bash
 # 干净法 (走 config.json 默认 port/log)
@@ -94,7 +94,7 @@ FUNASR_DEFAULT_ENGINE=qwen3 venv/bin/python run_server.py
 FUNASR_PROFILE=mac_dev FUNASR_DEFAULT_ENGINE=qwen3 venv/bin/python run_server.py
 ```
 
-注: FunASR 生产路径为 Mac Studio / CPU（Apple Silicon 可按需使用 MPS）；FunASR 显式配置 `FUNASR_DEVICE=cuda` 或其他未支持设备会立即报错。Linux CUDA 部署请使用 Qwen3。
+注: FunASR 保留为回滚与 CPU 路径（Apple Silicon 可按需使用 MPS）；FunASR 显式配置 `FUNASR_DEVICE=cuda` 或其他未支持设备会立即报错。Linux CUDA 部署请使用 Qwen3。
 
 ### "改哪里" 决策树
 
@@ -113,7 +113,7 @@ FUNASR_PROFILE=mac_dev FUNASR_DEFAULT_ENGINE=qwen3 venv/bin/python run_server.py
    ```
    FUNASR_PROFILE=mac_dev   # 或 cuda_dev
    ```
-2. **临时换引擎调试** (Mac 默认 funasr, 临时切 qwen3 追准确度) — 命令行 cover:
+2. **临时换引擎调试** (`mac_dev` 默认 funasr，本地临时切 qwen3) — 命令行 cover:
    ```bash
    FUNASR_PROFILE=mac_dev FUNASR_DEFAULT_ENGINE=qwen3 venv/bin/python run_server.py
    ```
@@ -142,7 +142,7 @@ FUNASR_PROFILE=cuda_dev applied. 覆盖字段 (5):
 
 # 部署约定（macOS only）
 
-本项目生产 FunASR 路径定位为 Mac Studio / CPU；Qwen3 另支持 Linux NVIDIA CUDA。**不要调用全局 `docker-deploy` skill**。
+本项目 Mac Studio 生产目标为 `mac_prod`（`qwen3` + `mlx` + `ort_cpu`，`pool_size=1`），FunASR 保留为回滚与 CPU 路径；Qwen3 另支持 Linux NVIDIA CUDA。**不要调用全局 `docker-deploy` skill**。
 
 prod/dev 物理隔离：
 

@@ -228,26 +228,3 @@ def apply_mps_patch():
     _mps_patch_applied = True
 
     logger.debug("MPS 补丁已成功应用到 FunASR")
-
-
-def configure_mps_for_multiprocessing(num_workers: int = 1):
-    """
-    为多进程环境配置 MPS
-
-    Args:
-        num_workers: worker 进程数量
-
-    注意：
-    - MPS 在多进程环境下，每个进程有独立的 GPU 上下文
-    - 需要合理控制每个进程的内存使用，避免 OOM
-    """
-    if not torch.backends.mps.is_available():
-        return
-
-    # 设置 MPS 相关环境变量（如果需要）
-    # 注意：这些环境变量需要在进程启动前设置
-    if "PYTORCH_MPS_PREFER_METAL" not in os.environ:
-        os.environ["PYTORCH_MPS_PREFER_METAL"] = "1"
-        logger.debug("设置 PYTORCH_MPS_PREFER_METAL=1")
-
-    logger.info(f"MPS 多进程配置完成，worker 数量: {num_workers}")

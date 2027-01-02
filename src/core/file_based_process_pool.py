@@ -730,7 +730,7 @@ class FileBasedProcessPool:
         """根据音频时长动态计算超时时间"""
         try:
             import librosa
-            duration = librosa.get_duration(filename=audio_path)
+            duration = librosa.get_duration(path=audio_path)
             base_timeout = 300  # 5 分钟
             duration_factor = 0.3  # 每秒音频需要 0.3 秒处理
             calculated_timeout = int(base_timeout + duration * duration_factor)
@@ -860,19 +860,3 @@ class FileBasedProcessPool:
                     loop.run_until_complete(self.cleanup())
         except Exception:
             pass
-
-
-# 全局进程池实例
-file_based_pool = None
-
-
-def get_file_based_pool(
-    config_path: str = "config.json", pool_size: Optional[int] = None
-) -> FileBasedProcessPool:
-    """
-    获取全局进程池实例
-    """
-    global file_based_pool
-    if file_based_pool is None:
-        file_based_pool = FileBasedProcessPool(config_path, pool_size)
-    return file_based_pool

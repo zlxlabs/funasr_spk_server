@@ -12,21 +12,29 @@ from dotenv import dotenv_values
 ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.fixture(scope="module")
+def repo_source_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """模块级只读源码模板，排除无用的 __pycache__ 与 vendor 目录。"""
+    template = tmp_path_factory.mktemp("config-defaults-template")
+    shutil.copytree(
+        ROOT / "src",
+        template / "src",
+        ignore=shutil.ignore_patterns("__pycache__", "vendor"),
+    )
+    for relative in ("run_server.py", "scripts/doctor.py", "config.json"):
+        dst = template / relative
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / relative, dst)
+    return template
+
+
 @pytest.fixture
-def repo_and_cwd(tmp_path):
+def repo_and_cwd(tmp_path, repo_source_template):
     """复制真实消费者和仓库配置，避免读取开发机的 .env 或写入仓库。"""
     repo = tmp_path / "repo"
     cwd = tmp_path / "outside"
     cwd.mkdir()
-    shutil.copytree(
-        ROOT / "src",
-        repo / "src",
-        ignore=shutil.ignore_patterns("__pycache__"),
-    )
-    for relative in ("run_server.py", "scripts/doctor.py", "config.json"):
-        dst = repo / relative
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / relative, dst)
+    shutil.copytree(repo_source_template, repo)
     return repo, cwd
 
 

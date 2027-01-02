@@ -7,6 +7,7 @@ import os
 import pickle
 import subprocess
 import time
+import wave
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call
 
@@ -27,6 +28,24 @@ def fast_pool_polling(request, monkeypatch):
 FAKE_WORKER = Path(__file__).parents[1] / "fixtures/workers/fake_file_pool_worker.py"
 
 
+def _write_short_wav(path: Path, frames: int = 160, sample_rate: int = 16000) -> Path:
+    """Write a minimal valid mono 16-bit PCM WAV file for librosa probing."""
+    with wave.open(str(path), "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(b"\x00\x00" * frames)
+    return path
+
+
+async def _wait_for_path(path: Path, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"timed out waiting for {path}")
+        await asyncio.sleep(0.01)
+
+
 def _pool(tmp_path: Path, monkeypatch, mode: str = "success", **env) -> FileBasedProcessPool:
     monkeypatch.chdir(tmp_path)
     for key, value in {"FAKE_POOL_MODE": mode, **env}.items():
@@ -43,7 +62,7 @@ async def test_real_subprocess_receives_argv_and_complete_task_bytes(tmp_path, m
     capture = tmp_path / "capture.json"
     pool = _pool(tmp_path, monkeypatch, FAKE_POOL_CAPTURE=str(capture))
     audio = tmp_path / "input.wav"
-    audio.write_bytes(b"audio-bytes")
+    _write_short_wav(audio)
     await pool.initialize()
     run_task_dir = str(pool.task_dir)
     try:
@@ -67,28 +86,58 @@ async def test_real_subprocess_receives_argv_and_complete_task_bytes(tmp_path, m
 @pytest.mark.asyncio
 async def test_out_of_order_completion_assigns_new_task_to_free_slot(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("FAKE_POOL_DELAYS", json.dumps({"a.wav": 1.0, "b.wav": 0.05, "c.wav": 1.0, "d.wav": 0.01}))
+    gate_a = tmp_path / "gate_a"
+    gate_c = tmp_path / "gate_c"
+    monkeypatch.setenv(
+        "FAKE_POOL_GATES",
+        json.dumps({"a.wav": str(gate_a), "c.wav": str(gate_c)}),
+    )
     pool = FileBasedProcessPool(
         pool_size=3, worker_entry_script=str(FAKE_WORKER), task_dir=str(tmp_path / "tasks")
     )
-    pool._calculate_timeout = MagicMock(return_value=5)  # 假音频不触发同步解码，避免扰动调度顺序。
     await pool.initialize()
     audio_files = []
+    tasks = []
     try:
         for name in ("a.wav", "b.wav", "c.wav", "d.wav"):
-            audio = tmp_path / name
-            audio.write_bytes(name.encode())
-            audio_files.append(audio)
+            audio_files.append(_write_short_wav(tmp_path / name))
         tasks = [asyncio.create_task(pool.generate_with_pool(str(path))) for path in audio_files[:3]]
-        await asyncio.sleep(0.12)
-        task_d = asyncio.create_task(pool.generate_with_pool(str(audio_files[3])))
-        results = await asyncio.gather(*tasks, task_d)
+        await asyncio.gather(
+            _wait_for_path(Path(f"{gate_a}.started")),
+            _wait_for_path(Path(f"{gate_c}.started")),
+        )
+        result_b = await asyncio.wait_for(tasks[1], timeout=5.0)
+        # Task D must run on B's freed slot while A and C remain blocked on their gates.
+        result_d = await asyncio.wait_for(pool.generate_with_pool(str(audio_files[3])), timeout=5.0)
+        gate_a.touch()
+        gate_c.touch()
+        result_a, result_c = await asyncio.wait_for(
+            asyncio.gather(tasks[0], tasks[2]), timeout=5.0
+        )
     finally:
-        await pool.cleanup()
+        try:
+            gate_a.touch()
+            gate_c.touch()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*tasks, return_exceptions=True),
+                        timeout=5.0,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            await pool.cleanup()
 
-    by_source = {item["source_basename"]: item for item in results}
+    by_source = {
+        item["source_basename"]: item
+        for item in (result_a, result_b, result_c, result_d)
+    }
     assert {by_source[name]["worker_id"] for name in ("a.wav", "b.wav", "c.wav")} == {0, 1, 2}
-    assert by_source["d.wav"]["worker_id"] == 1
+    assert by_source["d.wav"]["worker_id"] == by_source["b.wav"]["worker_id"]
 
 
 @pytest.mark.asyncio
@@ -103,9 +152,7 @@ async def test_success_replenishes_workers_for_next_batch(tmp_path, monkeypatch)
     initial_pids = [process.pid for process in pool.worker_processes]
     try:
         for name in ("first-a.wav", "first-b.wav", "first-c.wav"):
-            audio = tmp_path / name
-            audio.write_bytes(name.encode())
-            audio_files.append(audio)
+            audio_files.append(_write_short_wav(tmp_path / name))
 
         results = await asyncio.gather(
             *(pool.generate_with_pool(str(audio)) for audio in audio_files)
@@ -128,7 +175,7 @@ async def test_success_delivery_does_not_wait_for_replenish_ready(tmp_path, monk
     """正常结果先交付，后台补齐的 ready 等待不能卡住调用。"""
     pool = _pool(tmp_path, monkeypatch)
     audio = tmp_path / "fast.wav"
-    audio.write_bytes(b"fast")
+    _write_short_wav(audio)
     await pool.initialize()
     replenish_started = asyncio.Event()
     release_replenish = asyncio.Event()
@@ -237,7 +284,7 @@ async def test_failed_task_slot_recovers_for_next_request(tmp_path, monkeypatch,
     """timeout/cancel/crash 后下一请求可重新占用同一 slot。"""
     pool = _pool(tmp_path, monkeypatch, mode="hang" if failure != "crash" else "crash")
     first_audio = tmp_path / f"{failure}-first.wav"
-    first_audio.write_bytes(b"first")
+    _write_short_wav(first_audio)
     await pool.initialize()
     run_task_dir = pool.task_dir
 
@@ -263,7 +310,7 @@ async def test_failed_task_slot_recovers_for_next_request(tmp_path, monkeypatch,
         monkeypatch.setenv("FAKE_POOL_MODE", "success")
         pool._calculate_timeout = MagicMock(return_value=5)
         next_audio = tmp_path / f"{failure}-next.wav"
-        next_audio.write_bytes(b"next")
+        _write_short_wav(next_audio)
         result = await pool.generate_with_pool(str(next_audio))
         assert result["source_basename"] == next_audio.name
     finally:
@@ -280,7 +327,7 @@ async def test_timeout_reaps_process_before_cleaning_owned_files(tmp_path, monke
     keep.parent.mkdir(parents=True, exist_ok=True)
     keep.write_bytes(b"keep")
     audio = tmp_path / "long.wav"
-    audio.write_bytes(b"long")
+    _write_short_wav(audio)
     await pool.initialize()
     run_task_dir = pool.task_dir
     process = pool.worker_processes[0]
@@ -301,7 +348,7 @@ async def test_live_worker_reap_failure_releases_slot(tmp_path, monkeypatch, fai
     pool = _pool(tmp_path, monkeypatch, mode="hang", FAKE_POOL_CAPTURE=str(capture))
     pool._calculate_timeout = MagicMock(return_value=0.15)
     audio = tmp_path / "stuck.wav"
-    audio.write_bytes(b"stuck")
+    _write_short_wav(audio)
     await pool.initialize()
     process = pool.worker_processes[0]
     old_task_dir = pool.task_dir
@@ -335,7 +382,7 @@ async def test_live_worker_reap_failure_releases_slot(tmp_path, monkeypatch, fai
         monkeypatch.setenv("FAKE_POOL_MODE", "success")
         pool._calculate_timeout = MagicMock(return_value=3)
         next_audio = tmp_path / "next.wav"
-        next_audio.write_bytes(b"next")
+        _write_short_wav(next_audio)
         result = await asyncio.wait_for(pool.generate_with_pool(str(next_audio)), timeout=5)
         assert result["source_basename"] == next_audio.name
         assert result["worker_id"] == 0
@@ -356,7 +403,7 @@ async def test_live_worker_reap_failure_releases_slot(tmp_path, monkeypatch, fai
 async def test_cancel_reaps_process_and_cleans_owned_files(tmp_path, monkeypatch):
     pool = _pool(tmp_path, monkeypatch, mode="hang")
     audio = tmp_path / "cancel.wav"
-    audio.write_bytes(b"cancel")
+    _write_short_wav(audio)
     await pool.initialize()
     run_task_dir = pool.task_dir
     process = pool.worker_processes[0]
@@ -378,7 +425,7 @@ async def test_worker_crash_is_reported_without_pool_retry_or_deadline_reset(tmp
     pool = _pool(tmp_path, monkeypatch, mode="crash")
     pool._calculate_timeout = MagicMock(return_value=2)
     audio = tmp_path / "crash.wav"
-    audio.write_bytes(b"crash")
+    _write_short_wav(audio)
     await pool.initialize()
     run_task_dir = pool.task_dir
     process = pool.worker_processes[0]
@@ -395,7 +442,7 @@ async def test_worker_crash_is_reported_without_pool_retry_or_deadline_reset(tmp
 async def test_result_owner_mismatch_is_rejected(tmp_path, monkeypatch, mode):
     pool = _pool(tmp_path, monkeypatch, mode=mode)
     audio = tmp_path / "bad.wav"
-    audio.write_bytes(b"bad")
+    _write_short_wav(audio)
     await pool.initialize()
     run_task_dir = pool.task_dir
     with pytest.raises(RuntimeError, match="result ownership mismatch"):
@@ -535,7 +582,7 @@ async def test_exit_after_publish_rechecks_result_before_reporting_crash(tmp_pat
     pool._calculate_timeout = MagicMock(return_value=2)
     pool._schedule_worker_replenish = MagicMock()
     audio = tmp_path / "race.wav"
-    audio.write_bytes(b"race")
+    _write_short_wav(audio)
 
     assert await pool.generate_with_pool(str(audio)) == "published"
     await pool.cleanup()
@@ -547,7 +594,7 @@ async def test_generate_does_not_revive_pool_after_explicit_cleanup(tmp_path, mo
     pool = _pool(tmp_path, monkeypatch)
     await pool.cleanup()
     audio = tmp_path / "after-cleanup.wav"
-    audio.write_bytes(b"audio")
+    _write_short_wav(audio)
 
     with pytest.raises(RuntimeError, match="请先显式 initialize"):
         await pool.generate_with_pool(str(audio))
@@ -562,7 +609,7 @@ async def test_cleanup_waits_for_generate_release_before_deleting_run_dir(tmp_pa
     """cleanup 在 generate 的真实 release/reap 窗口必须等待旧 worker。"""
     pool = _pool(tmp_path, monkeypatch)
     audio = tmp_path / "release-window.wav"
-    audio.write_bytes(b"audio")
+    _write_short_wav(audio)
     await pool.initialize()
     run_task_dir = pool.task_dir
     reap_started = asyncio.Event()
@@ -593,7 +640,7 @@ async def test_cleanup_reap_failure_is_visible_and_preserves_run_dir(tmp_path, m
     """reap 失败时 cleanup 必须 fail loud，不能删除活 worker 的资源。"""
     pool = _pool(tmp_path, monkeypatch)
     audio = tmp_path / "reap-failure.wav"
-    audio.write_bytes(b"audio")
+    _write_short_wav(audio)
     await pool.initialize()
     run_task_dir = pool.task_dir
     process = pool.worker_processes[0]
