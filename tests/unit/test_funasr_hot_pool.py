@@ -25,7 +25,23 @@ from src.core.funasr_perf_config import (
     get_current_process_rss_mb,
     should_worker_reuse,
 )
-from src.core import worker_process as wp
+
+
+@pytest.fixture
+def wp():
+    """Lazy-import worker_process so collection avoids torch/funasr and env leaks."""
+    before_env = dict(os.environ)
+    before_sys_path = list(sys.path)
+    try:
+        from src.core import worker_process as worker_process_module
+        return worker_process_module
+    finally:
+        for key in set(os.environ) - set(before_env):
+            os.environ.pop(key, None)
+        for key, value in before_env.items():
+            if os.environ.get(key) != value:
+                os.environ[key] = value
+        sys.path[:] = before_sys_path
 
 
 @pytest.fixture(autouse=True)
@@ -248,7 +264,7 @@ class TestRssProbeAndReuseDecision:
 
 
 class TestWorkerWarmup:
-    def test_warmup_model_runs_1s_silence_and_releases_memory(self):
+    def test_warmup_model_runs_1s_silence_and_releases_memory(self, wp):
         model = MagicMock()
         with patch.object(wp, "release_accelerator_memory") as release_mem:
             ok = wp.warmup_model(model)
@@ -264,7 +280,7 @@ class TestWorkerWarmup:
         assert np.all(silence == 0)
         release_mem.assert_called_once()
 
-    def test_warmup_model_failure_logs_marker_and_degrades(self, capsys):
+    def test_warmup_model_failure_logs_marker_and_degrades(self, wp, capsys):
         model = MagicMock()
         model.generate.side_effect = RuntimeError("metal compile fail")
 
@@ -276,7 +292,7 @@ class TestWorkerWarmup:
 
 
 class TestWorkerProcessHotReuse:
-    def test_process_task_writes_worker_reusable_and_logs_rss_recycle(self, tmp_path, monkeypatch, capsys):
+    def test_process_task_writes_worker_reusable_and_logs_rss_recycle(self, wp, tmp_path, monkeypatch, capsys):
         audio = tmp_path / "sample.wav"
         audio.write_bytes(b"wav")
         task_file = _write_task_file(tmp_path, "t1", audio)
@@ -304,7 +320,7 @@ class TestWorkerProcessHotReuse:
         assert payload2["worker_reusable"] is False
         assert "FUNASR-WORKER-RSS-RECYCLE" in capsys.readouterr().out
 
-    def test_process_task_failure_forces_worker_reusable_false(self, tmp_path, monkeypatch):
+    def test_process_task_failure_forces_worker_reusable_false(self, wp, tmp_path, monkeypatch):
         audio = tmp_path / "fail.wav"
         audio.write_bytes(b"wav")
         task_file = _write_task_file(tmp_path, "tfail", audio)
@@ -321,7 +337,7 @@ class TestWorkerProcessHotReuse:
         assert payload["success"] is False
         assert payload["worker_reusable"] is False
 
-    def test_worker_loop_warmup_and_bounded_reuse_then_exit(self, tmp_path, monkeypatch):
+    def test_worker_loop_warmup_and_bounded_reuse_then_exit(self, wp, tmp_path, monkeypatch):
         model = MagicMock()
         model.generate.return_value = [{"text": "ok"}]
         events = []

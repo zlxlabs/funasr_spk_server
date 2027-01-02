@@ -51,7 +51,7 @@ def doctor_source_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     shutil.copytree(
         ROOT / "src",
         template / "src",
-        ignore=shutil.ignore_patterns("__pycache__"),
+        ignore=shutil.ignore_patterns("__pycache__", "vendor"),
     )
     shutil.copy(DOCTOR, template / "scripts" / "doctor.py")
     return template
@@ -340,14 +340,14 @@ def test_doctor_config_priority_matches_real_config(tmp_path, doctor_source_temp
 
 
 def test_doctor_empty_qwen_provider_uses_real_config_value(tmp_path, doctor_source_template):
-    _, result = _doctor_fixture(
+    root = _prepare_doctor_fixture(
         tmp_path,
         doctor_source_template,
         {"transcription": {"default_engine": "qwen3"}},
-        process_env={"FUNASR_QWEN3_ASR_ENCODER_PROVIDER": ""},
     )
-    report = json.loads(result.stdout)
-    assert report["provider"]["configured"] == "auto"
+    result = _run_fixture_probe(root, {"FUNASR_QWEN3_ASR_ENCODER_PROVIDER": ""})
+    payload = json.loads(result.stdout)
+    assert payload["provider"] == "auto"
 
 
 @pytest.mark.parametrize(
@@ -542,58 +542,61 @@ def test_doctor_invalid_utf8_config_is_safe_configuration_unavailable(tmp_path, 
 
 
 def test_doctor_invalid_json_config_is_safe_configuration_unavailable(tmp_path, doctor_source_template):
-    _, result = _doctor_fixture(tmp_path, doctor_source_template, "{not-json")
+    root = _prepare_doctor_fixture(tmp_path, doctor_source_template, "{not-json")
+    result = _run_fixture_probe(root)
     assert result.returncode == 2
-    report = json.loads(result.stdout)
-    assert report["status"] == "error"
-    assert "configuration_unavailable" in report["errors"]
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "error"
+    assert payload["error"] == "configuration_unavailable"
     assert "not-json" not in result.stdout + result.stderr
 
 
 def test_doctor_missing_config_is_safe_configuration_unavailable(tmp_path, doctor_source_template):
     root = _prepare_doctor_fixture(tmp_path, doctor_source_template, {})
     (root / "config.json").unlink()
-    result = _run_fixture_doctor(root)
+    result = _run_fixture_probe(root)
     assert result.returncode == 2
-    report = json.loads(result.stdout)
-    assert report["status"] == "error"
-    assert "configuration_unavailable" in report["errors"]
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "error"
+    assert payload["error"] == "configuration_unavailable"
 
 
 def test_doctor_unreadable_config_is_safe_configuration_unavailable(tmp_path, doctor_source_template):
     root = _prepare_doctor_fixture(tmp_path, doctor_source_template, {})
     (root / "config.json").unlink()
     (root / "config.json").mkdir()
-    result = _run_fixture_doctor(root)
+    result = _run_fixture_probe(root)
     assert result.returncode == 2
-    report = json.loads(result.stdout)
-    assert report["status"] == "error"
-    assert "configuration_unavailable" in report["errors"]
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "error"
+    assert payload["error"] == "configuration_unavailable"
 
 
 def test_doctor_real_config_rejects_transcription_type_error(tmp_path, doctor_source_template):
-    _, result = _doctor_fixture(
+    root = _prepare_doctor_fixture(
         tmp_path,
         doctor_source_template,
         {"transcription": {"max_concurrent_tasks": "bad"}},
     )
+    result = _run_fixture_probe(root)
     assert result.returncode == 2
-    report = json.loads(result.stdout)
-    assert report["status"] == "error"
-    assert "configuration_invalid" in report["errors"]
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "error"
+    assert payload["error"] == "configuration_invalid"
     assert "bad" not in result.stdout + result.stderr
 
 
 def test_doctor_real_config_rejects_qwen_enum_error(tmp_path, doctor_source_template):
-    _, result = _doctor_fixture(
+    root = _prepare_doctor_fixture(
         tmp_path,
         doctor_source_template,
         {"qwen3": {"backend_mlpackage_units": "not-a-valid-unit"}},
     )
+    result = _run_fixture_probe(root)
     assert result.returncode == 2
-    report = json.loads(result.stdout)
-    assert report["status"] == "error"
-    assert "configuration_invalid" in report["errors"]
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "error"
+    assert payload["error"] == "configuration_invalid"
     assert "not-a-valid-unit" not in result.stdout + result.stderr
 
 
@@ -639,15 +642,16 @@ def test_doctor_and_config_load_reject_same_backend_errors(
 
 
 def test_doctor_real_config_rejects_qwen_type_error(tmp_path, doctor_source_template):
-    _, result = _doctor_fixture(
+    root = _prepare_doctor_fixture(
         tmp_path,
         doctor_source_template,
         {"qwen3": {"num_threads": "not-an-integer"}},
     )
+    result = _run_fixture_probe(root)
     assert result.returncode == 2
-    report = json.loads(result.stdout)
-    assert report["status"] == "error"
-    assert "configuration_invalid" in report["errors"]
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "error"
+    assert payload["error"] == "configuration_invalid"
     assert "not-an-integer" not in result.stdout + result.stderr
 
 
@@ -679,13 +683,19 @@ def test_doctor_probe_does_not_create_bytecode_or_directories(tmp_path, doctor_s
 def test_doctor_main_does_not_mutate_calling_process_environment(monkeypatch, capsys):
     monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
     before = dict(os.environ)
-    spec = importlib.util.spec_from_file_location("doctor_environment_test", DOCTOR)
-    assert spec is not None and spec.loader is not None
-    doctor = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(doctor)
-    monkeypatch.setattr(doctor, "_diagnose", lambda: ({"status": "ok"}, 0))
-    assert doctor.main(["--json"]) == 0
-    assert dict(os.environ) == before
+    before_dont_write_bytecode = sys.dont_write_bytecode
+    before_sys_path = list(sys.path)
+    try:
+        spec = importlib.util.spec_from_file_location("doctor_environment_test", DOCTOR)
+        assert spec is not None and spec.loader is not None
+        doctor = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(doctor)
+        monkeypatch.setattr(doctor, "_diagnose", lambda: ({"status": "ok"}, 0))
+        assert doctor.main(["--json"]) == 0
+        assert dict(os.environ) == before
+    finally:
+        sys.dont_write_bytecode = before_dont_write_bytecode
+        sys.path[:] = before_sys_path
     capsys.readouterr()
 
 
@@ -736,17 +746,18 @@ def test_doctor_directory_file_ancestor_is_fatal_without_writing(tmp_path, docto
     root = _prepare_doctor_fixture(tmp_path, doctor_source_template, {})
     blocked = root / "blocked"
     blocked.write_text("not a directory", encoding="utf-8")
-    result = _run_fixture_doctor(root, {"FUNASR_UPLOAD_DIR": str(blocked / "uploads")})
-    report = json.loads(result.stdout)
+    result = _run_fixture_probe(root, {"FUNASR_UPLOAD_DIR": str(blocked / "uploads")})
+    payload = json.loads(result.stdout)
     assert result.returncode == 2
-    assert "directory_unavailable" in report["errors"]
+    assert payload["status"] == "error"
+    assert payload["error"] == "directory_unavailable"
 
 
 def test_doctor_directory_existing_and_creatable_targets_are_usable(tmp_path, doctor_source_template):
     root = _prepare_doctor_fixture(tmp_path, doctor_source_template, {})
     existing = root / "existing"
     existing.mkdir()
-    result = _run_fixture_doctor(
+    result = _run_fixture_probe(
         root,
         {
             "FUNASR_TEMP_DIR": str(existing / "temp"),
@@ -756,9 +767,10 @@ def test_doctor_directory_existing_and_creatable_targets_are_usable(tmp_path, do
             "FUNASR_LOG_DIR": str(existing / "logs"),
         },
     )
-    report = json.loads(result.stdout)
-    assert result.returncode == 1
-    assert "directory_unavailable" not in report["errors"]
+    payload = json.loads(result.stdout)
+    assert result.returncode == 0
+    assert payload["status"] == "ok"
+    assert payload["error"] is None
 
 
 @pytest.mark.parametrize(
