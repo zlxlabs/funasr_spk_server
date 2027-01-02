@@ -550,6 +550,19 @@ def test_doctor_invalid_json_config_is_safe_configuration_unavailable(tmp_path, 
     assert "not-json" not in result.stdout + result.stderr
 
 
+def test_doctor_probe_invalid_json_config_is_safe_and_structured(tmp_path, doctor_source_template):
+    root = _prepare_doctor_fixture(tmp_path, doctor_source_template, "{not-json")
+    result = _run_fixture_probe(root)
+    assert result.returncode == 2
+    assert len(result.stdout.splitlines()) == 1
+    assert json.loads(result.stdout) == {
+        "status": "error",
+        "error": "configuration_unavailable",
+    }
+    assert "not-json" not in result.stdout + result.stderr
+    assert "Traceback" not in result.stdout + result.stderr
+
+
 def test_doctor_missing_config_is_safe_configuration_unavailable(tmp_path, doctor_source_template):
     root = _prepare_doctor_fixture(tmp_path, doctor_source_template, {})
     (root / "config.json").unlink()
