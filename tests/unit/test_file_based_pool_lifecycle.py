@@ -115,11 +115,22 @@ async def test_out_of_order_completion_assigns_new_task_to_free_slot(tmp_path, m
             asyncio.gather(tasks[0], tasks[2]), timeout=5.0
         )
     finally:
-        gate_a.touch()
-        gate_c.touch()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        await pool.cleanup()
+        try:
+            gate_a.touch()
+            gate_c.touch()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*tasks, return_exceptions=True),
+                        timeout=5.0,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            await pool.cleanup()
 
     by_source = {
         item["source_basename"]: item
