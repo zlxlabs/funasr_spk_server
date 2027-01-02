@@ -9,10 +9,12 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from pathlib import Path
+from typing import Callable, Protocol, runtime_checkable
 
 
 @runtime_checkable
@@ -195,6 +197,14 @@ def describe_runtime(runtime: RuntimeEnvironment) -> str:
 
 
 _RUNTIMES = {"cpu": CpuRuntime, "mac_ane": MacRuntime, "cuda": CudaRuntime}
+_DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.json"
+_runtime_resolver: Callable[[], RuntimeEnvironment] | None = None
+
+
+def set_runtime_resolver(resolver: Callable[[], RuntimeEnvironment] | None) -> None:
+    """Register the process config resolver used when detect_runtime() omits forced."""
+    global _runtime_resolver
+    _runtime_resolver = resolver
 
 
 def normalize_runtime_override(value: str) -> str:
@@ -203,24 +213,66 @@ def normalize_runtime_override(value: str) -> str:
     return forced if not forced or forced in _RUNTIMES else "unknown"
 
 
-def detect_runtime(forced: str | None = None, *, diarize_backend: str | None = "auto") -> RuntimeEnvironment:
-    """Use explicit parsed settings, or the process config for existing callers.
+def _load_runtime_settings_from_files_and_env() -> tuple[str, str]:
+    """Match config.py's defaults < config.json < profile < env chain without importing config."""
+    from dotenv import load_dotenv
 
-    ``forced is None`` on a real Config still delegates to ``resolve_runtime()``.
-    A stand-in without that method (SimpleNamespace test doubles) uses its own
-    ``runtime`` / ``qwen3.diarize_backend`` attributes, then hardware detection.
-    """
+    load_dotenv()
+
+    config_data: dict[str, object] = {}
+    if _DEFAULT_CONFIG_PATH.exists():
+        try:
+            with open(_DEFAULT_CONFIG_PATH, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                config_data = {
+                    k: v for k, v in loaded.items() if not k.startswith("_comment")
+                }
+        except (OSError, json.JSONDecodeError, ValueError):
+            # Mirror config.py:_load_json_config(strict=False) fallback to defaults.
+            config_data = {}
+
+    runtime_val = config_data.get("runtime", "")
+    qwen3_raw = config_data.get("qwen3")
+    qwen3_data = (
+        {k: v for k, v in qwen3_raw.items() if not k.startswith("_comment")}
+        if isinstance(qwen3_raw, dict)
+        else {}
+    )
+    backend_val = qwen3_data.get("diarize_backend")
+
+    profile = os.getenv("FUNASR_PROFILE", "").strip().lower()
+    if profile:
+        from src.core.config_profiles import PROFILES
+
+        profile_data = PROFILES.get(profile)
+        if isinstance(profile_data, dict):
+            if "runtime" in profile_data:
+                runtime_val = profile_data["runtime"]
+            profile_qwen3 = profile_data.get("qwen3")
+            if isinstance(profile_qwen3, dict) and "diarize_backend" in profile_qwen3:
+                backend_val = profile_qwen3["diarize_backend"]
+
+    env_runtime = os.getenv("FUNASR_RUNTIME")
+    if env_runtime is not None:
+        runtime_val = env_runtime
+    env_backend = os.getenv("FUNASR_QWEN3_DIARIZE_BACKEND")
+    if env_backend is not None:
+        backend_val = env_backend
+
+    forced = normalize_runtime_override(runtime_val)
+    normalized_backend = normalize_diarize_backend(backend_val) or "auto"
+    return forced, normalized_backend
+
+
+def detect_runtime(forced: str | None = None, *, diarize_backend: str | None = "auto") -> RuntimeEnvironment:
+    """Use explicit parsed settings, the registered config resolver, or config/env/hardware detection."""
     if diarize_backend is None:
         diarize_backend = "auto"
     if forced is None:
-        from src.core.config import config
-
-        if hasattr(config, "resolve_runtime"):
-            return config.resolve_runtime()
-        forced = getattr(config, "runtime", None) or ""
-        stub_backend = getattr(getattr(config, "qwen3", None), "diarize_backend", None)
-        if stub_backend:
-            diarize_backend = stub_backend
+        if _runtime_resolver is not None:
+            return _runtime_resolver()
+        forced, diarize_backend = _load_runtime_settings_from_files_and_env()
     if forced in _RUNTIMES:
         return _RUNTIMES[forced](diarize_backend=diarize_backend)
     if sys.platform == "darwin":

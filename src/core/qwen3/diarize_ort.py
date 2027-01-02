@@ -770,8 +770,8 @@ def run_diarization_ort_cuda(
     including when the caller requests just one embedding worker.
     """
     if audio is None:
-        from src.core.qwen3.diarize import _load_audio_mono_16k
-        audio, _ = _load_audio_mono_16k(audio_path)
+        from src.core.qwen3.audio_io import load_audio_mono_16k
+        audio, _ = load_audio_mono_16k(audio_path)
     n = int(audio.shape[0])
 
     seg_sess = _get_pyannote_session(

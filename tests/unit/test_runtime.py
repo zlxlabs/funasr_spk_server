@@ -236,3 +236,102 @@ def test_describe_runtime_for_cuda_runtime():
     assert "runtime=cuda" in line
     assert "diarize_backend=ort_cuda" in line
     assert "num_threads=4" in line
+
+
+def test_detect_runtime_reads_env_without_importing_config():
+    """runtime remains a leaf module when config has not been imported yet."""
+    import os
+    import subprocess
+
+    env = os.environ.copy()
+    env["FUNASR_RUNTIME"] = "cpu"
+    env["FUNASR_QWEN3_DIARIZE_BACKEND"] = "ort_cpu"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "from src.core.runtime import detect_runtime; "
+                "r = detect_runtime(); "
+                "assert r.name == 'cpu'; "
+                "assert r.recommend_diarize_backend() == 'ort_cpu'; "
+                "assert 'src.core.config' not in sys.modules"
+            ),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.returncode == 0
+
+
+def test_detect_runtime_reads_config_json_and_env_override_without_importing_config(tmp_path):
+    """Before config is imported, detect_runtime honors config.json and env overrides identically."""
+    import json
+    import os
+    import subprocess
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "_comment": "ignored",
+                "runtime": "mac_ane",
+                "qwen3": {"_comment": "ignored", "diarize_backend": "ort_cuda"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("FUNASR_")}
+    base_env["PYTHONPATH"] = str(repo_root)
+
+    # Case 1: config.json sets non-default runtime and diarize_backend (differs from Linux CPU auto).
+    script = (
+        "import sys; from pathlib import Path; "
+        "import src.core.runtime as rt; "
+        "rt.sys.platform = 'linux'; "
+        "rt._has_cuda_runtime_available = lambda: False; "
+        f"assert rt._DEFAULT_CONFIG_PATH == Path(rt.__file__).resolve().parents[2] / 'config.json'; "
+        f"rt._DEFAULT_CONFIG_PATH = Path({str(cfg_file)!r}); "
+        "r = rt.detect_runtime(); "
+        "assert r.name == 'mac_ane', r; "
+        "assert r.recommend_diarize_backend() == 'ort_cuda', r; "
+        "assert 'src.core.config' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", script], env=base_env, cwd=tmp_path, check=True)
+
+    # Case 2: explicit env vars override config.json.
+    override_env = dict(base_env)
+    override_env["FUNASR_RUNTIME"] = "cpu"
+    override_env["FUNASR_QWEN3_DIARIZE_BACKEND"] = "ort_cpu"
+    override_script = (
+        "import sys; from pathlib import Path; "
+        "import src.core.runtime as rt; "
+        f"rt._DEFAULT_CONFIG_PATH = Path({str(cfg_file)!r}); "
+        "r = rt.detect_runtime(); "
+        "assert r.name == 'cpu', r; "
+        "assert r.recommend_diarize_backend() == 'ort_cpu', r; "
+        "assert 'src.core.config' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", override_script], env=override_env, cwd=tmp_path, check=True)
+
+    # Case 3: explicit empty env vars reset config.json back to auto-detection.
+    empty_env = dict(base_env)
+    empty_env["FUNASR_RUNTIME"] = ""
+    empty_env["FUNASR_QWEN3_DIARIZE_BACKEND"] = ""
+    empty_script = (
+        "import sys; from pathlib import Path; "
+        "import src.core.runtime as rt; "
+        "rt.sys.platform = 'linux'; "
+        "rt._has_cuda_runtime_available = lambda: False; "
+        f"rt._DEFAULT_CONFIG_PATH = Path({str(cfg_file)!r}); "
+        "r = rt.detect_runtime(); "
+        "assert r.name == 'cpu', r; "
+        "assert r.diarize_backend == 'auto', r; "
+        "assert 'src.core.config' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", empty_script], env=empty_env, cwd=tmp_path, check=True)
