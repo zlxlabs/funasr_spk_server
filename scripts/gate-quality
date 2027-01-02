@@ -11,7 +11,7 @@ invalid_input() {
 }
 
 python_has_test_runtime() {
-  "$1" -c 'import pytest, funasr, torch' >/dev/null 2>&1
+  "$1" -c 'import pytest, funasr.auto.auto_model, torch' >/dev/null 2>&1
 }
 
 bootstrap_cached_python() {
@@ -93,7 +93,7 @@ run_pytest() {
   fi
   pytest_args+=("--" "$@")
   set +e
-  "$PYTHON" "${pytest_args[@]}"
+  OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}" "$PYTHON" "${pytest_args[@]}"
   local status=$?
   set -e
   return "$status"

@@ -18,7 +18,7 @@ import src.core.qwen3.diarize_ort as diarize_ort
 
 
 def _make_batch_cuda_titanet_session():
-    """可记录每次批形状并按各样本 mel 均值确定性生成向量的假 CUDA TitaNet session."""
+    """Fake CUDA TitaNet session recording batch shapes and sampling post-z-score mel points."""
     sess = MagicMock()
     sess.get_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
     in_audio = MagicMock()
@@ -48,8 +48,9 @@ def _make_batch_cuda_titanet_session():
             if float(np.isnan(m).any()):
                 embs[i, :] = np.nan
             else:
-                embs[i, 0] = float(m[0].mean()) + 1.0
-                embs[i, 1] = float(m[10].std()) + 0.5
+                # Sample point features that remain distinct after per-band z-score normalization.
+                embs[i, 0] = float(m[0, 0]) + 1.0
+                embs[i, 1] = float(m[10, m.shape[-1] // 2]) + 0.5
                 embs[i, 2] = float(m.shape[-1]) / 1000.0
         return [embs]
 
@@ -167,6 +168,11 @@ class TestExactLengthCudaTitaNetBatching:
         assert pairs_batched == pairs[:-1]
         assert pairs_batched == pairs_serial
         assert len(embs_batched) == 45  # 40 + 3 + 2 (过短段剔除)
+        # Ensure every segment embedding is uniquely distinguishable so swapping any pair fails.
+        emb_matrix = np.stack(embs_batched)
+        pairwise_max_abs = np.max(np.abs(emb_matrix[:, None, :] - emb_matrix[None, :, :]), axis=-1)
+        off_diag = pairwise_max_abs[np.triu_indices(len(embs_batched), k=1)]
+        assert float(off_diag.min()) > 1e-3
         for eb, es in zip(embs_batched, embs_serial):
             np.testing.assert_allclose(eb, es, atol=1e-6)
 

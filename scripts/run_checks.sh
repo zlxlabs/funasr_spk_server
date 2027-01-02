@@ -20,7 +20,7 @@ PY="venv/bin/python"   # venv pytest binary shebang 漂移, 统一走 venv pytho
 MODE="${1:-unit}"
 
 echo "==> unit tests (hermetic, 毫秒级)"
-"$PY" -m pytest tests/unit/ -q
+OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}" "$PY" -m pytest tests/unit/ -q
 
 case "$MODE" in
   unit)
