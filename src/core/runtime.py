@@ -9,9 +9,11 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Protocol, runtime_checkable
 
 
@@ -195,6 +197,7 @@ def describe_runtime(runtime: RuntimeEnvironment) -> str:
 
 
 _RUNTIMES = {"cpu": CpuRuntime, "mac_ane": MacRuntime, "cuda": CudaRuntime}
+_DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.json"
 _runtime_resolver: Callable[[], RuntimeEnvironment] | None = None
 
 
@@ -210,17 +213,66 @@ def normalize_runtime_override(value: str) -> str:
     return forced if not forced or forced in _RUNTIMES else "unknown"
 
 
+def _load_runtime_settings_from_files_and_env() -> tuple[str, str]:
+    """Match config.py's defaults < config.json < profile < env chain without importing config."""
+    from dotenv import load_dotenv
+
+    load_dotenv()
+
+    config_data: dict[str, object] = {}
+    if _DEFAULT_CONFIG_PATH.exists():
+        try:
+            with open(_DEFAULT_CONFIG_PATH, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                config_data = {
+                    k: v for k, v in loaded.items() if not k.startswith("_comment")
+                }
+        except (OSError, json.JSONDecodeError, ValueError):
+            # Mirror config.py:_load_json_config(strict=False) fallback to defaults.
+            config_data = {}
+
+    runtime_val = config_data.get("runtime", "")
+    qwen3_raw = config_data.get("qwen3")
+    qwen3_data = (
+        {k: v for k, v in qwen3_raw.items() if not k.startswith("_comment")}
+        if isinstance(qwen3_raw, dict)
+        else {}
+    )
+    backend_val = qwen3_data.get("diarize_backend")
+
+    profile = os.getenv("FUNASR_PROFILE", "").strip().lower()
+    if profile:
+        from src.core.config_profiles import PROFILES
+
+        profile_data = PROFILES.get(profile)
+        if isinstance(profile_data, dict):
+            if "runtime" in profile_data:
+                runtime_val = profile_data["runtime"]
+            profile_qwen3 = profile_data.get("qwen3")
+            if isinstance(profile_qwen3, dict) and "diarize_backend" in profile_qwen3:
+                backend_val = profile_qwen3["diarize_backend"]
+
+    env_runtime = os.getenv("FUNASR_RUNTIME")
+    if env_runtime is not None:
+        runtime_val = env_runtime
+    env_backend = os.getenv("FUNASR_QWEN3_DIARIZE_BACKEND")
+    if env_backend is not None:
+        backend_val = env_backend
+
+    forced = normalize_runtime_override(runtime_val)
+    normalized_backend = normalize_diarize_backend(backend_val) or "auto"
+    return forced, normalized_backend
+
+
 def detect_runtime(forced: str | None = None, *, diarize_backend: str | None = "auto") -> RuntimeEnvironment:
-    """Use explicit parsed settings, the registered config resolver, or env/hardware detection."""
+    """Use explicit parsed settings, the registered config resolver, or config/env/hardware detection."""
     if diarize_backend is None:
         diarize_backend = "auto"
     if forced is None:
         if _runtime_resolver is not None:
             return _runtime_resolver()
-        forced = normalize_runtime_override(os.getenv("FUNASR_RUNTIME", ""))
-        env_backend = os.getenv("FUNASR_QWEN3_DIARIZE_BACKEND")
-        if env_backend:
-            diarize_backend = env_backend
+        forced, diarize_backend = _load_runtime_settings_from_files_and_env()
     if forced in _RUNTIMES:
         return _RUNTIMES[forced](diarize_backend=diarize_backend)
     if sys.platform == "darwin":
