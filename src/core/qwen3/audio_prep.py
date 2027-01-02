@@ -1,9 +1,9 @@
 """Qwen3 共享音频格式准备 — multi-process worker 与 InProc 池共用的唯一入口.
 
 历史教训 (docs/开发/archive/spk-over-detect-归因调研结果.md): cd578a8 把 mp3 一并
-ffmpeg 转 wav, 改变 audio 字节 → 触发 sherpa FastClustering over-detect
-(60min-2spk → 4 spk)。sherpa diarize 内部 _load_audio_mono_16k (libsndfile +
-librosa fallback) 能直读 {wav, flac, ogg, mp3, opus}, 一律跳过 ffmpeg; 其余格式
+ffmpeg 转 wav, 改变 audio 字节 → 触发 FastClustering over-detect
+(60min-2spk → 4 spk)。audio_io.load_audio_mono_16k (libsndfile + librosa
+fallback) 能直读 {wav, flac, ogg, mp3, opus}, 一律跳过 ffmpeg; 其余格式
 (m4a/aac/mp4/mov/webm) 才转临时 .converted.wav。
 
 模型输入可以转码, 但结果 file_name / file_hash 必须始终指向原始上传文件
@@ -27,7 +27,8 @@ from typing import AsyncIterator, Iterator, Optional
 
 from loguru import logger
 
-# sherpa diarize (libsndfile + librosa fallback) 能直读、禁止 ffmpeg 预转码的格式。
+# audio_io / librosa (libsndfile + librosa fallback) 能直读、禁止 ffmpeg 预转码的格式。
+# 常量名 SHERPA_SUPPORTED_EXTENSIONS 为兼容既有调用方与测试保留。
 # 改动这个集合前必读 spk-over-detect 归因调研: 转码改变音频字节会改变聚类行为。
 SHERPA_SUPPORTED_EXTENSIONS = frozenset({".wav", ".flac", ".ogg", ".mp3", ".opus"})
 
@@ -105,11 +106,11 @@ def _hash_original_file(audio_path: str) -> str:
 def prepare_qwen3_audio_input(audio_path: str) -> Iterator[PreparedAudioInput]:
     """同步音频格式准备上下文 — multi-process worker 入口.
 
-    sherpa-supported 格式原样透传 (不调 convert_to_wav); 其余格式 ffmpeg 转到
+    audio_io / librosa 可直读格式原样透传 (不调 convert_to_wav); 其余格式 ffmpeg 转到
     每次调用唯一的 `<stem>.<uuid12>.converted.wav`, 保留原始文件 hash,
     退出 (含异常) 时删除临时 wav。转码失败先 cleanup 半截文件, 再打
     QWEN3-AUDIO-PREP-CONVERT-FAILED 告警并回退原路径
-    (既有 worker 语义: 转码失败不致命, 交给 _load_audio_mono_16k 兜底)。
+    (既有 worker 语义: 转码失败不致命, 交给 audio_io.load_audio_mono_16k 兜底)。
     InProc 池走 async_prepare_qwen3_audio_input, 本函数留给同步 worker。
     """
     audio_ext = os.path.splitext(audio_path)[1].lower()
