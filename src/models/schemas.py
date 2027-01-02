@@ -149,23 +149,6 @@ class WebSocketMessage(BaseModel):
     model_config = {"protected_namespaces": ()}
 
 
-class AuthRequest(BaseModel):
-    """认证请求"""
-    username: str = Field(..., description="用户名")
-    password: str = Field(..., description="密码")
-    
-    model_config = {"protected_namespaces": ()}
-
-
-class AuthResponse(BaseModel):
-    """认证响应"""
-    access_token: str = Field(..., description="访问令牌")
-    token_type: str = Field(default="bearer", description="令牌类型")
-    expires_in: int = Field(..., description="过期时间（秒）")
-    
-    model_config = {"protected_namespaces": ()}
-
-
 class FileUploadRequest(BaseModel):
     """文件上传请求"""
     file_name: str = Field(..., description="文件名")
@@ -238,16 +221,6 @@ def normalize_transcription_terms(raw: Optional[List[str]]) -> List[str]:
     if sum(len(term) for term in effective) > 1024:
         raise TranscriptionTermsError("total_too_long")
     return effective
-
-
-class FileUploadResponse(BaseModel):
-    """文件上传响应"""
-    task_id: str = Field(..., description="任务ID")
-    upload_url: Optional[str] = Field(None, description="上传URL")
-    status: str = Field(..., description="状态")
-    message: str = Field(..., description="消息")
-    
-    model_config = {"protected_namespaces": ()}
 
 
 class TaskStatusResponse(BaseModel):

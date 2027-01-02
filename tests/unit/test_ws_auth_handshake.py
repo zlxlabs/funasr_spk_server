@@ -1,12 +1,15 @@
 """真实 WebSocket 帧认证：认证通过前不得进入应用消息阶段。"""
 import asyncio
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import secrets
 import subprocess
 import sys
+import warnings
 
+from jose import jwt
 import pytest
 import websockets
 from websockets.exceptions import ConnectionClosed
@@ -83,3 +86,40 @@ async def test_live_auth_requires_token_in_data(monkeypatch, first_frame):
                 with pytest.raises(ConnectionClosed):
                     await asyncio.wait_for(ws.recv(), timeout=2)
                 assert handler.connections == {}
+
+
+@pytest.mark.parametrize(
+    ("expires_delta", "expected_minutes"),
+    [
+        (None, 15),
+        (timedelta(minutes=7), 7),
+        # Preserve existing truthy `if expires_delta:` fallback behavior.
+        (timedelta(0), 15),
+    ],
+)
+def test_create_access_token_uses_aware_utc_without_deprecation(
+    monkeypatch, expires_delta, expected_minutes
+):
+    """create_access_token emits UTC exp matching delta with no auth DeprecationWarning."""
+    monkeypatch.setattr(config.auth, "secret_key", secrets.token_hex(32))
+    monkeypatch.setattr(config.auth, "access_token_expire_minutes", 15)
+
+    before = datetime.now(timezone.utc)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        token = create_access_token({"sub": "utc-user"}, expires_delta=expires_delta)
+    after = datetime.now(timezone.utc)
+
+    auth_deprecations = [
+        item for item in caught
+        if issubclass(item.category, DeprecationWarning)
+        and Path(item.filename).name == "auth.py"
+    ]
+    assert not auth_deprecations, [str(item.message) for item in auth_deprecations]
+
+    payload = jwt.decode(
+        token, config.auth.secret_key, algorithms=[config.auth.algorithm]
+    )
+    assert payload["sub"] == "utc-user"
+    expected_seconds = expected_minutes * 60
+    assert int(before.timestamp()) + expected_seconds <= payload["exp"] <= int(after.timestamp()) + expected_seconds

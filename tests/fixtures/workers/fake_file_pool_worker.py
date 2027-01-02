@@ -45,6 +45,7 @@ def main() -> None:
     ready_file.write_text(str(os.getpid()), encoding="utf-8")
     mode = os.environ.get("FAKE_POOL_MODE", "success")
     delays = json.loads(os.environ.get("FAKE_POOL_DELAYS", "{}"))
+    gates = json.loads(os.environ.get("FAKE_POOL_GATES", "{}"))
 
     while True:
         if (task_dir / f"worker_{args.worker_id}.stop").exists():
@@ -65,6 +66,19 @@ def main() -> None:
             os._exit(17)
 
         source_name = Path(task.get("source_audio_path", "")).name
+        gate_path = gates.get(source_name)
+        if gate_path:
+            # Record worker startup before blocking so tests can synchronize without sleep.
+            gate_file = Path(gate_path)
+            started_file = Path(f"{gate_path}.started")
+            stop_file = task_dir / f"worker_{args.worker_id}.stop"
+            started_file.write_text(str(args.worker_id), encoding="utf-8")
+            deadline = time.monotonic() + 30.0
+            while not gate_file.exists():
+                if stop_file.exists() or time.monotonic() >= deadline:
+                    ready_file.unlink(missing_ok=True)
+                    return
+                time.sleep(0.01)
         time.sleep(float(delays.get(source_name, 0)))
         result_task_id = task["task_id"]
         result_pid = os.getpid()

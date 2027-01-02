@@ -2,8 +2,7 @@
 设备信息获取模块
 """
 import socket
-import platform
-from typing import Dict, Optional
+from typing import Optional
 from loguru import logger
 
 
@@ -38,19 +37,6 @@ def get_hostname() -> str:
         return "unknown"
 
 
-def get_device_info() -> Dict[str, str]:
-    """获取设备信息"""
-    return {
-        "hostname": get_hostname(),
-        "ip": get_local_ip(),
-        "platform": platform.system(),
-        "platform_version": platform.release(),
-        "python_version": platform.python_version(),
-        "machine": platform.machine(),
-        "processor": platform.processor() or platform.machine()
-    }
-
-
 def get_device_identifier() -> str:
     """获取设备标识符（用于通知）"""
     hostname = get_hostname()
@@ -59,17 +45,7 @@ def get_device_identifier() -> str:
 
 
 # 缓存设备信息，避免重复获取
-_cached_device_info: Optional[Dict[str, str]] = None
 _cached_device_identifier: Optional[str] = None
-
-
-def get_cached_device_info() -> Dict[str, str]:
-    """获取缓存的设备信息"""
-    global _cached_device_info
-    if _cached_device_info is None:
-        _cached_device_info = get_device_info()
-        logger.info(f"设备信息: {_cached_device_info}")
-    return _cached_device_info
 
 
 def get_cached_device_identifier() -> str:
