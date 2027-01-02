@@ -253,3 +253,24 @@ class TestMaintenanceWatchdogNotification:
         # stuck1 超时被跳过；stuck2 仍应收到通知，且后续 sweeper 照常执行
         assert notified == ["stuck2"]
         sweep_mock.assert_awaited_once()
+
+
+class TestTaskObserverUnregistered:
+    @pytest.mark.asyncio
+    async def test_unregistered_observer_keeps_local_state_and_wework_notification(
+        self, monkeypatch
+    ):
+        """Without a registered observer, task_manager still tracks files and notifies wework."""
+        monkeypatch.setattr("src.core.task_manager._task_observer_provider", None)
+        manager = TaskManager()
+        task = make_task(status=TaskStatus.PROCESSING)
+        manager.tasks[task.task_id] = task
+        wework = AsyncMock()
+        manager._send_wework_notification = wework
+
+        assert "/tmp/audio.wav" in manager.live_upload_paths()
+        await manager._notify_task_progress(task, 42.0, "halfway")
+        assert task.progress == 42.0
+        await manager._notify_task_complete(task)
+        wework.assert_awaited_once_with(task, "completed")
+        await manager._notify_task_failed(task, kind=ErrorKind.ENGINE_ERROR.value)

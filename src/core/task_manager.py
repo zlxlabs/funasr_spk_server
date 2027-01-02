@@ -9,7 +9,7 @@ import uuid
 from collections import Counter, OrderedDict
 from datetime import datetime
 from enum import Enum
-from typing import Dict, Optional, List
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol
 from loguru import logger
 from src.core.config import config
 from src.core.database import db_manager, restore_funasr_timings
@@ -37,6 +37,38 @@ _CACHE_WRITE_TIMEOUT_SECONDS = 5.0
 _SHUTDOWN_DRAIN_SECONDS = 5.0
 # 持有后台企微通知任务的引用，防止 fire-and-forget 协程被垃圾回收。
 _background_notification_tasks: set[asyncio.Task] = set()
+
+
+class TaskObserver(Protocol):
+    """Port for external upload ownership queries and task lifecycle notifications."""
+
+    upload_sessions: Mapping[str, Any]
+
+    async def notify_task_progress(
+        self, task_id: str, progress: float, status: str, message: str | None = None
+    ) -> Any: ...
+
+    async def notify_task_complete(self, task_id: str, result: dict | None) -> Any: ...
+
+    async def notify_task_error(
+        self, task_id: str, error_type: str, message: str, status: str
+    ) -> Any: ...
+
+
+_task_observer_provider: Callable[[], Optional[TaskObserver]] | None = None
+
+
+def set_task_observer_provider(
+    provider: Callable[[], Optional[TaskObserver]] | None,
+) -> None:
+    """Register a dynamic provider returning the active TaskObserver instance."""
+    global _task_observer_provider
+    _task_observer_provider = provider
+
+
+def _get_task_observer() -> Optional[TaskObserver]:
+    """Return the active TaskObserver from the registered provider, if any."""
+    return _task_observer_provider() if _task_observer_provider is not None else None
 
 
 class QueueFullError(Exception):
@@ -591,16 +623,16 @@ class TaskManager:
 
     def live_upload_paths(self) -> set[str]:
         """Collect physical owners independently of task retention or terminal status."""
-        from src.api.websocket_handler import ws_handler
-
         paths = {p for p in self._active_files.values() if p}
         paths.update(
             os.path.abspath(t.file_path) for t in self.tasks.values()
             if t.file_path and t.status not in _TERMINAL_STATUSES
         )
-        for session in ws_handler.upload_sessions.values():
-            if path := session.get("finalized_file_path"):
-                paths.add(os.path.abspath(path))
+        observer = _get_task_observer()
+        if observer is not None:
+            for session in observer.upload_sessions.values():
+                if path := session.get("finalized_file_path"):
+                    paths.add(os.path.abspath(path))
         return paths
 
     async def _maybe_delete_task_file(self, task, *, reason: str = "") -> bool:
@@ -861,10 +893,12 @@ class TaskManager:
         if task.status in _TERMINAL_STATUSES:
             return
         task.progress = progress
-        
+
+        observer = _get_task_observer()
+        if observer is None:
+            return
         try:
-            from src.api.websocket_handler import ws_handler
-            await ws_handler.notify_task_progress(
+            await observer.notify_task_progress(
                 task_id=task.task_id,
                 progress=progress,
                 status=task.status.value,
@@ -876,14 +910,14 @@ class TaskManager:
     async def _notify_task_complete(self, task: TranscriptionTask):
         """通知任务完成"""
         try:
-            from src.api.websocket_handler import ws_handler
-            
-            result_data = completion_payload(task.result, task.srt_content) if task.result else None
-            
-            await ws_handler.notify_task_complete(
-                task_id=task.task_id,
-                result=result_data
-            )
+            observer = _get_task_observer()
+            if observer is not None:
+                result_data = completion_payload(task.result, task.srt_content) if task.result else None
+
+                await observer.notify_task_complete(
+                    task_id=task.task_id,
+                    result=result_data
+                )
             
             # 发送企微通知
             await self._send_wework_notification(task, "completed")
@@ -893,9 +927,11 @@ class TaskManager:
     
     async def _notify_task_failed(self, task: TranscriptionTask, kind: str | None = None):
         """保留 progress 失败通知，并追加显式 error 终态通知。"""
+        observer = _get_task_observer()
+        if observer is None:
+            return
         try:
-            from src.api.websocket_handler import ws_handler
-            await ws_handler.notify_task_progress(
+            await observer.notify_task_progress(
                 task_id=task.task_id,
                 progress=task.progress,
                 status=task.status.value,
@@ -905,8 +941,7 @@ class TaskManager:
             logger.error(f"通知任务失败进度消息失败: {e}")
 
         try:
-            from src.api.websocket_handler import ws_handler
-            await ws_handler.notify_task_error(
+            await observer.notify_task_error(
                 task_id=task.task_id,
                 error_type=kind or "task_failed",
                 message=task.error or "任务失败",

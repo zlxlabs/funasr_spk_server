@@ -32,6 +32,7 @@ import uuid
 from pydantic import ValidationError
 from src.core.capabilities import build_asr_capabilities
 from src.core.runtime import detect_runtime
+from src.core.task_manager import set_task_observer_provider
 
 
 # 批量状态查询的 task_ids 硬上限（控帧大小）。超出截断 + warn。
@@ -1013,3 +1014,11 @@ class WebSocketHandler:
 
 # 全局WebSocket处理器实例
 ws_handler = WebSocketHandler()
+
+
+def _active_ws_handler() -> WebSocketHandler:
+    """Return the active module-level handler so monkeypatches take effect."""
+    return ws_handler
+
+
+set_task_observer_provider(_active_ws_handler)
