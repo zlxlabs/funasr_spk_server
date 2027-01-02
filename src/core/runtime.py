@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import sys
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Callable, Protocol, runtime_checkable
 
 
 @runtime_checkable
@@ -195,6 +195,13 @@ def describe_runtime(runtime: RuntimeEnvironment) -> str:
 
 
 _RUNTIMES = {"cpu": CpuRuntime, "mac_ane": MacRuntime, "cuda": CudaRuntime}
+_runtime_resolver: Callable[[], RuntimeEnvironment] | None = None
+
+
+def set_runtime_resolver(resolver: Callable[[], RuntimeEnvironment] | None) -> None:
+    """Register the process config resolver used when detect_runtime() omits forced."""
+    global _runtime_resolver
+    _runtime_resolver = resolver
 
 
 def normalize_runtime_override(value: str) -> str:
@@ -204,23 +211,16 @@ def normalize_runtime_override(value: str) -> str:
 
 
 def detect_runtime(forced: str | None = None, *, diarize_backend: str | None = "auto") -> RuntimeEnvironment:
-    """Use explicit parsed settings, or the process config for existing callers.
-
-    ``forced is None`` on a real Config still delegates to ``resolve_runtime()``.
-    A stand-in without that method (SimpleNamespace test doubles) uses its own
-    ``runtime`` / ``qwen3.diarize_backend`` attributes, then hardware detection.
-    """
+    """Use explicit parsed settings, the registered config resolver, or env/hardware detection."""
     if diarize_backend is None:
         diarize_backend = "auto"
     if forced is None:
-        from src.core.config import config
-
-        if hasattr(config, "resolve_runtime"):
-            return config.resolve_runtime()
-        forced = getattr(config, "runtime", None) or ""
-        stub_backend = getattr(getattr(config, "qwen3", None), "diarize_backend", None)
-        if stub_backend:
-            diarize_backend = stub_backend
+        if _runtime_resolver is not None:
+            return _runtime_resolver()
+        forced = normalize_runtime_override(os.getenv("FUNASR_RUNTIME", ""))
+        env_backend = os.getenv("FUNASR_QWEN3_DIARIZE_BACKEND")
+        if env_backend:
+            diarize_backend = env_backend
     if forced in _RUNTIMES:
         return _RUNTIMES[forced](diarize_backend=diarize_backend)
     if sys.platform == "darwin":

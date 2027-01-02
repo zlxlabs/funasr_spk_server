@@ -236,3 +236,32 @@ def test_describe_runtime_for_cuda_runtime():
     assert "runtime=cuda" in line
     assert "diarize_backend=ort_cuda" in line
     assert "num_threads=4" in line
+
+
+def test_detect_runtime_reads_env_without_importing_config():
+    """runtime remains a leaf module when config has not been imported yet."""
+    import os
+    import subprocess
+
+    env = os.environ.copy()
+    env["FUNASR_RUNTIME"] = "cpu"
+    env["FUNASR_QWEN3_DIARIZE_BACKEND"] = "ort_cpu"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "from src.core.runtime import detect_runtime; "
+                "r = detect_runtime(); "
+                "assert r.name == 'cpu'; "
+                "assert r.recommend_diarize_backend() == 'ort_cpu'; "
+                "assert 'src.core.config' not in sys.modules"
+            ),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.returncode == 0

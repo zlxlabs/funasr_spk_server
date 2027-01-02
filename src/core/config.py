@@ -12,7 +12,12 @@ from dotenv import load_dotenv
 from src.core.config_profiles import PROFILES
 from src.core.funasr_perf_config import FunASRPerfConfigMixin, apply_funasr_perf_env_overrides
 from src.core.qwen3.mlx_config import Qwen3MlxConfigMixin, apply_qwen3_mlx_env_overrides, validate_qwen3_mlx_runtime
-from src.core.runtime import RuntimeEnvironment, normalize_diarize_backend, normalize_runtime_override
+from src.core.runtime import (
+    RuntimeEnvironment,
+    normalize_diarize_backend,
+    normalize_runtime_override,
+    set_runtime_resolver,
+)
 
 if TYPE_CHECKING:
     config: "Config"
@@ -815,3 +820,23 @@ def __getattr__(name: str) -> Config:
     if name != "config":
         raise AttributeError(name)
     return Config.read_from_file()
+
+
+def _resolve_process_runtime() -> RuntimeEnvironment:
+    """Resolve the active process runtime through this module's config attribute.
+
+    Supports both real Config instances (via ``resolve_runtime()``) and test
+    doubles (SimpleNamespace with ``runtime`` / ``qwen3.diarize_backend``)
+    without importing config from runtime.
+    """
+    from src.core.runtime import detect_runtime
+
+    active_config = globals()["config"] if "config" in globals() else __getattr__("config")
+    if hasattr(active_config, "resolve_runtime"):
+        return active_config.resolve_runtime()
+    forced = getattr(active_config, "runtime", None) or ""
+    stub_backend = getattr(getattr(active_config, "qwen3", None), "diarize_backend", None)
+    return detect_runtime(forced, diarize_backend=stub_backend or "auto")
+
+
+set_runtime_resolver(_resolve_process_runtime)
